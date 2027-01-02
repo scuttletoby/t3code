@@ -1,0 +1,12 @@
+{
+  "why": "Exercise expiry with real fork store writes alongside stock markers.",
+  "added": [
+    "import { forkConnectStore } from \"./forkConnectStore.ts\";",
+    "const fork = forkConnectStore(secretsDir, secretStore);",
+    "yield* fork.create(\"cloud-mint-jti-old\", Uint8Array.of(1));",
+    "yield* setAge(\"fork-cloud-mint-jti-old.bin\", justExpired);",
+    "yield* fork.create(\"cloud-health-nonce-live\", Uint8Array.of(1));",
+    "yield* setAge(\"fork-cloud-health-nonce-live.bin\", Duration.seconds(1));",
+    "\"fork-cloud-health-nonce-live.bin\","
+  ]
+}

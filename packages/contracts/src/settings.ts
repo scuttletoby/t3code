@@ -438,6 +438,7 @@ export const ClientSettingsSchema = Schema.Struct({
   ...ForkSettings.ForkClientSettingsFields,
   notificationMode: NotificationMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("off" as const)),
+    Schema.withDecodingDefault(Effect.succeed("notifications" as const)), // Fork: new installs
   ),
   hostRequestNotificationsEnabled: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
@@ -445,6 +446,7 @@ export const ClientSettingsSchema = Schema.Struct({
   inAppNotificationsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   notificationsOnlyWhenNeeded: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
+    Schema.withDecodingDefault(Effect.succeed(true)), // Fork: new installs
   ),
   diffColorScheme: DiffColorScheme.pipe(
     Schema.withDecodingDefault(Effect.succeed("red-green" as const)),
@@ -671,6 +673,7 @@ export const ClientSettingsSchema = Schema.Struct({
   // Opt-in TeX typesetting in rendered Markdown. Off keeps math parsing and
   // KaTeX out of the render path entirely.
   mathRenderingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  ...ForkSettings.ForkClientDefaultOverrides,
 });
 export type ClientSettings = typeof ClientSettingsSchema.Type;
 export type ClientSettingsPatch = Partial<ClientSettings>;
@@ -1521,9 +1524,10 @@ export const ServerSettings = Schema.Struct({
    * Same name and place as upstream's pending automatic-updates setting, whose line replaces this
    * one when it lands (upstream defaults it on). A file saying `autoUpdateServer` is renamed on load.
    */
-  automaticUpdates: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  automaticUpdates: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   continueThreadsAfterServerUpdate: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
+    Schema.withDecodingDefault(Effect.succeed(false)), // Fork: ask before resuming after restart
   ),
   /** Holds an OS sleep inhibitor while any run is active; closing a laptop lid still sleeps it. */
   keepAwakeWhileAgentsWork: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
@@ -1787,6 +1791,7 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Skill names hidden from every agent on this environment. */
   disabledSkills: DisabledSkills.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  ...ForkSettings.ForkServerDefaultOverrides,
 });
 export type ServerSettings = typeof ServerSettings.Type;
 

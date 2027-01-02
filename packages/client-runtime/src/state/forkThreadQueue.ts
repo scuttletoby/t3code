@@ -21,3 +21,27 @@ export function addMachineSentMessageIds(
     }
   }
 }
+
+// The server parks a fresh start behind the notes. That hidden run spans the gap
+// when neither session is active. Only live runs count, including after a reconnect.
+export function handoffQueueState(
+  { runs, thread }: Pick<ThreadStructure, "runs" | "thread">,
+  active: ThreadStructure["runs"][number] | null,
+) {
+  if (runs.some((run) => run.status === "queued" && run.queueHeld)) return {};
+  const write = `handoff-write:${thread.id}:`;
+  const fresh = `handoff:${thread.id}:`;
+  const matches = (id: string | undefined, prefix: string) =>
+    id?.startsWith(prefix) && id.length > prefix.length;
+  const pending = runs.some((run) => run.status === "queued" && matches(run.userMessageId, fresh));
+  if (
+    !pending &&
+    (!active || !(matches(active.userMessageId, write) || matches(active.userMessageId, fresh)))
+  )
+    return {};
+  return {
+    handoffWait: "Starting a fresh session. Your message goes in next.",
+    canSendNow: false,
+    canPromoteToSteer: false,
+  };
+}

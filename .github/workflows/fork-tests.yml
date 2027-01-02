@@ -21,9 +21,9 @@ name: Fork tests
 # side by side in `workflows` and `tooling_tests`.
 # Every pull request checks the merge commit against its base's seam list, except the owner's own pull requests
 # and their head runs (changes' `light` output). Those use the merge commit's list and check guarded files against
-# main's approvals here, since the lints, two upstream compares and separate fork-checks steps
-# still skip. The nightly audit dispatches Fork tests full (fork-tests-full.yml), which calls this file on
-# main and also runs fork-checks.yml (schema, upstream files, fork lines in upstream files) over the main commits since
+# main's approvals here. They run the release schema check and actionlint when relevant. The fleet lint,
+# upstream compares and separate fork-checks steps still skip. The nightly audit dispatches Fork tests full
+# (fork-tests-full.yml), which calls this file on main and also runs fork-checks.yml (schema, upstream files, fork lines in upstream files) over the main commits since
 # its last run whose fork checks passed. The repository is public, so `light` is the owner's only: the pull request's
 # author is the owner or one of the owner's App bots, and so is whoever pushed its head commit (by account id;
 # .github/scripts/fork-light-lane.py, the bots in .github/fork-light-lane.json of the base commit). Any other pull
@@ -888,7 +888,9 @@ jobs:
         if: ${{ github.event_name == 'pull_request' || (inputs.head && github.ref_name != github.event.repository.default_branch) }}
         env:
           SEAM_REF: ${{ needs.changes.outputs.light == 'true' && 'HEAD' || 'HEAD^1' }}
-        run: node .github/scripts/fork-seam-check.cjs --config-ref "$SEAM_REF" --no-upstream HEAD^1 HEAD
+          # Approved edits of a migration count from main only, as in the schema step below.
+          MAIN_SHA: ${{ needs.changes.outputs.tested_main }}
+        run: node .github/scripts/fork-seam-check.cjs --config-ref "$SEAM_REF" ${MAIN_SHA:+--approvals-ref "$MAIN_SHA"} --no-upstream HEAD^1 HEAD
 
       # Fork checks skips light runs. For a stacked PR the merge's first parent isn't main.
       - name: Check pull request upstream approvals
@@ -905,14 +907,46 @@ jobs:
           fi
           node .github/scripts/fork-upstream-files-check.cjs --light-pr "$PR_NUMBER" "$MAIN_SHA"
 
+      # The merge's first parent is the tested base, including on head runs. No rename
+      # detection: both the old and new paths count. Never put a filename in an output.
+      - name: Select light release checks
+        id: release_paths
+        if: needs.changes.outputs.light == 'true'
+        run: |
+          node <<'NODE' >> "$GITHUB_OUTPUT"
+          const { execFileSync } = require("node:child_process");
+          const { isSchemaInput } = require("./.github/scripts/fork-schema-check.cjs");
+          const paths = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD"],
+            { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\0");
+          console.log("schema=" + paths.some(isSchemaInput));
+          console.log("workflows=" + paths.some(file => /^\.github\/workflows\/fork-[^/]*\.yml$/.test(file)));
+          NODE
+
+      - name: Check light pull request schema changes
+        if: steps.release_paths.outputs.schema == 'true'
+        env:
+          # Approved edits of a migration count from main only. Empty for a stacked pull request: none count.
+          MAIN_SHA: ${{ needs.changes.outputs.tested_main }}
+        run: |
+          set -euo pipefail
+          . .github/scripts/fork-git-retry.sh
+          # Batch the schema import walk's usual reads in this sparse checkout. These are
+          # fetch hints only. The check still follows every import on both sides.
+          {
+            git ls-tree -r HEAD -- apps/server/src/{persistence,orchestration-v2,rawAsset.ts} \
+              packages/{contracts,shared}/src package.json | awk '$2 == "blob" {print $3}'
+            git diff --raw --no-renames --no-abbrev HEAD^1 HEAD | git_raw_blobs
+          } > "$RUNNER_TEMP/schema-blobs"
+          git_fetch_blobs "$RUNNER_TEMP/schema-blobs"
+          node .github/scripts/fork-schema-check.cjs ${MAIN_SHA:+--config-ref "$MAIN_SHA"} HEAD^1 HEAD
+
       # Pinned release, verified by checksum, downloaded with retries (as fork-secret-scan.yml's gitleaks,
       # fork-release-downloads.test.py). Upstream's own workflows use runner
       # labels this fork does not have, so only the fork's workflows are linted.
-      # This step, the shellcheck one and the two upstream compares skip on the owner's own pull request and its head
-      # runs (changes' `light`). Every other run, including Fork tests full, runs them.
+      # Light runs lint only on fork workflow edits. Other runs always lint.
       # Test: fork-contracts.test.py (pr-checks-nightly).
       - name: Lint fork workflows (actionlint)
-        if: ${{ needs.changes.outputs.light != 'true' }}
+        if: ${{ !cancelled() && (needs.changes.outputs.light != 'true' || steps.release_paths.outputs.workflows == 'true') }}
         env:
           VERSION: 1.7.12
           SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
@@ -923,7 +957,8 @@ jobs:
             "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/${archive}"
           echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
-          "$RUNNER_TEMP/actionlint" -color .github/workflows/fork-*.yml
+          # GitHub supports concurrency.queue, but actionlint 1.7.12 does not recognize it yet.
+          "$RUNNER_TEMP/actionlint" -color -ignore 'unexpected key "queue" for "concurrency" section' .github/workflows/fork-*.yml
 
       # The fleet launcher runs as root on each fleet host: every shellcheck finding is fixed or
       # disabled with its reason there (#667). Pinned release, verified by checksum (retries as above), as a fleet
@@ -3372,9 +3407,9 @@ jobs:
   # Red main (#862 S6): a push run of main whose post-merge check (`changes`' `verify` step, `main_verify`) left
   # fork-ci-result red. Which merge since L, the newest main commit that passed `Main verified`, made it red, and is it
   # a flake or a clash (.github/scripts/fork-main-red.py)? `find` reads the failing test files (the fork test records
-  # and the failed jobs' failure annotations) and the merges since L; `bisect` runs only those files: on L first (its
-  # run may not have run them: red there, it goes further back), on the merges in between when there are several, then
-  # once more on the first red one: red again is a clash, green a flake. No
+  # and the failed jobs' failure annotations and logs) and the merges since L; `bisect` runs only those files: on L
+  # first (its run may not have run them: red there, it goes further back), on the merges in between when there are
+  # several, then once more on the first red one: red again is a clash, green a flake. No
   # failing test file (a build or setup failure) or no L: no merge is named. The tests run the merged code, so this
   # job's token only reads and the bisect step gets none; main_red_issue files the issue. Not needed by
   # fork_ci_result (it comes after it, on main only; fork-contracts.test.py RESULT_OPTIONAL). Never on a release
@@ -3385,7 +3420,8 @@ jobs:
     if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (always() && needs.fork_ci_result.result == 'failure' && needs.changes.outputs.main_verify != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    # actions: read for the run and job lists and this run's records; checks: read for the failed jobs' annotations.
+    # actions: read for the run and job lists, the job logs and this run's records; checks: read for the failed jobs'
+    # annotations.
     permissions:
       actions: read
       checks: read

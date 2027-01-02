@@ -180,6 +180,71 @@ class Numbers(Case):
 
 
 class Paging(Case):
+    def test_http_success_with_a_short_or_repeated_page_cannot_finish(self):
+        rows = [dict(PAGES[DAY1]['workflow_runs'][0], id=i) for i in range(201)]
+        first = {'total_count': 201, 'workflow_runs': rows[:100]}
+        for middle in ([], rows[:100], rows[100:199]):
+            shutil.rmtree(self.cache, True)
+            self.serve({DAY1: [ok(first)], DAY1[:-1] + '2': [ok(dict(first, workflow_runs=middle))],
+                        DAY2: [ok(PAGES[DAY2])], J201: [ok(PAGES[J201])]})
+            code, doc = self.numbers()
+            self.assertEqual((code, doc['run_list_complete']), (3, False))
+            self.assertIn('page 2', doc['incomplete'])
+            self.assertEqual(doc['days']['total']['runs'], 1)
+            self.assertEqual(self.calls()[-1][-1], J201)
+        self.serve({**{k: [ok(v)] for k, v in PAGES.items()}, J102: [ok({'total_count': 2, 'jobs': []})]})
+        shutil.rmtree(self.cache)
+        code, doc = self.numbers()
+        self.assertEqual((code, doc['run_list_complete']), (3, True))
+        self.assertIn('jobs page', doc['incomplete'])
+        self.assertEqual(doc['days']['total']['runs_without_jobs'], 1)
+
+    def test_only_the_conflicting_cache_is_refetched_for_lists_and_jobs(self):
+        cache = M.Api(self.cache, 100, 1)
+        rows = [dict(PAGES[DAY1]['workflow_runs'][0], id=i, conclusion='skipped') for i in range(102)]
+        rows[-1] = next(r for r in PAGES[DAY1]['workflow_runs'] if r['id'] == 101)
+        jobs = [dict(PAGES[J101]['jobs'][0], id=i) for i in range(102)]
+        cache.save(DAY1, dict(total_count=101, workflow_runs=rows[:100]))
+        cache.save(J101 + '#attempt=1', dict(total_count=101, jobs=jobs[:100]))
+        self.serve({DAY1: [ok(dict(total_count=102, workflow_runs=rows[:100]))],
+                    DAY1[:-1] + '2': [ok(dict(total_count=102, workflow_runs=rows[100:]))],
+                    J101: [ok(dict(total_count=102, jobs=jobs[:100]))],
+                    J101[:-1] + '2': [ok(dict(total_count=102, jobs=jobs[100:]))]})
+        days = ('--since', '2026-11-01', '--until', '2026-11-01')
+        code, doc = self.numbers(days=days)
+        self.assertEqual(code, 0, self.err)
+        self.assertEqual(doc['days']['total']['runs'], 102)
+        self.assertCountEqual([c[-1] for c in self.calls()], self.routes.keys())
+        self.assertEqual(self.numbers(days=days)[1]['requests'], 0)
+
+    def test_split_short_and_unsplittable_cap_leave_the_next_day_readable(self):
+        for short in (True, False):
+            shutil.rmtree(self.cache, True)
+            calls = []
+
+            def get(api, key, kind):
+                calls.append(key)
+                if key in (DAY2, J201):
+                    return PAGES[key]
+                if key == DAY1 or not short:
+                    return PAGES[DAY1]
+                return dict(total_count=0, workflow_runs=[])
+
+            with mock.patch.object(M, 'SEARCH_CAP', 3), mock.patch.object(M.Api, 'get', get):
+                code, doc = self.numbers()
+            self.assertEqual(code, 3)
+            self.assertIn('split lists short' if short else 'run search cap', doc['incomplete'])
+            self.assertEqual(calls[-2:], [DAY2, J201])
+
+    def test_an_inconsistent_page_at_the_reserve_still_stops_the_reader(self):
+        self.routes[J101] = [ok(dict(total_count=1, jobs=[]), **{'X-Ratelimit-Remaining': '900'})]
+        self.serve(self.routes)
+        code, doc = self.numbers()
+        self.assertEqual(code, 3)
+        self.assertIn('inconsistent jobs page 1 for run 101', doc['incomplete'])
+        self.assertIn('900 left, reserve 1000', doc['incomplete'])
+        self.assertEqual([c[-1] for c in self.calls()], [DAY1, DAY2, J101])
+
     def test_runs_and_jobs_over_several_pages(self):
         runs = [{'id': 300 + i, 'path': '.github/workflows/ci.yml', 'status': 'completed', 'conclusion': 'success',
                  'run_attempt': 1, 'created_at': '2026-11-01T08:00:00Z'} for i in range(150)]
@@ -204,11 +269,12 @@ class Paging(Case):
                          f'{R}?created=2026-11-01T12:00:00Z..2026-11-01T23:59:59Z&per_page=100&page=1')
         d1 = PAGES[DAY1]['workflow_runs']
         routes = {k: [ok(v)] for k, v in PAGES.items()}
-        routes[DAY1] = [ok({'total_count': 1500, 'workflow_runs': d1})]
+        routes[DAY1] = [ok({'total_count': 4, 'workflow_runs': d1[:3]})]
         routes[first] = [ok({'total_count': 3, 'workflow_runs': [r for r in d1 if r['created_at'] < '2026-11-01T12']})]
         routes[second] = [ok({'total_count': 1, 'workflow_runs': [r for r in d1 if r['created_at'] >= '2026-11-01T12']})]
         self.serve(routes)
-        code, doc = self.numbers()
+        with mock.patch.object(M, 'SEARCH_CAP', 3):
+            code, doc = self.numbers()
         self.assertEqual(code, 0, self.err)
         self.assertEqual(doc['days']['2026-11-01']['runs'], 4)
         self.assertIn(first, [c[-1] for c in self.calls()])
@@ -391,7 +457,7 @@ class State(Case):
             ('job completed_at empty', 'jobs', lambda b: [j.update(completed_at=None) for j in b['jobs']]),
             ('job without runner_name', 'jobs', lambda b: [j.pop('runner_name') for j in b['jobs']]),
             ('job without status', 'jobs', lambda b: [j.pop('status') for j in b['jobs']]),
-            ('job not completed', 'jobs', lambda b: [j.update(status='in_progress') for j in b['jobs']]),
+            ('job not finished', 'jobs', lambda b: [j.update(status='in_progress', conclusion=None) for j in b['jobs']]),
             ('job without conclusion', 'jobs', lambda b: [j.pop('conclusion') for j in b['jobs']]),
             ('run without status', 'workflow_runs', lambda b: [r.pop('status') for r in b['workflow_runs']]),
             ('run without conclusion', 'workflow_runs', lambda b: [r.pop('conclusion') for r in b['workflow_runs']]),
@@ -427,16 +493,13 @@ class State(Case):
         def no_start(p):
             p[J101]['jobs'][0]['started_at'] = None   # completed, reached a runner, no start: 0 seconds if saved
 
-        def emptied(p):
-            p[J102]['jobs'] = []   # total_count still 2
-
         def no_created(p):
             p[J201]['jobs'][0]['created_at'] = None
 
         def run_no_conclusion(p):
             p[DAY2]['workflow_runs'][0].pop('conclusion')
 
-        for what, ep, change in (('runner job without start', J101, no_start), ('jobs emptied', J102, emptied),
+        for what, ep, change in (('runner job without start', J101, no_start),
                                  ('job without created_at', J201, no_created),
                                  ('run without conclusion', DAY2, run_no_conclusion)):
             shutil.rmtree(self.cache, True)
@@ -1124,6 +1187,42 @@ class Batch(Case):
         self.numbers('--jobs', 'batch')
         self.assertEqual([q['variables']['ids'] for q in self.queries()], [['WFR_101', 'WFR_102', 'WFR_201'],
                                                                            ['WFR_201']])
+
+    def test_a_job_github_never_finishes_is_closed_a_day_after_its_run_in_both_reads(self):
+        # #3305: a job still queued, and one in progress although it has its result and end, on completed runs.
+        ends = {'status': 'queued', 'conclusion': None, 'completed_at': None}
+        for r in self.pages[DAY1]['workflow_runs'] + self.pages[DAY2]['workflow_runs']:
+            r['updated_at'] = '2026-11-03T12:00:00Z'   # 24 hours before NOW: not yet over the limit
+        self.pages[J102]['jobs'][1].update(ends, started_at='2026-11-01T11:00:00Z')
+        self.pages[J201]['jobs'][0]['status'] = 'in_progress'
+        nodes = [NODES[101], node(102, NODES[102]['checkSuite']['checkRuns']['nodes'][0], check_run(
+            5, None, '2026-11-01T11:00:00Z', None, status='QUEUED')), node(201, check_run(
+                6, 'SUCCESS', '2026-11-02T09:20:00Z', '2026-11-02T09:50:00Z', status='IN_PROGRESS'))]
+        self.serve({**{k: [ok(v)] for k, v in self.pages.items()},
+                    'graphql': [gql(*nodes), gql(nodes[1])] * 2})
+        count = lambda doc: [doc['days']['total'][k] for k in (
+            'ci_hours', 'jobs_result_unknown', 'still_queued_jobs', 'never_started_jobs', 'runs_without_jobs')]
+        for mode, asked in (('rest', J102), ('batch', 'graphql')):
+            with self.subTest(mode):
+                shutil.rmtree(self.cache, True)
+                if os.path.exists(self.log):
+                    os.unlink(self.log)
+                self.clock = NOW
+                code, doc = self.numbers('--jobs', mode)
+                self.assertEqual((code, count(doc)[:2], count(doc)[3:]), (0, [3.25, 0], [0, 0]), self.err)
+                self.clock = NOW + 1   # only the young unsettled run is asked for again, and now closed
+                n = len(self.calls())
+                code, doc = self.numbers('--jobs', mode)
+                self.assertEqual((code, count(doc)), (0, [3.25, 1, 0, 0, 0]), self.err)
+                self.assertEqual([c[-1] for c in self.calls()[n:]], [asked])
+                code, doc = self.numbers('--jobs', mode)
+                self.assertEqual((code, count(doc), doc['requests']), (0, [3.25, 1, 0, 0, 0], 0), self.err)
+        self.assertIn('never finished (result unknown): 1', self.run_main()[1])
+
+    def test_a_re_run_still_going_is_not_closed_by_the_age_of_the_attempt_before_it(self):
+        run = {'id': 7, 'run_attempt': 1, 'status': 'completed', 'updated_at': '2026-11-01T00:00:00Z'}
+        jobs = [{'id': a, 'run_attempt': a, 'status': 'queued'} for a in (1, 2)]
+        self.assertEqual([j['status'] for j in M.close_jobs({'jobs': jobs}, run)['jobs']], ['result_unknown', 'queued'])
 
     def test_graphql_points_count_in_a_share_of_their_own(self):
         share_file = os.path.join(self.d, 'share.json')

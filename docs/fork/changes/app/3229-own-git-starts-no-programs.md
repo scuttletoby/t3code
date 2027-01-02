@@ -1,0 +1,5 @@
+- Change: Git commands T3 starts on its own (checkpoints, status, diffs, background fetches, automatic pulls) start no program that Git's settings name: no hooks, no file monitor command, no diff or merge tools, and no filters except Git LFS and git-crypt. Files of any other filter go into a checkpoint as they are on disk and come back the same; only line endings follow Git's own settings, as for any text file. Commits, pushes, pulls and checkouts someone asked for stay as Git does them.
+- Why: such a program can be a file an agent wrote, so T3 would run it outside the agent's limits without anyone asking.
+- Setting: none.
+- Default: always.
+- PR: [#3424](https://github.com/scuttletoby/t3code/pull/3424)

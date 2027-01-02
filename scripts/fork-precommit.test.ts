@@ -128,6 +128,7 @@ process.exitCode = spawnSync("vp", args, { stdio: "inherit" }).status ?? 1;
       : [];
   return {
     git,
+    hooks,
     write,
     calls,
     commit: (opts?: GitOptions) => git(["commit", "-q", "-m", "change"], opts),
@@ -201,6 +202,34 @@ describe("pre-commit hook", () => {
     assert.match(committed, /^export const v11 = 11;$/m, "the unstaged hunk is not committed");
     assert.match(s.read("part.ts"), /^export const v11 = 999;$/m, "the hunk is still in the file");
     assert.match(s.git(["diff", "--name-only"]).stdout, /^part\.ts$/m, "and still unstaged");
+  });
+
+  it("the hook's linter runs without type information, which CI's Lint job has (#2840)", () => {
+    using s = scratch();
+    s.write(
+      "scripts/lint-staged.ts",
+      NodeFS.readFileSync(NodePath.join(ROOT, "scripts/lint-staged.ts"), "utf8"),
+    );
+    // In the linter's place: the lint options the config gives it, and its arguments.
+    s.write(
+      "node_modules/@effect/tsgo/dist/effect-tsgo.cjs",
+      `import(${JSON.stringify(NodeURL.pathToFileURL(NodePath.join(ROOT, "vite.config.ts")).href)}).then((m) =>
+  console.log(JSON.stringify([m.default.lint.options, process.argv.slice(2)])));\n`,
+    );
+    const run = (script: string, env: Record<string, string> = {}) =>
+      JSON.parse(
+        NodeChildProcess.spawnSync(process.execPath, [script, "a.ts"], {
+          cwd: NodePath.join(s.hooks, "../repo"),
+          env: { ...process.env, ...env },
+          encoding: "utf8",
+        }).stdout,
+      );
+    const [options, args] = run("scripts/lint-staged.ts");
+    assert.deepInclude(options, { typeAware: false, typeCheck: false });
+    assert.include(args, "--report-unused-disable-directives-severity=off");
+    assert.include(args, "a.ts");
+    const [ci] = run("node_modules/@effect/tsgo/dist/effect-tsgo.cjs");
+    assert.deepInclude(ci, { typeAware: true, typeCheck: true });
   });
 
   it("a lint error refuses the commit and keeps the change staged; run again, it commits", () => {

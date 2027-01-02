@@ -105,6 +105,7 @@ import {
   type ThreadRowItemContent,
   TITLE_TEXT_LAYOUT,
 } from "./ThreadRowLines.tsx";
+import * as ForkRoles from "../../fork/threadRoles/forkThreadRoleMenu.ts"; // Fork (thread roles)
 
 // apps/mobile's ThreadListRow (features/threads/thread-list-items.tsx) and its metrics: body
 // text 16/23, label text 13/17, a 20 pt project icon, 20/10 row padding.
@@ -1415,6 +1416,7 @@ function ThreadListRowView(props: ThreadRowData) {
           snoozedUntil === undefined ? false : Actions.snoozeThread(thread, snoozedUntil),
         );
     }
+    if (ForkRoles.runIfForkRolePick(thread, id)) return; // Fork (thread roles)
     if (id.startsWith("group:join:")) {
       const groupId = id.slice("group:join:".length);
       const group = appAtomRegistry
@@ -1492,6 +1494,7 @@ function ThreadListRowView(props: ThreadRowData) {
       threadGroups,
       resolve: m,
     });
+    ForkRoles.addForkRoleEntry(menu, thread); // Fork (thread roles)
     return triageOnly ? filterMenu(menu, (id) => TRIAGE_ACTION_IDS.has(id)) : menu;
   };
 

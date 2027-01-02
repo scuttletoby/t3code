@@ -1,0 +1,7 @@
+{
+  "why": "Every cloud voice request leaves through this one execute(); noCloudVoice (fork/protectedAccount.ts) refuses it while a protected project is recorded.",
+  "added": [
+    "import { noCloudVoice } from \"../fork/protectedAccount.ts\"; // Fork",
+    "noCloudVoice(settings, request),"
+  ]
+}

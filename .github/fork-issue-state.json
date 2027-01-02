@@ -4,5 +4,18 @@
     "requireFrom": 1800,
     "mergedSince": "2026-12-07",
     "exemptBranches": ["fork-follow/candidate"]
+  },
+  "machines": {
+    "kinds": ["Windows PC", "Windows Server without a window", "Mac", "Linux"],
+    "from": 3440,
+    "free": [
+      "fork-ci/*",
+      "evals/*",
+      ".t3code/*",
+      "apps/docs/*",
+      "oxlint-plugin-t3code/*",
+      "*/testkit/*",
+      "*.testkit.ts"
+    ]
   }
 }

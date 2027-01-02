@@ -46,16 +46,18 @@ const GOOD = {
 };
 
 describe("placement setting", () => {
-  it("reads an old or empty settings file as off, with no needs", () => {
-    for (const file of [{}, { defaultAutoPull: false }, { placement: {} }]) {
+  it("defaults fresh installs to enforce and reads a sparse saved placement block as off", () => {
+    for (const file of [{}, { defaultAutoPull: false }]) {
       const settings = decodeSettings(file);
-      expect(settings.placement).toEqual(OFF);
       expect(settings.placement).toEqual(DEFAULT_PLACEMENT_SETTINGS);
+      expect(settings.placement.mode).toBe("enforce");
       expect(settings.placementNeeds).toEqual([]);
       // Nothing to report: no kept text, no problem.
       expect(Object.hasOwn(settings.placement, "unreadable")).toBe(false);
       expect(Object.hasOwn(settings.placement, "problem")).toBe(false);
     }
+    // A saved sparse placement object without mode stays off.
+    expect(decodeSettings({ placement: {} }).placement).toEqual(OFF);
     // A missing field takes its default; the others keep theirs.
     expect(decodeSettings({ placement: { mode: "advise" } }).placement).toEqual({
       ...OFF,

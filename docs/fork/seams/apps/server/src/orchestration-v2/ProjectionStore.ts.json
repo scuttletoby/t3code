@@ -1,5 +1,5 @@
 {
-  "why": "#350: a completed quiet handoff run (the fork's relay of a finished run to the agent that handed off) reads as upstream's stopped run (latestRunStopRequested) in both thread shell reads, the JavaScript one and the SQL one, so the browser's turn notice and the relay stay quiet through upstream's own gates. The rule is in apps/server/src/fork/handoff/handoffShell.ts; tested in apps/server/src/fork/handoff/handoffShell.test.ts. Drop it if upstream gets its own quiet mark for a run. Probe recent completed runs first for waiting link cards. Reuse the normal event time update when the provider thread is already active. Expose Supervisor's pending-background child pre-filter (`apps/server/src/fork/supervise/backgroundReads.ts`) through the store.",
+  "why": "#350: a completed quiet handoff run (the fork's relay of a finished run to the agent that handed off) reads as upstream's stopped run (latestRunStopRequested) in both thread shell reads, the JavaScript one and the SQL one, so the browser's turn notice and the relay stay quiet through upstream's own gates. The rule is in apps/server/src/fork/handoff/handoffShell.ts; tested in apps/server/src/fork/handoff/handoffShell.test.ts. Drop it if upstream gets its own quiet mark for a run. Probe recent completed runs first for waiting link cards. Reuse the normal event time update when the provider thread is already active. Expose Supervisor's pending-background child pre-filter (`apps/server/src/fork/supervise/backgroundReads.ts`) through the store. Pass the owner when projecting background work so saved helper waits cannot alert after restart, including in the phone relay. (#3268) #3119: the unread-steers recovery read also finds child results a turn took but never reported read (one SQL line). #3430: one thread with unreadable data no longer fails the usage-limit and subagent-result reads of every thread; upstream's #65251, #66019 and #69191 do the same inside its own lines, so these go once the fork has them.",
   "added": [
     "import * as ForkHandoffShell from \"../fork/handoff/handoffShell.ts\"; // Fork: quiet handoff runs",
     "...ForkHandoffShell.quietHandoffShellMark(projection, latestRun), // Fork: reads as stopped",
@@ -10,6 +10,14 @@
     ") = 1",
     "import * as ForkBackgroundReads from \"../fork/supervise/backgroundReads.ts\";",
     "readonly pendingBackgroundChildren: ForkBackgroundReads.PendingBackgroundChildrenRead;",
-    "...ForkBackgroundReads.makeBackgroundReads(sql, providerThreadHasPendingBackgroundTasks),"
+    "...ForkBackgroundReads.makeBackgroundReads(sql, providerThreadHasPendingBackgroundTasks),",
+    "backgroundOwner: projection.thread,",
+    "backgroundOwner: thread,",
+    "backgroundOwner: thread,",
+    "OR (item.type = 'notification' AND json_extract(item.payload_json, '$.source.kind') = 'delegated_task' AND json_extract(item.payload_json, '$.outcome') <> 'updated')",
+    "import * as ForkUnreadableThreads from \"../fork/unreadableThreads.ts\";",
+    "...ForkUnreadableThreads.isolateLimitReads(sql, readOnReader(getLimitRecoveryCandidates)),",
+    "AND json_valid(task.payload_json) -- Fork: one damaged row fails every thread's read",
+    "AND (status <> 'queued' OR json_valid(payload_json)) -- Fork: as above"
   ]
 }

@@ -10,6 +10,7 @@ import type {
   ServerSettingsError,
 } from "@t3tools/contracts";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
+import { usageProbeTime } from "@t3tools/provider-core/server/usageLimits";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -31,7 +32,7 @@ export { effectiveIntervalMs };
 const MAX_BACKOFF_MS = 2 * 60 * 60 * 1000;
 /** A refresh still running after this counts as failed, and is interrupted. */
 export const REFRESH_TIMEOUT_MS = 2 * 60 * 1000;
-/** A provider check stamped further ahead than this came from a clock that was ahead. */
+/** A usage read stamped further ahead than this came from a clock that was ahead. */
 const FUTURE_SLACK_MS = 5 * 60 * 1000;
 
 export interface RefreshTarget {
@@ -68,9 +69,14 @@ function canRefresh(snapshot: ServerProvider): boolean {
   );
 }
 
-/** Due when the last provider check is an interval old, or stamped by a clock that was ahead. */
+/**
+ * Due when the last full usage read is an interval old, or stamped by a clock that was ahead. Not
+ * the provider check: a usage read leaves its time as it was, so every sweep would read again.
+ */
 function isDue(snapshot: ServerProvider, nowMs: number, intervalMs: number): boolean {
-  const checkedMs = Date.parse(snapshot.checkedAt);
+  const readAt = usageProbeTime(snapshot);
+  if (readAt === undefined) return true;
+  const checkedMs = Date.parse(readAt);
   return nowMs - checkedMs >= intervalMs || checkedMs - nowMs > FUTURE_SLACK_MS;
 }
 
@@ -81,7 +87,8 @@ function isDue(snapshot: ServerProvider, nowMs: number, intervalMs: number): boo
 function gotNewReading(before: ServerProvider, after: ServerProvider): boolean {
   const next = after.usageLimits;
   if (next === undefined || next.unavailable !== undefined) return false;
-  return next.checkedAt !== before.usageLimits?.checkedAt;
+  // The same time `isDue` uses: limits streamed by a running turn are not a read of ours.
+  return usageProbeTime(after) !== usageProbeTime(before);
 }
 
 export function backoffMs(intervalMs: number, failures: number): number {
@@ -139,6 +146,7 @@ export const make = Effect.fn("HeadlessUsageRefresher.make")(function* (deps: Re
     nowMs: number,
   ) {
     const exit = yield* refreshUsage().pipe(
+      Effect.annotateLogs({ instanceId: target.instanceId }),
       Effect.timeoutOption(Duration.millis(REFRESH_TIMEOUT_MS)),
       Effect.exit,
     );

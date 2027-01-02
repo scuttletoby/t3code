@@ -1,0 +1,20 @@
+{
+  "00076a37ff0bd84b": "Usa una suscripción a Claude o una cuenta de Anthropic Console.",
+  "0af7f2aa07a7e954": "Configura un agente para enviar un mensaje",
+  "1260ea865206c8d2": "Usa tu cuenta de Muse o una clave de API de Meta.",
+  "3cd0100b64ca899b": "Se ejecuta en este equipo sin necesidad de una cuenta.",
+  "4f86b22d88ffc4fa": "Usa tu cuenta de ChatGPT o una clave de API de OpenAI.",
+  "604e61386d0e6b9b": "El uso aparecerá aquí cuando configures un agente.",
+  "64e3f6958eb0cef8": "Inicia sesión en fx con tu proveedor de modelos.",
+  "6e3bf40d2282b365": "Muestra primero el hilo principal de cada proyecto y agrupa los demás en Otros hilos en este dispositivo.",
+  "7bd5da90d2e2729d": "Usa una cuenta de Google o una clave de API de Gemini.",
+  "8647f687030ac54f": "Usa una cuenta de Kiro.",
+  "887251e3e92b9c57": "Requiere un plan de pago de Grok Build.",
+  "94e44b4d8e600fd7": "Configurar modelo local",
+  "aa78a8ca0a26b798": "Instalación",
+  "c0d61b5c2d3c9d8f": "El asistente puede leer hilos de varios proyectos, enviar mensajes e iniciar tareas. Un asistente nuevo usa tu modo de permisos predeterminado. Puedes cambiarlo en el hilo. Las respuestas usan tu cuenta de Claude o Codex. Tus propios servidores MCP están desactivados en este hilo. Desactiva esta opción para ocultar el acceso directo y poder cambiar el nombre del hilo, archivarlo o eliminarlo.",
+  "d0830e72c983ddbe": "Aún no está instalado",
+  "d2d38ff226712364": "Abre Incidencias en este dispositivo para ver preguntas, inicios de sesión y otros pasos que requieren tu atención. Desactiva esta opción para abrir la lista completa de incidencias.",
+  "dffe3a6195e26938": "La cuenta necesaria depende del agente.",
+  "e3655766e6657b7d": "La cuenta necesaria depende del modelo que elijas."
+}

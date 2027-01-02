@@ -63,7 +63,7 @@ case "$1 ${2:-}" in
       prev="$a"
     done
     [[ -e "$s/issues.json" ]] || echo '[]' > "$s/issues.json"
-    jq --arg t "$t" '. + [{number: 7, title: $t, author: {login: "app/github-actions", is_bot: true}}]' \
+    jq --arg t "$t" '. + [{number: (7 + ([.[] | select(.author.is_bot)] | length)), title: $t, author: {login: "app/github-actions", is_bot: true}}]' \
       "$s/issues.json" > "$s/issues.tmp" && mv "$s/issues.tmp" "$s/issues.json"
     echo "https://github.example.invalid/o/r/issues/7"
     ;;
@@ -74,6 +74,7 @@ case "$1 ${2:-}" in
   "issue edit") [[ ! -e "$s/edit.fail" ]] || { echo "could not add label: 'type:bug' not found" >&2; exit 1; } ;;
   "issue close")
     [[ -e "$s/close.fail" ]] && exit 1
+    [[ ! -e "$s/close-$3.fail" ]] || exit 1
     jq --argjson n "$3" 'map(select(.number != $n))' "$s/issues.json" > "$s/issues.tmp" && mv "$s/issues.tmp" "$s/issues.json"
     ;;
   *) echo "fake gh: unexpected call: gh $*" >&2; exit 97 ;;
@@ -149,6 +150,23 @@ run success
 expect "a success closes the issue" 'rc_is 0 && called "gh issue close 7" && [[ "$(issues)" -eq 0 ]]'
 run success
 expect "a success with no issue does nothing more" 'rc_is 0 && [[ "$(calls | grep -c "issue close")" -eq 1 ]]'
+reset
+jq -n '{jobs: [{id: 31, name: "Preflight", conclusion: "failure",
+    steps: [{name: "Schema", conclusion: "failure"}]}, {id: 32, name: "Build", conclusion: "failure"}]}' > "$root/state/jobs.json"
+for id in 31 32; do echo '[]' > "$root/state/annotations-$id.json"; done
+GITHUB_RUN_ID=11 run failure --by-step
+GITHUB_RUN_ID=12 run failure --by-step
+expect "two release causes keep separate issues and a repeat updates each" \
+  'rc_is 0 && [[ "$(issues)" == 2 ]] && called "Preflight / Schema" && called "issue comment 7" && called "issue comment 8"'
+touch "$root/state/close-8.fail"
+run success --by-step
+expect "a partial close stays red and leaves the remaining alert" 'rc_is 1 && [[ "$(issues)" == 1 ]]'
+rm -f "$root/state/close-8.fail"
+run success --by-step
+run success --by-step
+expect "the next good release finishes the close and a repeat does nothing" \
+  'rc_is 0 && [[ "$(issues)" == 0 ]] && [[ "$(calls | grep -c "issue close")" == 3 ]]'
+
 reset; touch "$root/state/edit.fail"; run failure
 expect "a repository without the labels still gets its one issue" \
   'rc_is 1 && [[ "$(issues)" -eq 1 ]] && says "Opened https://github.example.invalid/o/r/issues/7. Could not label it."'

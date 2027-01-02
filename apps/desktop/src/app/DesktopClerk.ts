@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { msg } from "gt-i18n";
 
+import { isForkRelease } from "@t3tools/shared/forkReleases";
 import { codexAuthDeliveryUrl, readCodexAuthHandoff } from "@t3tools/shared/codexAuthHandoff";
 import { receiveCodexAuthCallback, CodexAuthCallbackError } from "./CodexAuthCallback.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
@@ -108,6 +109,7 @@ const decodeLaunchInstanceMetadata = Schema.decodeUnknownOption(
 );
 
 function createDesktopClerkBridge(tokenDirectory: string, isDevelopment: boolean) {
+  if (isForkRelease) tokenDirectory += "-fork"; // Never reuse a stock desktop login.
   return createClerkBridge({
     storage: storage({ path: tokenDirectory }),
     manageSingleInstanceLock: false,

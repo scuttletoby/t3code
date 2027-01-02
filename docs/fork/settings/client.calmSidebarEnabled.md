@@ -1,12 +1,11 @@
 # `client.calmSidebarEnabled`
 
-Default: `false`, which leaves the machine as upstream's. Decided in [#139](https://github.com/scuttletoby/t3code/issues/139).
+Default: `true`, which differs from upstream's. Decided in [#3249](https://github.com/scuttletoby/t3code/issues/3249).
 
 Turns on the calm sidebar on this device: the threads in `server.threadRoles` go to the top, and the
 other top-level threads fold into one closed group with a count of those waiting for you
-([#139](https://github.com/scuttletoby/t3code/issues/139)). Off (the default): upstream's sidebar.
-It is a client setting, so each device chooses: calm on a phone, the full list on a desktop. A
-client settings file without it reads as off. Switch it in **Settings → Fork → Calm sidebar**.
+([#139](https://github.com/scuttletoby/t3code/issues/139)). Turn it off to use the standard sidebar.
+It is a client setting, so each device chooses: calm on a phone, the full list on a desktop. Existing devices keep their previous setting. Switch it in **Settings → Fork → Calm sidebar**.
 
 On the web, with it on:
 
@@ -75,15 +74,11 @@ object, so the list is exactly upstream's. Two upstream files hold the seam line
 `<ForkCalmHomeSettings />` on the General settings page. Upstream's keyboard jump shortcuts still
 count upstream's order.
 
-The phone sets roles in the same place, below the switch: **Thread roles** (one section per connected
-machine that has the setting, with the machine's name when there are several). Each row is a role:
-the assistant, then one orchestrator per project that is not archived (a scratch project gets none),
-then any other pointer (an archived or unknown project), so it can be removed. A row names the
-thread that holds it, or None, and the same mark as the web list when that thread cannot hold it now.
-Tapping a row opens the threads that would hold the role (live, unarchived top-level threads; for an
-orchestrator, of its project), newest first, at most 20, and Remove role when one holds it. A pick is
-one settings save: it gives that role alone to the thread (its old holder loses it), and Remove
-clears that one pointer. Without the right to change the machine's settings the rows only show. The
-phone's thread rows have no Role menu entry, which would need new seam lines. The list rules
-(`roleSlots`, `roleCandidates`, `setRolePatch`, and the web list's `roleListEntries`) live in
+The phone lists the roles in the same place, below the switch: **Thread roles** (one section per
+connected machine that has the setting, with the machine's name when there are several), a row per
+pointer with the thread that holds it and the same mark as the web list when it cannot hold it now.
+Tapping a row offers Remove role, which clears that one pointer; the assistant T3 keeps and a machine
+whose settings this phone may not change only show. A role is given in one place, the thread's menu
+(**Role**, [server.threadRoles.md](server.threadRoles.md)): press and hold a thread row, or tap the
+thread's title. The list rules (`roleListEntries`) live in
 `@t3tools/client-runtime/state/thread-roles`, shared with the web Settings list.

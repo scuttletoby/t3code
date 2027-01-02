@@ -1,8 +1,15 @@
 {
-  "why": "Fork issue 879 (S10 item 1): the phone's thread model picker shows each model of a provider that cannot run the thread's MCP profile as unavailable, with the reason as its subtitle. Three lines in ExistingThreadSettingsRouteScreen: an import; one hook call with the other hooks (before the early return); and one spread after upstream's providerGroups prop that replaces it only when a provider is refused, so upstream's line stays. Code in fork/mcpProfilePick/mcpProfilePick.ts.",
+  "why": "Fork issue 879 (S10 item 1): the phone's thread model picker shows each model of a provider that cannot run the thread's MCP profile as unavailable, with the reason as its subtitle. Three lines in ExistingThreadSettingsRouteScreen: an import; one hook call with the other hooks (before the early return); and one spread after upstream's providerGroups prop that replaces it only when a provider is refused, so upstream's line stays. Code in fork/mcpProfilePick/mcpProfilePick.ts. Scheduled tasks (#3265) follow the selected project's permissions until the user chooses a mode.",
   "added": [
     "import * as ForkMcpPick from \"../../fork/mcpProfilePick/mcpProfilePick\"; // Fork (MCP profiles)",
     "const forkMcpProfile = ForkMcpPick.useThreadProfile(threadKey); // Fork (MCP profiles)",
-    "{...ForkMcpPick.groupsProps(modelOptions, forkMcpProfile)} // Fork (MCP profiles): after upstream's own"
+    "{...ForkMcpPick.groupsProps(modelOptions, forkMcpProfile)} // Fork (MCP profiles): after upstream's own",
+    "readonly taskMode?: RuntimeMode;",
+    "// Changing a model must not pin or replace the task's permission.",
+    "if (props.taskMode) return props.onClose();",
+    "...(props.taskMode && { runtimeMode: props.taskMode }),",
+    "const stored =",
+    "!label && runtimeModeChoicesForSupportedModes([session.runtimeMode])[0];",
+    "if (stored) return m(stored.label);"
   ]
 }

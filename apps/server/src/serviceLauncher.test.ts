@@ -1,3 +1,4 @@
+import { remote as bootUpdate } from "./cloud/forkWindowsService.cases.ts";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- the free-space probe is a plain Promise callback.
 import * as NodeFS from "node:fs";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- models the service manager reading disk through the launcher's Promise callback.
@@ -971,6 +972,8 @@ if (context.update?.status === "pending") {
         assert.equal(unit.reloads, 1);
       }),
   );
+
+  it.effect("keeps the Windows boot task on remote update", bootUpdate(commitUpdate));
 
   // regression: #17225 a remote update moves a versioned launch agent onto the fixed launcher once
   it.effect("moves a versioned launch agent onto the fixed launcher when it commits", () =>

@@ -22,8 +22,7 @@ export interface AnswerHere {
 
 /**
  * Where an open card is answered from this app: the asking thread on its machine, when that
- * machine is the parent's or one this app is connected to now. A task's question or approval is
- * left to upstream's cards; a card last seen on an offline machine is not answered. `null`:
+ * machine is the parent's or one this app is connected to now. A card last seen on an offline machine is not answered. `null`:
  * answered there.
  */
 export function answerHere(
@@ -32,7 +31,7 @@ export function answerHere(
   connected: ReadonlyArray<EnvironmentId>,
 ): AnswerHere | null {
   if (entry.status !== "open" || entry.promptId === null || entry.kind === null) return null;
-  if (entry.taskId !== null && entry.kind !== "secret" && entry.kind !== "pairing") return null;
+
   const environmentId = entry.machine === null ? parent.environmentId : entry.machine.environmentId;
   if (!connected.includes(environmentId)) return null;
   return {

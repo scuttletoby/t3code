@@ -298,7 +298,7 @@ def _disk(cfg, db_bytes, add, live_version, target_sha):
         except journal.Refused as e:
             add('free disk', False, str(e))
             return
-        reflink = coldcopy.supports_reflink(data, backup_parent)
+        reflink = coldcopy.restores_by_reflink(data, backup_parent)
         if reflink:
             writes, why = space.for_check(cfg, live_version, target_sha, db_bytes)  # as rehearse and switch count
             need, have = writes + coldcopy.reflink_overhead(db_bytes) + floor, free(data)
@@ -510,6 +510,12 @@ SSH_OK_HELP = ('go on although SSH sessions hold connections to the T3 port (a T
                'start a server of its own while T3 is stopped; a switch stops such servers)')
 
 
+def _update_origin(parser):
+    origin = parser.add_mutually_exclusive_group()
+    origin.add_argument('--automatic', action='store_true', help=AUTOMATIC_HELP)
+    origin.add_argument('--manual-update', action='store_true', help=argparse.SUPPRESS)
+
+
 def _seconds(text):
     value = int(text)
     if value <= 0:
@@ -554,6 +560,11 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     p.add_argument('--lose-work-since', metavar='TIME', help="W1 by hand: the copy's time, as `back` prints it")
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-switch unit')
+    p = sub.add_parser('copy-database', help='a copy of the live database to look at, made while T3 runs',
+                       description='Copies the live T3 database to a new file while T3 runs, as one moment of it, '
+                                   'without holding up its reads and writes as cp does (#3459). Refused when the disk '
+                                   'has too little room or the file exists. Changes nothing in the T3 home.')
+    p.add_argument('file', help='the new file, outside the T3 home')
     sub.add_parser('quiet', help='read only: is the live T3 busy? (bin/t3-golive-quiet is the no-argument form)',
                    description='Read only: asks the live server which threads are working (its activity probe, '
                                'fork setting server.activityProbe); alwaysOnThreads do not hold the window with '
@@ -586,7 +597,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     p.add_argument('--target', help='switch to this exact version instead of golive.targetVersion')
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-switch unit')
-    p.add_argument('--automatic', action='store_true', help=AUTOMATIC_HELP)
+    _update_origin(p)
     p = sub.add_parser('stage-plan', help='list staged releases a verified switch would remove, with byte counts')
     p.add_argument('--keep', type=int, help='preview keeping this many extra releases, even when cleanup is off')
     p.add_argument('--target', help='also protect this exact target version')
@@ -604,7 +615,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     p.add_argument('--ssh-clients-ok', action='store_true', help=SSH_OK_HELP)
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-rollout unit')
-    p.add_argument('--automatic', action='store_true', help=AUTOMATIC_HELP)
+    _update_origin(p)
     sub.add_parser('update-request', help='what T3 runs for an in-app update (bin/t3-golive-update, the fork setting '
                    'updateCommand): start the switch', description='Run by T3 (bin/t3-golive-update) for the button, '
                    'a client\'s request or automatic updates, with T3CODE_UPDATE_TARGET_VERSION and '
@@ -706,6 +717,9 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     except osadapter.Unsupported as e:
         print(f't3-golive: {e}', file=err)
         return 2
+    if args.command == 'copy-database':
+        from golive import dbcopy
+        return dbcopy.main(cfg, args.file, out, err)
     if args.command == 'quiet':
         from golive import quiet
         return quiet.main(cfg, adapter, out)
@@ -718,6 +732,8 @@ def main(argv, out=sys.stdout, err=sys.stderr):
             return switch.follow(cfg, adapter, args.follow_tag, out, err)
         if args.command == 'update-request':
             return switch.update_request(cfg, adapter, os.environ, out, err)
+        if args.command in ('switch', 'rollout'):
+            cfg.manual_update = args.manual_update
         if args.command == 'rollout':
             return switch.main_rollout(cfg, adapter, args.here, args.owner_says_go, out, err,
                                        ssh_clients_ok=args.ssh_clients_ok, target=args.target,

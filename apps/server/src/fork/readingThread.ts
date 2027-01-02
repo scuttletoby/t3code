@@ -1,6 +1,6 @@
 /**
- * Fork (issue 808): the thread a person reads for a waiting thread, as pure logic over what the
- * caller read. It walks who started each thread up to the top; a broken chain falls back to the
+ * Agent wakes and peer discovery follow the full chain. Chat cards use cardReader below. The
+ * agent walk follows starters up to the top. A broken chain falls back to the
  * project's orchestrator, then the assistant, then the "Waiting on you" list: never nowhere.
  */
 import type { EnvironmentId, ProjectId, ThreadId, ThreadRoles } from "@t3tools/contracts";
@@ -16,6 +16,7 @@ export interface ChainThread {
   readonly projectId: ProjectId;
   /** Lineage parent: a sub-agent's, a fork's or a side chat's. */
   readonly parentThreadId: ThreadId | null;
+  readonly fork?: boolean;
   /** A thread a linked machine started here for one of its threads. */
   readonly delegatedFrom: {
     readonly environmentId: EnvironmentId;
@@ -194,4 +195,21 @@ export function readingFrom(threadId: ThreadId, world: ReadingWorld): Reading {
     return fallback(entry, world, entry.deleted ? "deleted" : "archived");
   }
   return readingThread(entry, world);
+}
+
+/** A role assignment isn't evidence that a chat launched this helper. Agent routing still walks the full chain. */
+export function cardReader(asking: ChainThread, world: ReadingWorld): Reading {
+  const starter = world.startedBy(asking.id) ?? asking.delegatedFrom;
+  const lane = world.laneStartedBy(asking.id);
+  const localLane =
+    lane !== null && world.thread(lane)?.linkSessionId === asking.linkSessionId ? lane : null;
+  const environmentId = starter?.environmentId ?? world.here;
+  const threadId =
+    starter?.threadId ?? (asking.fork ? null : asking.parentThreadId) ?? localLane ?? asking.id;
+  if (environmentId !== world.here)
+    return world.linked(environmentId)
+      ? { type: "thread", environmentId, threadId, via: "chain", broken: null, leaving: asking.id }
+      : { type: "waiting_list", broken: "unknown_machine" };
+  if (live(world, threadId) === null) return { type: "waiting_list", broken: "missing" };
+  return { type: "thread", environmentId, threadId, via: "chain", broken: null };
 }

@@ -1,0 +1,5 @@
+- Change: A helper waiting for a background command no longer shows a question or marks the parent chat as needing input. Helpers can report a need to their parent or use `needs_you_step`. A chat waiting for you to sign in still shows the task.
+- Why: A background command may finish on its own. Only a real helper request gives you a question or approval to open.
+- Setting: none
+- Default: always
+- PR: [#3268](https://github.com/scuttletoby/t3code/issues/3268)

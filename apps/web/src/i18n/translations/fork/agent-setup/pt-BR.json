@@ -1,0 +1,20 @@
+{
+  "00076a37ff0bd84b": "Use uma assinatura do Claude ou uma conta do Anthropic Console.",
+  "0af7f2aa07a7e954": "Configure um agente para enviar uma mensagem",
+  "1260ea865206c8d2": "Use seu login do Muse ou uma chave de API da Meta.",
+  "3cd0100b64ca899b": "Roda neste computador sem precisar de conta.",
+  "4f86b22d88ffc4fa": "Use seu login do ChatGPT ou uma chave de API da OpenAI.",
+  "604e61386d0e6b9b": "O uso aparecerá aqui assim que você configurar um agente.",
+  "64e3f6958eb0cef8": "Entre no fx com seu provedor de modelos.",
+  "6e3bf40d2282b365": "Neste dispositivo, mostre primeiro a conversa principal de cada projeto e agrupe as demais em Outras conversas.",
+  "7bd5da90d2e2729d": "Use uma conta do Google ou uma chave de API do Gemini.",
+  "8647f687030ac54f": "Use uma conta do Kiro.",
+  "887251e3e92b9c57": "Requer um plano pago do Grok Build.",
+  "94e44b4d8e600fd7": "Configurar modelo local",
+  "aa78a8ca0a26b798": "Instalação",
+  "c0d61b5c2d3c9d8f": "O assistente pode ler conversas de vários projetos, enviar mensagens e iniciar tarefas. Um novo assistente usa seu modo de permissão padrão. Você pode alterá-lo na conversa. As respostas usam sua conta do Claude ou do Codex. Seus próprios servidores MCP ficam desativados nesta conversa. Desative esta opção para ocultar o atalho e poder renomear, arquivar ou excluir a conversa.",
+  "d0830e72c983ddbe": "Ainda não instalado",
+  "d2d38ff226712364": "Abra as issues neste dispositivo para ver perguntas, logins e outras etapas que precisam da sua atenção. Desative esta opção para abrir a lista completa de issues.",
+  "dffe3a6195e26938": "A conta necessária depende do agente.",
+  "e3655766e6657b7d": "A conta necessária depende do modelo que você escolher."
+}

@@ -5,8 +5,12 @@
  * save from the person at the screen; agents cannot change `threadRoles`. Docs: docs/fork/README.md.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
+import * as Schema from "effect/Schema";
+import { useGT } from "gt-react";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
 
+import { useLocalStorage } from "../../../hooks/useLocalStorage";
+import { CALM_HINT_KEY } from "../../fork/calmSidebar/calmSidebar.logic";
 import { updateClientSettings, useClientSettings } from "../../../hooks/useSettings";
 import { useProjects } from "../../../state/entities";
 import { useThreadShells } from "../../fork/forkThreadShells";
@@ -24,13 +28,15 @@ import {
 } from "@t3tools/client-runtime/state/thread-roles";
 
 export function CalmSidebarRow() {
+  const gt = useGT();
   const searchableSetting = useSearchableSetting();
+  const [, setShowHint] = useLocalStorage(CALM_HINT_KEY, false, Schema.Boolean);
   const enabled = useClientSettings((settings) => settings.calmSidebarEnabled);
   return (
     <SettingsRow
       {...searchableSetting("calm-sidebar")}
       devicePreference
-      description="On: each project's orchestrator goes on top of the sidebar; other threads fold into Other threads. Off (default): as usual. This device only."
+      description={gt`Show each project’s main thread first and group the rest under Other threads on this device.`}
       resetAction={
         enabled !== DEFAULT_CLIENT_SETTINGS.calmSidebarEnabled ? (
           <SettingResetButton
@@ -46,9 +52,10 @@ export function CalmSidebarRow() {
       control={
         <Switch
           checked={enabled}
-          onCheckedChange={(checked) =>
-            void updateClientSettings({ calmSidebarEnabled: Boolean(checked) })
-          }
+          onCheckedChange={(checked) => {
+            setShowHint(Boolean(checked));
+            void updateClientSettings({ calmSidebarEnabled: Boolean(checked) });
+          }}
           aria-label="Calm sidebar"
         />
       }

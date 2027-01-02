@@ -88,6 +88,7 @@ import {
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { onlyPicked } from "../fork/protectedAccount.ts"; // Fork
 import * as ModelPolicyBackstop from "../fork/modelPolicyBackstop.ts"; // Fork: model policy backstop
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
@@ -410,6 +411,7 @@ export class ThreadManagementBackgroundWaitError extends Schema.TaggedError<Thre
       "failed",
       "unmatched",
     ]),
+    delegated: Schema.optional(Schema.Literal(true)),
     unmatchedKind: Schema.optional(Schema.Literals(["finished", "never_listed"])),
     cause: Schema.optional(Schema.Defect()),
   },
@@ -419,6 +421,8 @@ export class ThreadManagementBackgroundWaitError extends Schema.TaggedError<Thre
       case "unsupported":
         return "This provider cannot mark background work as awaited.";
       case "user_action_unsupported":
+        if (this.delegated)
+          return "Subagents cannot set `needsUserAction`. Nothing was marked. Retry ordinary waits without it. For help, return a NEED: line to your parent or use needs_you_step.";
         return "This provider keeps the thread Working while it waits, so it cannot show that the wait needs the user. Nothing was marked. Tell the user in your message what they must do, then call again without `needsUserAction`.";
       case "unavailable":
         return "This thread has no live provider session.";
@@ -743,6 +747,7 @@ const make = Effect.gen(function* () {
         Effect.map((current) =>
           resolveProjectProviderInstanceEnabled(current, input.projectId, input.instanceId),
         ),
+        onlyPicked(serverSettings, input), // Fork
       );
 
   const hasReceipt: ThreadManagementServiceShape["hasReceipt"] = (commandId) =>
@@ -2171,6 +2176,8 @@ const make = Effect.gen(function* () {
       });
     }
     const needsUserAction = input.awaited && input.needsUserAction === true;
+    const refusal = needsUserAction && BackgroundWait.helperRefusal(records.thread);
+    if (refusal) return yield* new ThreadManagementBackgroundWaitError(refusal);
     if (needsUserAction && runtime.value.holdsTurnForBackgroundWait === true) {
       return yield* new ThreadManagementBackgroundWaitError({
         threadId: input.threadId,

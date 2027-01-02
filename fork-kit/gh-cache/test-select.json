@@ -3,8 +3,8 @@
   "inputs": [
     {
       "test": "fork-kit/gh-cache/**",
-      "reads": ["fork-kit/gh-cache/**"],
-      "why": "its own folder only: the wrapper, the installer and the fake gh"
+      "reads": ["fork-kit/common/user_kit.py", "fork-kit/gh-cache/**"],
+      "why": "its own folder (the wrapper, the installer and the fake gh) and the installers' shared user_kit.py"
     }
   ]
 }

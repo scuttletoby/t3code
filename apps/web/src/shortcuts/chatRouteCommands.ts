@@ -188,6 +188,7 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
             hasEnvironmentFilter,
             visibleGroups.length,
             groups.length,
+            settings.boringSidebarEnabled ? 0 : scopeKeys.length, // Fork: global New thread
           )
         ) {
           claim(event);

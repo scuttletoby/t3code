@@ -1,0 +1,14 @@
+{
+  "why": "#3296: Prove that a successful link in a partially failed CLI batch signals the server.",
+  "added": [
+    "import * as Deferred from \"effect/Deferred\";",
+    "import * as ForkLinkCards from \"../fork/linkCards.ts\";",
+    "import * as ServerConfig from \"../config.ts\";",
+    "const changed = yield* Deferred.make<void>();",
+    "const { dbPath, stateDir } = yield* ServerConfig.deriveServerPaths(baseDir, undefined);",
+    "yield* fs.makeDirectory(stateDir, { recursive: true });",
+    "const notified = Deferred.succeed(changed, undefined).pipe(Effect.asVoid);",
+    "yield* ForkLinkCards.watchCli(dbPath, notified);",
+    "yield* Deferred.await(changed);"
+  ]
+}

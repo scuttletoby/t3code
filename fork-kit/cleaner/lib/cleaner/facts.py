@@ -442,7 +442,8 @@ def read_processes(proc='/proc', me=None, sleep=time.sleep, show=None):
     about a service (service_main when not given).
 
     The list can take a second look (Processes.look_again, #1784): a process that is starting or ending may refuse
-    the read for a moment (likely why two processes read as hidden once were gone after the run; not proven). After
+    the read for a moment. Not every one is done by the second look: the system's crash handler (apport) hides for
+    about a second, and longer while it writes a report (#3330); then the path waits for a later run (rules.HIDDEN). After
     one pause (HIDDEN_PAUSE, `sleep`) it reads every process again, the lock list and the socket list too, and
     merges the two looks: what the first look saw (paths, open files, command lines, environments, locks, sockets)
     still counts, and what changed in the pause counts too (a process that went to work in a folder, one that
@@ -847,7 +848,8 @@ def _git(cwd, args, bare, stdin):
     """Git never looks for a repository above `cwd`, takes no optional lock (so reading changes nothing), runs no
     file-system monitor and asks nothing. Only `ls-remote` may reach another machine: every other command runs with
     every transport off, so a partial clone never fetches a missing object (git 2.44 and later also read
-    GIT_NO_LAZY_FETCH); a missing object stays missing, and whoever asked keeps."""
+    GIT_NO_LAZY_FETCH); a missing object stays missing, and whoever asked keeps. `bare`: `cwd` is the git directory
+    itself; naming a work tree too keeps git from changing to a core.worktree that may be gone."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') or k in GIT_ENV_KEPT}
     env.update(GIT_CEILING_DIRECTORIES=os.path.dirname(cwd), GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0', LC_ALL='C')
     env['GIT_NO_REPLACE_OBJECTS'] = '1'
@@ -855,7 +857,7 @@ def _git(cwd, args, bare, stdin):
     if offline:
         env['GIT_NO_LAZY_FETCH'] = '1'
     argv = [GIT, '--no-optional-locks', '--no-pager', '-c', 'core.fsmonitor=false',
-            *(['-c', 'protocol.allow=never'] if offline else []), *(['--git-dir=.'] if bare else []), *args]
+            *(['-c', 'protocol.allow=never'] if offline else []), *(['--git-dir=.', '--work-tree=.'] if bare else []), *args]
     return _run(argv, 'git', cwd, env, stdin)
 
 

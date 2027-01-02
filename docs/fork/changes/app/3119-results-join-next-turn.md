@@ -1,0 +1,5 @@
+- Change: A child result that waits for a turn of its own joins the next turn that starts, together with any other waiting results, where the provider confirms what the agent read (Claude, Codex). Each result keeps its own message and acknowledgement. A person's queued message, a stopped queue and a handoff turn keep it waiting as before, and a result the agent did not read arrives again.
+- Why: In a busy parent a result that came in between two turns waited behind every message queued before it, sometimes for more than 20 minutes.
+- Setting: none
+- Default: always
+- PR: [#3360](https://github.com/scuttletoby/t3code/pull/3360)

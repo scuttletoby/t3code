@@ -74,6 +74,8 @@ const serviceWait = (input: {
   readonly live: ReadonlyArray<string>;
   readonly taskIds: ReadonlyArray<string>;
   readonly awaited?: boolean;
+  readonly needsUserAction?: boolean;
+  readonly helper?: "local" | "linked";
 }) =>
   Effect.gen(function* () {
     const threadId = ThreadId.make("thread:f7-background-wait");
@@ -113,7 +115,16 @@ const serviceWait = (input: {
           Layer.mock(Orchestrator.OrchestratorV2)({
             getThreadRecords: () =>
               Effect.succeed({
-                thread: { id: threadId, deletedAt: null, activeProviderThreadId: providerThreadId },
+                thread: {
+                  id: threadId,
+                  deletedAt: null,
+                  activeProviderThreadId: providerThreadId,
+                  lineage: { relationshipToParent: input.helper === "local" ? "subagent" : null },
+                  delegatedFrom:
+                    input.helper === "linked"
+                      ? { threadId: "parent", environmentId: "peer" }
+                      : null,
+                },
                 providerThreads: [providerThread],
               } as unknown as OrchestrationV2ThreadProjection),
           }),
@@ -132,10 +143,32 @@ const serviceWait = (input: {
           threadId,
           taskIds: input.taskIds,
           awaited: input.awaited ?? true,
+          needsUserAction: input.needsUserAction === true,
         })
         .pipe(Effect.result);
     }).pipe(Effect.provide(Layer.merge(layer, ThreadCommandExecutor.layer)));
   });
+
+it.effect("only a user chat can mark a background wait as needing the user", () =>
+  Effect.gen(function* () {
+    const wait = {
+      nativeThreadId: "native-login",
+      live: ["login"],
+      taskIds: ["login"],
+      needsUserAction: true,
+    };
+    for (const helper of ["local", "linked"] as const) {
+      const result = yield* serviceWait({ ...wait, helper });
+      expect(result).toMatchObject({
+        failure: { reason: "user_action_unsupported", delegated: true },
+      });
+      expect(yield* serviceWait({ ...wait, helper, needsUserAction: false })).toMatchObject({
+        success: { matched: ["login"] },
+      });
+    }
+    expect(yield* serviceWait(wait)).toMatchObject({ success: { matched: ["login"] } });
+  }),
+);
 
 describe("an awaited task that already ended", () => {
   it.effect("comes back under ended with its status and summary, not refused", () =>

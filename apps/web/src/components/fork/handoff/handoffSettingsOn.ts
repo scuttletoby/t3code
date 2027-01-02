@@ -3,7 +3,12 @@
  * the server's rule (handoffOwner.ts); the menus skip the state read when it may not. Unsure (no
  * config or no thread yet) counts as on: the read then answers.
  */
-import { holdsThreadRole, resolveHandoffSettings, type ScopedThreadRef } from "@t3tools/contracts";
+import {
+  handoffWhen,
+  holdsThreadRole,
+  resolveHandoffSettings,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
 
 import { appAtomRegistry } from "../../../rpc/atomRegistry";
 import { readThreadShell } from "../../../state/entities";
@@ -18,11 +23,13 @@ export function handoffMaybeOn(threadRef: ScopedThreadRef): boolean {
     ? projects[thread.projectId]?.handoff
     : undefined;
   return (
-    resolveHandoffSettings(
-      settings.handoff,
-      project,
-      thread.id,
-      holdsThreadRole(settings.threadRoles, thread, settings.assistant.enabled),
-    ).mode === "handoff"
+    handoffWhen(
+      resolveHandoffSettings(
+        settings.handoff,
+        project,
+        thread.id,
+        holdsThreadRole(settings.threadRoles, thread, settings.assistant.enabled),
+      ).mode,
+    ) !== "never"
   );
 }

@@ -85,15 +85,13 @@ has no row yet: set it in `settings.json` ([where settings live](README.md#where
   **Other threads (N)** with a count of those waiting for you. You see the few threads you steer,
   and still never miss a question. Each device chooses, on web (Settings → Fork → Calm sidebar) and
   phone (Settings → General → Calm view).
-- **Waiting on you.** The Issues entry lists the open owner questions of every project on every
-  connected server, each with its recommendation and an answer box, each connected machine's
-  signed-out provider with a button to its settings, each connected machine whose T3 server is
-  behind this app or whose update failed, with an Update button (or the command to run there; the
-  row stays until the versions match), and pairing steps that wait on you under **Pairing that needs
-  you** (a machine where this device waits for approval, and a machine link that expired or ends
-  soon), every open prompt of any thread (question, approval, secret or sign-in card, pairing card)
-  with the thread that shows it, and the steps an agent says only you can take at its machine (an OS
-  dialog, say), each with **Done**. Everything that waits on you is in one inbox.
+- **Waiting on you.** The Issues entry opens one list of everything that waits for you, from every project on every
+  connected server: owner questions, open prompts of any thread, steps only you can take at a machine, signed-out
+  providers, approvals, pairing, and servers to update. **Needs your thought** comes first, **Quick yes** holds the
+  questions whose issue says a plain yes is enough. Stopped work is on top, then what waited longest. Each row says
+  what to do, its project, how long it waits, what it blocks, and has one button; each question shows its
+  recommendation. **Accept all** shows every exact answer before it posts them one by one. The number in the sidebar is
+  the number of rows. What could not be checked is said, never counted as nothing.
 - **Typed messages go in at once.** A message you type while an agent works reaches it at its next
   step, without stopping it; the agent first finishes a step that is unsafe to leave half done. For
   something that is not urgent, **Wait until done** (beside Send, or in the phone's send menu) keeps
@@ -199,9 +197,9 @@ Linked environments are upstream's (Settings → Labs). The fork makes work acro
   threads, one for sub-agents, and a pick per thread. Fewer tools per thread saves tokens and keeps
   agents away from tools they should not use. Settings → Fork → Tool profiles.
 - **Review rules and lenses.** A lens is one independent review of a pull request from one angle.
-  The repository says which lenses a pull request needs and CI enforces it; review rules say how
-  this machine runs them, and the Recommended preset turns the fork's defaults on. While on, agents
-  start the lenses a pull request still needs (`lens_start`), and each lens posts its result
+  The repository picks the lenses for a review. Review rules say how this machine runs them,
+  and the Recommended preset turns the fork's defaults on. During a review, agents can start
+  the remaining lenses (`lens_start`), and each lens posts its result
   (`lens_report`). Settings → Fork → Review rules.
 
 ### Playtesting

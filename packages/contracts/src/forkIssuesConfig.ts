@@ -19,3 +19,12 @@ export type ForkIssuesConfig = typeof ForkIssuesConfig.Type;
 
 /** Where the file sits, from the project's workspace root. */
 export const FORK_ISSUES_CONFIG_PATH = [".t3code", "issues.json"] as const;
+
+/** One github.com repository, never a URL, a path traversal or a search qualifier. */
+export function isGitHubIssueRepository(scope: string): boolean {
+  return (
+    /^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/[a-zA-Z0-9_.-]{1,100}$/.test(scope) &&
+    !scope.endsWith("/.") &&
+    !scope.endsWith("/..")
+  );
+}

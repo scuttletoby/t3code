@@ -39,6 +39,8 @@ class Machine:
                                    'SwapTotal: 2097152 kB\nSwapFree: 1048576 kB\n')
         self.write('proc/vmstat', 'nr_free_pages 1\noom_kill 3\n')
         self.write('proc/pressure/memory', psi_text(0, 0))
+        self.write('proc/pressure/io', psi_text(0, 0))
+        self.write('proc/pressure/cpu', psi_text(0, 0))
         self.box('fleet.slice', high='max', top=str(8 * GIB), events=(5, 0, 0, 0), psi=psi_text(0, 0))
         self.box('fleet.slice/job.service', high='max', top='max', events=(0, 0, 0, 0), psi=psi_text(0, 0))
         self.write('cgroup/fleet.slice/job.service/memory.current', str(3 * GIB))
@@ -89,7 +91,10 @@ class Probe(unittest.TestCase):
         os.makedirs(self.temp)
 
     def stall(self):
-        """600 s later: the machine stalled 60 s (10%), the slice OOM-killed twice and hit memory.max."""
+        """600 s later: the machine stalled 60 s (10%), the slice OOM-killed twice and hit memory.max; its disk stood
+        still for 180 s (30%)."""
+        self.m.write('proc/pressure/io', psi_text(240_000_000, 180_000_000))
+        self.m.write('proc/pressure/cpu', psi_text(30_000_000, 0))
         self.m.write('proc/pressure/memory', psi_text(120_000_000, 60_000_000, full_avg10=30.0, full_avg300=12.5))
         self.m.write('proc/vmstat', 'nr_free_pages 1\noom_kill 5\n')
         self.m.box('fleet.slice', events=(9, 4, 2, 2), psi=psi_text(0, 90_000_000))
@@ -101,6 +106,7 @@ class Probe(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('fork-ci-pressure: job failure; 600 s since start; memory stall full 10.0% some 20.0%', out)
         self.assertIn('full avg10/60/300 30.0/0.0/12.5%', out)
+        self.assertIn('disk stall full 30.0% some 40.0%, CPU wait some 5.0% of the job', out)
         self.assertIn('available 8000 MB, swap used 1024 MB, OOM kills 2', out)
         self.assertIn('cgroup /fleet.slice: high None MB max 8192 MB', out)
         n = the_note(out)
@@ -130,6 +136,7 @@ class Probe(unittest.TestCase):
         code, out = run(self.m, 'end', self.temp, 'failure', t=1600.0)   # the start step never ran
         self.assertEqual(code, 0)
         self.assertIn('no start sample', out)
+        self.assertIn('disk stall full None% some None%, CPU wait some None% of the job', out)
         n = the_note(out)
         self.assertIsNone(n['seconds'])
         self.assertEqual([n['host'][k] for k in ('full_share', 'some_share', 'oom_kill')], [None, None, None])

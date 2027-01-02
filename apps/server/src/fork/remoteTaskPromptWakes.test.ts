@@ -178,6 +178,7 @@ const makeWorld = (
                   : []),
               ],
               runs: world.runs.map((run) => ({ ...run })),
+              providerTurns: [{ status: "running" }],
             }) as never,
         ),
       dispatch: dispatch as never,
@@ -210,7 +211,10 @@ const makeWorld = (
   /** A start of the server: a new watcher on the same thread and receipts. */
   const start = Effect.gen(function* () {
     const context = yield* Layer.build(layer);
-    return yield* RemoteTaskPromptWakes.make(read, queuedWakes).pipe(Effect.provide(context));
+    return yield* RemoteTaskPromptWakes.make(read, queuedWakes, {
+      interval: "5 seconds",
+      steers: () => Effect.succeed(true),
+    }).pipe(Effect.provide(context));
   });
   const of = <T extends Command["type"]>(type: T) =>
     world.accepted.filter(
@@ -220,6 +224,28 @@ const makeWorld = (
 };
 
 describe("a parent whose task on a linked machine waits there", () => {
+  it.effect("is told once of a card its helper opened there, and how to take it back", () =>
+    Effect.gen(function* () {
+      const { world, start, of } = makeWorld({ blockingWait: true });
+      const card = { id: "step_1", kind: "step", text: "Sign in", until: "", over: false };
+      const over = { ...card, id: "step_2", over: true };
+      world.there = { type: "known", prompts: { ...NOTHING, cards: [card, over] } };
+      const watcher = yield* start;
+      yield* watcher.tick;
+      yield* watcher.tick;
+      yield* (yield* start).tick;
+      const [told, ...more] = of("message.dispatch");
+      assert.deepStrictEqual(more, []);
+      assert.deepStrictEqual(told?.dispatchMode, { type: "steer_active", targetRunId: parentRun });
+      for (const part of ["on box", 'step step_1 "Sign in"', `environmentId ${box}`, childThread])
+        assert.include(told?.text, part);
+      // A machine from before issue 3377 sends no cards: nothing is told, nothing breaks.
+      world.there = { type: "known", prompts: NOTHING };
+      yield* watcher.tick;
+      assert.strictEqual(of("message.dispatch").length, 1);
+    }),
+  );
+
   it.effect("is woken once for a question, however often it is read", () =>
     Effect.gen(function* () {
       const { world, start, of } = makeWorld();

@@ -1,0 +1,20 @@
+{
+  "00076a37ff0bd84b": "Använd en Claude-prenumeration eller ett Anthropic Console-konto.",
+  "0af7f2aa07a7e954": "Konfigurera en agent för att skicka ett meddelande",
+  "1260ea865206c8d2": "Använd din Muse-inloggning eller en API-nyckel från Meta.",
+  "3cd0100b64ca899b": "Körs på den här datorn utan konto.",
+  "4f86b22d88ffc4fa": "Använd din ChatGPT-inloggning eller en API-nyckel från OpenAI.",
+  "604e61386d0e6b9b": "Användningen visas här när du har konfigurerat en agent.",
+  "64e3f6958eb0cef8": "Logga in på fx via din modellleverantör.",
+  "6e3bf40d2282b365": "Visa huvudtråden för varje projekt först och samla resten under Andra trådar på den här enheten.",
+  "7bd5da90d2e2729d": "Använd ett Google-konto eller en API-nyckel för Gemini.",
+  "8647f687030ac54f": "Använd ett Kiro-konto.",
+  "887251e3e92b9c57": "Kräver ett betalabonnemang på Grok Build.",
+  "94e44b4d8e600fd7": "Konfigurera lokal modell",
+  "aa78a8ca0a26b798": "Installation",
+  "c0d61b5c2d3c9d8f": "Assistenten kan läsa trådar i flera projekt, skicka meddelanden och starta uppgifter. En ny assistent använder ditt förvalda behörighetsläge. Du kan ändra det i tråden. Svaren använder ditt Claude- eller Codex-konto. Dina egna MCP-servrar är avstängda för den här tråden. Stäng av detta för att dölja genvägen och kunna byta namn på, arkivera eller ta bort tråden.",
+  "d0830e72c983ddbe": "Inte installerad än",
+  "d2d38ff226712364": "Öppna Ärenden på den här enheten för att se frågor, inloggningar och andra steg som kräver din uppmärksamhet. Stäng av detta för att öppna hela ärendelistan i stället.",
+  "dffe3a6195e26938": "Vilket konto som behövs beror på agenten.",
+  "e3655766e6657b7d": "Vilket konto som behövs beror på vilken modell du väljer."
+}

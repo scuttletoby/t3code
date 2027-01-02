@@ -1,6 +1,6 @@
 /**
  * Fork: the model policy when the settings file fails to load. Upstream then runs on its defaults,
- * whose policy is off, so a broken file would turn an enforced policy off. Instead the policy is
+ * which would turn an enforced policy into advice. Instead the policy is
  * read from the file alone when it can be, and fails closed when it cannot (nothing is written back).
  */
 import {
@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 
+import type { ManagedSettings } from "../policy/managedSettings.ts";
 import { readSettingsFile } from "./settingsFileRead.ts";
 
 /** What `unreadable` holds for a file that does not parse: the policy in it cannot be seen. */
@@ -27,16 +28,16 @@ const parseFile = Schema.decodeUnknownExit(fromLenientJson(Schema.Unknown));
 
 /**
  * The policy after a failed load: the file's own decoded policy when only another part failed;
- * its `modelPolicy` key read alone when the file parses; the defaults' when the file names none;
+ * its `modelPolicy` key read alone when the file parses; managed defaults or off when it names none;
  * enforce with nothing allowed when it does not parse or is no object. Pure, as upstream's
  * decodeSettingsFile is; the load warns through its own logger (warnAfterLoadFailure).
  */
 export function afterLoadFailure(
   decoded: Exit.Exit<unknown, unknown>,
   raw: string,
-  defaults: { readonly modelPolicy: ModelPolicy },
+  managed: ManagedSettings,
 ): ModelPolicy {
-  return afterLoadFailureQuiet(decoded, parseFile(raw), defaults.modelPolicy);
+  return afterLoadFailureQuiet(decoded, parseFile(raw), managed);
 }
 
 /** The load's warning, through the server's logger, when the file did not parse. */
@@ -48,16 +49,21 @@ export const warnAfterLoadFailure = (policy: ModelPolicy) =>
 function afterLoadFailureQuiet(
   decoded: Exit.Exit<unknown, unknown>,
   parsed: Exit.Exit<unknown, unknown>,
-  fallback: ModelPolicy,
+  managed: ManagedSettings,
 ): ModelPolicy {
-  // Upstream's own decode of the file's policy (its settings schema holds the same ModelPolicy).
-  if (Exit.isSuccess(decoded))
-    return (decoded.value as { readonly modelPolicy: ModelPolicy }).modelPolicy;
   const file = Exit.isSuccess(parsed) ? readSettingsFile(parsed.value).settings : undefined;
   if (typeof file !== "object" || file === null || Array.isArray(file)) {
     return { ...MODEL_POLICY_FAIL_CLOSED, unreadable: SETTINGS_FILE_UNPARSEABLE };
   }
-  if (!Object.hasOwn(file, "modelPolicy")) return fallback;
+  // An old file that fails validation cannot be migrated. Preserve its previous default.
+  if (!Object.hasOwn(file, "modelPolicy")) {
+    return Object.hasOwn(managed.withDefaults(file) as object, "modelPolicy")
+      ? managed.defaults.modelPolicy
+      : { mode: "off", allow: [] };
+  }
+  // Upstream's own decode of the file's policy (its settings schema holds the same ModelPolicy).
+  if (Exit.isSuccess(decoded))
+    return (decoded.value as { readonly modelPolicy: ModelPolicy }).modelPolicy;
   const policy = decodePolicy((file as { readonly modelPolicy: unknown }).modelPolicy);
   return Exit.isSuccess(policy) ? policy.value : MODEL_POLICY_FAIL_CLOSED;
 }

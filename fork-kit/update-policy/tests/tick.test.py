@@ -4,7 +4,7 @@ rule in a copy of the code and shows its test then fails.
 
   python3 -I -B fork-kit/update-policy/tests/tick.test.py
 """
-import contextlib, datetime, functools, json, os, re, shutil, sys, tempfile, unittest
+import contextlib, datetime, functools, io, json, os, re, shutil, sys, tempfile, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -414,6 +414,16 @@ class TickOnHost(fx.HostCase):
         self.assertEqual(self.state()['lastAlertError'], 'exit 7')
         self.assertEqual(self.m.reboots, [])
 
+    def test_a_success_later_in_the_tick_does_not_hide_a_failure(self):
+        actions = [('alert', 'new-port', 'one'), ('alert', 'disk-full', 'two')]
+        with mock.patch.object(self.m, 'alert', side_effect=['exit 7', None]):
+            self.assertEqual(tick.run_actions(self.m, self.s, actions, {}), 1)
+        self.assertEqual(self.state()['lastAlertError'], 'exit 7')
+        self.assertEqual(tick.run_actions(self.m, fx.make_settings(), actions, self.state()), 0)
+        self.assertEqual(self.state()['lastAlertError'], 'exit 7')
+        self.assertEqual(tick.run_actions(self.m, self.s, actions, self.state()), 0)
+        self.assertIsNone(self.state()['lastAlertError'])
+
     def test_hanging_alerts_leave_the_tick_time_to_save_that_they_failed(self):
         """With the largest timeout the machine file allows, two alerts that hang in one tick (apt restarts by
         itself, then the restart fails) still leave the tick inside update-policy.service's time limit with the
@@ -578,6 +588,9 @@ class Logins(fx.HostCase):
         self.m.write_state({}, 'logins')
         logins.run(self.m, lambda: self.s)
         self.assertEqual(self.m.read_state('logins')['lastAlertError'], 'exit 9')
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            fx.cli.status(self.host, self.m, lambda: self.s)
+        self.assertIn('logins lastAlertError: exit 9', out.getvalue())
 
     def test_a_machine_file_it_cannot_use_stops_the_follower_for_good(self):
         def broken():
@@ -627,6 +640,36 @@ class Cli(fx.HostCase):
         with mock.patch('builtins.print'):
             for cmd in ('idle', 'status', 'baseline', 'test-alert'):
                 self.assertEqual(fx.cli.main([cmd], host=self.host, read_settings=broken), 1, cmd)
+
+    def test_gh_as_without_a_personal_login_and_status_after_failure_and_recovery(self):
+        helper = self.root + '/gh-as'
+        with open(helper, 'w') as f:
+            f.write("""#!/bin/sh
+test -z "$HOME$GH_TOKEN$GITHUB_TOKEN$GH_CONFIG_DIR" || exit 2
+test "$*" = "--repo octo/demo gh issue comment 42 --body-file -" || exit 3
+cat > "$0.body"
+if test -f "$0.fail"; then echo "delivery failed" >&2; exit 7; fi
+""")
+        os.chmod(helper, 0o755)
+        s = fx.make_settings(alertCommand=[helper, '--repo', 'octo/demo', 'gh', 'issue', 'comment', '42',
+                                           '--body-file', '-'])
+        # Use the real runner for this temporary executable only.
+        def run(argv, **kwargs):
+            self.assertEqual(argv[0], helper)
+            return fx.idle.Host.run(self.host, argv, **kwargs)
+        self.host.run = run
+        self.write('/gh-as.fail')
+        for failed in (True, False):
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = fx.cli.main(['test-alert'], host=self.host, read_settings=lambda: s)
+            self.assertEqual(code, int(failed))
+            with open(helper + '.body') as f:
+                self.assertIn('test alert from update-policy', f.read())
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(fx.cli.main(['status'], host=self.host, read_settings=lambda: s), 0)
+            self.assertEqual('test lastAlertError: delivery failed' in out.getvalue(), failed)
+            if failed:
+                os.unlink(helper + '.fail')
 
     def test_alert_command_gets_the_text_on_stdin_and_the_event(self):
         m = tick.Machine(self.host, fx.Logs())

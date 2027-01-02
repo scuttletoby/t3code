@@ -20,6 +20,46 @@ function resetMillis(window: ServerProviderUsageWindow): number | null {
   return Number.isFinite(at) ? at : null;
 }
 
+// Match the whole percentage shown on the weekly meter. Keep the unrounded
+// fraction for the cost calculation whenever the meter still shows some room.
+function emptyWeek(window: ServerProviderUsageWindow): boolean {
+  return window.kind === "weekly" && Math.round(100 - clampPercent(window.usedPercent)) === 0;
+}
+
+/** Account choice still applies the provider's own model and reset checks. */
+export function antigravityPlanWindows(windows: Windows): Windows {
+  return windows.map((window) =>
+    emptyWeek(window) && window.usedPercent < 100 ? { ...window, usedPercent: 100 } : window,
+  );
+}
+
+/** Antigravity drops a family's 5h bucket when the week runs out. Restore only
+ * those known pairs, never inferring plan features from a different account.
+ * The missing allowance is fully blocked, with no reported spend or pace clock. */
+export function withSpentSessions(account: LimitAccount, now: number): LimitAccount {
+  if (account.driver !== "antigravity") return account;
+  const { limits } = account;
+  const cutoff = Math.max(now, Date.parse(limits.checkedAt));
+  const missing: ServerProviderUsageWindow[] = [];
+  for (const weekly of limits.windows) {
+    if (!emptyWeek(weekly) || weekly.modelIds || weekly.providerIds) continue;
+    const reset = resetMillis(weekly);
+    if (reset === null || !(reset > cutoff)) continue;
+    if (weekly.id !== "gemini-weekly" && weekly.id !== "3p-weekly") continue;
+    const id = weekly.id.replace(/weekly$/u, "5h");
+    if (limits.windows.some((window) => window.id === id)) continue;
+    missing.push({
+      id,
+      kind: "session",
+      label: weekly.label.replace(/weekly$/iu, weekly.label.includes(" · ") ? "5-hour" : "Session"),
+      usedPercent: 0,
+    });
+  }
+  return missing.length === 0
+    ? account
+    : { ...account, limits: { ...limits, windows: [...limits.windows, ...missing] } };
+}
+
 /** The bucket of an account with several, such as Antigravity's `gemini` and `3p`. */
 function windowFamilyKey(
   driver: ServerProvider["driver"],
@@ -86,7 +126,7 @@ export function weeklyCappedMember(
   const weekEndsFirst = weeklyReset !== null && sessionReset !== null && weeklyReset < sessionReset;
 
   const cost = reported.weeklyCostPercent;
-  if (weeklyLeft === 0) {
+  if (weeklyLeft === 0 || (account.driver === "antigravity" && emptyWeek(weekly))) {
     if (account.driver === "claudeAgent" || account.driver === "codex") return null;
     // Other providers' windows are known to be linked by name (Antigravity) or by a learned cost.
     if (account.driver !== "antigravity" && cost === undefined) return null;

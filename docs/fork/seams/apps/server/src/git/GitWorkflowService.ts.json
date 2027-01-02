@@ -1,0 +1,7 @@
+{
+  "why": "An automatic pull is T3's own, so it does not start the repository's hooks (#3229).",
+  "added": [
+    "// Fork: nobody asked for this pull, so the repository's hooks do not start.",
+    "Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: \"none\" }), // Fork"
+  ]
+}

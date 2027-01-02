@@ -22,6 +22,8 @@ export interface SupervisedTaskRow {
   readonly status: string;
   readonly delivery: string | null;
   readonly result: boolean;
+  /** When it ended (ms); absent: not ended, or its time cannot be read. */
+  readonly endedAt?: number;
   /** The prompt's start, where its role is named. */
   readonly prompt: string | null;
 }
@@ -193,6 +195,7 @@ const make = Effect.gen(function* () {
       readonly remote_thread_id: string | null;
       readonly remote_run_id: string | null;
       readonly has_result: number;
+      readonly completed_at: string | null;
       readonly prompt: string | null;
     }>`
       SELECT
@@ -205,6 +208,7 @@ const make = Effect.gen(function* () {
         json_extract(payload, '$.remoteChild.threadId') AS remote_thread_id,
         json_extract(payload, '$.remoteChild.runId') AS remote_run_id,
         json_type(payload, '$.result') = 'text' AS has_result,
+        completed_at,
         substr(json_extract(payload, '$.prompt'), 1, 400) AS prompt
       FROM (
         -- One broken payload must not fail the whole read.
@@ -230,6 +234,7 @@ const make = Effect.gen(function* () {
                 };
           // isDelegatedTask: a child thread here or on a linked machine.
           if (row.child === null && remote === undefined) return [];
+          const endedAt = row.completed_at === null ? Number.NaN : Date.parse(row.completed_at);
           return [
             {
               id: row.id,
@@ -239,6 +244,7 @@ const make = Effect.gen(function* () {
               status: row.status,
               delivery: row.delivery,
               result: row.has_result === 1,
+              ...(Number.isNaN(endedAt) ? {} : { endedAt }),
               prompt: row.prompt,
             },
           ];

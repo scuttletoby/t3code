@@ -1,0 +1,6 @@
+{
+  "why": "Remove the invalid certificate directory from unsigned Windows executables too.",
+  "added": [
+    "yield* stripStaleAuthenticodeEntry(executablePath); // Unsigned SEA resources also replaced the certificate bytes."
+  ]
+}

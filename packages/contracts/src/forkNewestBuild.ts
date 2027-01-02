@@ -5,7 +5,7 @@
  */
 import * as Schema from "effect/Schema";
 
-import { ServerSelfUpdateError, type ServerSelfUpdateResult } from "./server.ts";
+import { type ServerConfig, ServerSelfUpdateError, type ServerSelfUpdateResult } from "./server.ts";
 
 /** `fork.ownerRead`'s "newestBuild" view, there once the machine has given that answer. */
 export const NewestBuildRead = Schema.Struct({
@@ -41,13 +41,14 @@ export const isNothingNewer = (result: UpdateResult): result is NothingNewerResu
 export const nothingNewerText = (result: UpdateResult): string =>
   `Already on the newest version there is for this machine (${result.targetVersion}).`;
 
-/** Whether an update must not be offered. The client marks the config it holds; never sent. */
+/** A desktop hold covers all offers. A verified web-only release covers just that target. */
 export const runsNewestBuild = (
-  config: { readonly environment: object } | null | undefined,
+  config: Pick<ServerConfig, "environment"> | null | undefined,
+  targetVersion?: string,
 ): boolean =>
   config != null &&
-  "runsNewestBuild" in config.environment &&
-  config.environment.runsNewestBuild === true;
+  (("runsNewestBuild" in config.environment && config.environment.runsNewestBuild === true) ||
+    (targetVersion !== undefined && config.environment.liveWebVersion === targetVersion));
 
 export const markRunsNewestBuild = <C extends { readonly environment: object }>(config: C): C => ({
   ...config,

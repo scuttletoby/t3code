@@ -779,6 +779,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     // in history or guidance. Eagerly load T3 schemas, including after tree
     // restores, while retaining deferred exposure for Pi's allowlist rules.
     // Pi still applies --tools/--exclude-tools to this active loadout.
+    if (hasToolSearch && env("T3_PI_MANAGED_LOCAL") === "1") ctx = undefined;
     const eagerSchemas = ctx?.model?.api === "openai-completions";
     const required = [
       ...(hasToolSearch ? ["tool_search"] : []),
@@ -844,8 +845,11 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     const orchestration = pi.getActiveTools().includes("subagent")
       ? piMcpConfig.ORCHESTRATION_INSTRUCTIONS
       : piMcpConfig.DELEGATE_ONLY_INSTRUCTIONS;
+    // prettier-ignore
     const instructions =
+      (env("T3_MCP_HANDS_ON") === "1" ? piMcpConfig.HANDS_ON_INSTRUCTIONS :
       orchestration +
+      "") +
       "\n\n" +
       piMcpConfig.PULL_REQUEST_LINKING_INSTRUCTIONS +
       (env(piMcpConfig.BROWSER_TOOLS_ENV) === "1" ? "\n\n" + piMcpConfig.BROWSER_INSTRUCTIONS : "");

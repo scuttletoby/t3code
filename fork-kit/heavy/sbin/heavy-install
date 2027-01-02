@@ -9,7 +9,8 @@
   heavy-install prune-versions --keep-newest N [--keep-sha SHA] [--apply]
   heavy-install uninstall
   heavy-install self-check
-  heavy-install install-user --source KIT_FOLDER --sha RELEASE_SHA     (macOS: this user's own copy, no root)
+  heavy-install install-user --source KIT_FOLDER --sha RELEASE_SHA     (macOS: this user's own copy, no root;
+                                                                        bin/heavy-user-install runs it)
   heavy-install uninstall-user | self-check-user
 
 install copies bin/heavy, sbin/heavy-install, sbin/t3-capacity-pack, sbin/heavy-pack, lib/, systemd/, README.md and
@@ -35,6 +36,9 @@ the folder (a tmpfs, empty after the next boot). Safe to run again, and to stop 
 """
 import argparse, contextlib, hashlib, json, os, re, shutil, stat, subprocess, sys
 import tempfile
+
+ROOT_HELP = ('On hosts without full sudo, the root timer (fork-align-kits.timer) installs '
+             'configured kit upgrades. Agents must not run installers with sudo.')
 
 PREFIX = ''          # tests only: every fixed path below is read under this folder
 ROOT_UID = 0         # tests only: who must run the installer and own the installed files
@@ -262,7 +266,8 @@ def copy_tool(source, sha, versions=None, owner=None):
 
 def self_test(dest, owner=None):
     """The copied version folder DEST is whole and its commands start from it; [] when they do. owner: install-user's
-    (no systemd there: heavy facts and t3-capacity only)."""
+    (no systemd there: heavy facts and t3-capacity only), started by their own #! line, as T3 starts them: the Python
+    there can be another, older one than the one that runs this installer."""
     problems = tree_problems(dest, owner)
     tools = (('heavy', ['--help']), ('heavy', ['sweep', '--help']), ('heavy', ['queue', '--help']),
              ('heavy', ['capacity', '--help']), ('heavy', ['facts', '--help']),
@@ -270,8 +275,13 @@ def self_test(dest, owner=None):
     if owner is not None:
         tools = (('heavy', ['facts', '--help']), ('t3-capacity', ['--help']))
     for tool, args in tools:
-        r = subprocess.run([sys.executable, '-I', '-B', os.path.join(dest, 'bin', tool), *args],
-                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        path = os.path.join(dest, 'bin', tool)
+        try:
+            r = subprocess.run([*([sys.executable, '-I', '-B'] if owner is None else []), path, *args],
+                               capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        except OSError as e:
+            problems.append(f'bin/{tool} does not start: {e.strerror}')
+            continue
         if r.returncode != 0 or tool not in r.stdout:
             problems.append(f'bin/{tool} {" ".join(args)} failed: {(r.stderr or r.stdout).strip()[:200]}')
     return problems
@@ -538,9 +548,13 @@ def record_rows(sha, unit_path, sweep_timer=False, core_limit=None):
     return rows
 
 
+def install_engine():
+    return kit_load().load('kit_install', 'common/kit_install.py', __file__)
+
+
 def version_manager():
     """Share the root install lock, rollback record and cleanup policy with the other Linux kits."""
-    engine = kit_load().load('kit_install', 'common/kit_install.py', __file__)
+    engine = install_engine()
 
     class HeavyVersions(engine.Installer):
         PROG = 'heavy-install'
@@ -558,7 +572,7 @@ def install(a, versions, stack, stop_after=None):
             raise SystemExit(f'stopped after {step} (test)')
 
     if os.geteuid() != ROOT_UID:
-        raise Refused('run this as root')
+        raise Refused('run this as root. ' + ROOT_HELP)
     given = check_options(a)
     check_old_state(a.replace_t3_capacity)
     old = read_config()
@@ -693,7 +707,7 @@ def install(a, versions, stack, stop_after=None):
 
 def uninstall():
     if os.geteuid() != ROOT_UID:
-        raise Refused('run this as root')
+        raise Refused('run this as root. ' + ROOT_HELP)
     cfg = {}
     with contextlib.suppress(Refused):
         cfg = read_config()
@@ -804,7 +818,7 @@ def install_user(a, stop_after=None):
     """macOS: this user's own copy of one release (README, "macOS, per user"). The copy is checked against its
     manifest and started before `current` switches to it, so a refused or stopped run leaves the release in use as it
     was; links already the kit's are kept, any other file or link at a link's place is refused before anything is
-    written."""
+    written. Older releases go at the end, except the one used before: it stays for a way back."""
     def done(step):
         if step == stop_after:
             raise SystemExit(f'stopped after {step} (test)')
@@ -830,12 +844,16 @@ def install_user(a, stop_after=None):
     if problems:
         raise Refused('the new copy failed its self-test (the version in use is unchanged):\n  ' + '\n  '.join(problems))
     done('self-test')
+    before = os.path.realpath(paths['current'])
     switch_link(paths['current'], dest)
     done('switch')
     for link, target in paths['links'].items():
         switch_link(link, target)
+    done('links')
+    install_engine().keep_two_versions(paths['versions'], dest, before)
     say(f'installed release {a.sha} for this user: {paths["current"]}; '
-        + ', '.join(sorted(paths['links'])) + ' (put that folder on PATH)')
+        + ', '.join(sorted(paths['links'])) + ' (put that folder on PATH). It follows new releases only while '
+        + 'fork-align runs here and lists it (fork-kit/gardener/README.md, macOS)')
     return 0
 
 
@@ -872,9 +890,13 @@ def self_check_user():
 
 
 def main(argv, stop_after=None):
-    ap = argparse.ArgumentParser(prog='heavy-install', description=__doc__.split('\n\n')[0])
+    if PLATFORM == 'win32':      # before the kit's shared code: it needs fcntl, which Windows does not have
+        print('heavy-install: heavy does not run on Windows. Nothing was installed.', file=sys.stderr)
+        return 1
+    ap = argparse.ArgumentParser(prog='heavy-install', description=__doc__.split('\n\n')[0],
+                                 epilog=ROOT_HELP)
     sub = ap.add_subparsers(dest='cmd', required=True)
-    i = sub.add_parser('install')
+    i = sub.add_parser('install', epilog=ROOT_HELP)
     i.add_argument('--source', required=True)
     i.add_argument('--sha', required=True)
     i.add_argument('--slice')
@@ -915,7 +937,7 @@ def main(argv, stop_after=None):
             return versions.prune_versions(a)
         if a.cmd == 'uninstall':
             if os.geteuid() != ROOT_UID:
-                raise Refused('run this as root')
+                raise Refused('run this as root. ' + ROOT_HELP)
             with versions.install_lock():
                 return uninstall()
         return self_check()

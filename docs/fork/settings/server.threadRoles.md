@@ -16,15 +16,24 @@ An agent cannot settle its own thread while that thread holds a role (assistant,
 ([#1222](https://github.com/scuttletoby/t3code/issues/1222)). The person settles a role thread as
 any other, and an agent that settles another thread is not checked.
 
-**Setting a role.** A thread's menu (the sidebar's and the thread title's) has **Role**: Make
-project orchestrator, Replace (naming the thread that holds it now) when another thread does, and
-Remove role, which clears every orchestrator pointer to that thread. A pick saves one pointer;
-the menu has no Role for a sub-agent, side chat, delegated task or deleted thread, nor on a
-connection without the right to change settings. The assistant is not set here: with
-[`server.assistant`](server.assistant.md) on, T3 makes and keeps its thread, which has no Role entry,
-and the server refuses a save that moves or clears `threadRoles.assistant`. A role the thread holds shows checked (and cannot
-be picked again). An archived thread can be given a role from its menu, but the role is paused (no
-role row, no badge) until the thread is unarchived. **Settings → Fork → Calm sidebar** lists the roles
+**Setting a role.** One place, the same on every client: a thread's menu has **Role**
+([#3308](https://github.com/scuttletoby/t3code/issues/3308)). On web and desktop that is the right
+click on a sidebar row, the thread title's menu, and the right click on a thread pinned in an
+orchestrator's Lineage; on both mobile apps, press and hold on a thread row (the phone app also in
+the title's menu). It offers Make project orchestrator (or Replace, naming the thread that holds it
+now), Make sub-orchestrator, Make gardener (or Replace) and Remove role, which clears every pointer
+to that thread. A role the thread holds shows checked. A role that cannot be set is greyed out with
+the reason ("needs an orchestrator first"), and a thread that can hold none (a sub-agent, side chat,
+delegated task, the assistant T3 keeps, a connection without the right to change settings, a server
+from before roles) keeps the entry, with why and what to do in it. A pick is one settings save: the
+thread gets the role and loses any other it had. A new orchestrator takes over the old one's
+sub-orchestrators and gardener in that save, as `role_pass` does. If the roles changed after the menu
+opened so that the pick means nothing any more, nothing is saved and the client says so; a save the
+server refuses shows its reason. The assistant is not set here: with
+[`server.assistant`](server.assistant.md) on, T3 makes and keeps its thread, and the server refuses a
+save that moves or clears `threadRoles.assistant`. An archived thread can be given a role from its
+menu, but the role is paused (no role row, no badge) until the thread is unarchived. The entry's
+rules: `packages/client-runtime/src/state/threadRolesMenu.ts`. **Settings → Fork → Calm sidebar** lists the roles
 of the selected environment, each marked when it gives no role now (missing, deleted, archived, a
 sub-agent, or in another project; a missing or deleted thread by its id), with Remove for each.
 The sidebar, this list and the assistant's `t3_thread_roles` read one rule
@@ -32,23 +41,26 @@ The sidebar, this list and the assistant's `t3_thread_roles` read one rule
 
 **Sub-orchestrators** ([#1533](https://github.com/scuttletoby/t3code/issues/1533)).
 `subOrchestrators` (optional) maps a thread to the orchestrator it works under (thread id to
-thread id), so one workstream's lead can sit under a project orchestrator. **Role → Make
-sub-orchestrator** (under the project's orchestrator) saves it; Remove role clears it; making the
-thread the orchestrator clears it in the same save. The server refuses one whose
-orchestrator is no project's orchestrator, is of another project, or that is a project
-orchestrator itself. A sub-orchestrator holds its role only while its orchestrator is the
-orchestrator of its own project; a stale entry gives no role and can still be removed. The thread
+thread id), so one workstream's lead can sit under a project orchestrator, of its own project or of
+another ([#3308](https://github.com/scuttletoby/t3code/issues/3308)). **Role → Make
+sub-orchestrator** saves it: with one orchestrator on the machine the pick names it, with more it
+opens their list, the project's own first. Remove role clears it; making the thread the orchestrator
+clears it in the same save. The server refuses one whose orchestrator is no project's orchestrator,
+or that is a project orchestrator itself. A sub-orchestrator holds its role only while its
+orchestrator is a project's orchestrator; a stale entry gives no role and can still be removed. The thread
 header shows a Sub-orchestrator badge; the calm sidebar never lists it (also not when pinned): the
 left side shows only the assistant and the project orchestrators, and the orchestrator's side panel
 pins its sub-orchestrators on top of its Lineage list (below). Not done yet: Settings → Fork → Calm sidebar does not list sub-orchestrator entries,
-and the mobile app keeps them under Other threads.
+and the mobile app keeps them under Other threads. Where a list does not hold the orchestrator
+(another project's, filtered out), the sub-orchestrator stays in the usual list, so it is never lost.
 
 **The one link up** ([#2714](https://github.com/scuttletoby/t3code/issues/2714)). The mark is the
 only link from a sub-orchestrator to its orchestrator (its thread is a top thread: no lineage parent).
 Every reader takes it from here: the prompt index's walk (a question, step, secret or pairing card
 shows in the orchestrator's thread), the guard approvals (a guard card of the sub-orchestrator or of
 its children shows in the orchestrator's thread too, and in its own), the web's back link (header
-breadcrumb and the timeline's parent row "Sub-orchestrator of", as a child has), the Lineage pins and
+breadcrumb, the timeline's parent row "Sub-orchestrator of" or "Gardener of", and the **Open parent**
+button above the message box, [#3307](https://github.com/scuttletoby/t3code/issues/3307)), the Lineage pins and
 `t3_thread_roles` (a `subOrchestrator` row with `orchestratorThreadId`). The back link and pins read
 the resolved mark; the guard walk follows it only to an orchestrator thread that is there, not
 deleted and not archived, so a stale mark leaves a card in the sub-orchestrator's own thread. An
@@ -60,8 +72,8 @@ The orchestrator's side panel pins its gardener, then its sub-orchestrators (by 
 its Lineage list: the same rows (provider logo,
 title, run time while running, else Idle), then a small gap, then the usual list. They show while
 idle too, and a pinned thread is not repeated in the list below. Only marks that hold now pin: a
-thread deleted, archived or moved to another project, or whose orchestrator is no longer the
-project's orchestrator, drops out of the pins (and back into the sidebar's list) until it is
+thread deleted or archived, a gardener moved to another project, or a thread whose orchestrator is
+no longer a project's orchestrator, drops out of the pins (and back into the sidebar's list) until it is
 marked again. The pins read only the saved roles, so they show with the calm sidebar off too; the
 calm sidebar decides only the left side. An agent cannot settle or archive a sub-orchestrator or
 the gardener (`orchestratorSettleGuard.ts`), so the gardener thread is reused run after run.
@@ -72,8 +84,8 @@ maps a project's gardener thread to its orchestrator (thread id to thread id), a
 `subOrchestrators` does: the thread where the project's scheduled gardener relay runs. **Role →
 Make gardener** (or Replace gardener, naming the thread that holds it now) saves it and clears the
 old one in the same save; Remove role clears it; making the thread the orchestrator or a
-sub-orchestrator clears it. The server refuses the same refusals as for a sub-orchestrator, and also
-a second gardener under one orchestrator and a thread that is both a sub-orchestrator and a
+sub-orchestrator clears it. The server refuses what it refuses for a sub-orchestrator, and also a
+gardener of another project than its orchestrator's, a second gardener under one orchestrator and a thread that is both a sub-orchestrator and a
 gardener. The thread header shows a Gardener badge; the calm sidebar never lists it; the
 orchestrator's side panel pins it on top of its Lineage list. Set up per project: pick the thread with
 Make gardener and bind the project's scheduled relay to that thread
@@ -84,7 +96,9 @@ needs a new thread, a new mark and a new binding).
 never drop a newer server's role. A server from before that (and before sub-orchestrators) cannot:
 it ignores a `subOrchestrators` change (the pick reports success and changes nothing) and its next
 roles save writes the file back without `subOrchestrators`. Its code cannot be changed after the
-fact, so after going back to such a server, set the sub-orchestrators again.
+fact, so after going back to such a server, set the sub-orchestrators again. A server from before
+sub-orchestrators of other projects refuses that pick with its reason, and an old client shows such a
+thread as one without a role; the mark stays.
 
 **Assistant sender note.** A message an agent in the `assistant` thread sends to another thread
 here (`t3_thread_send`, `delegate_task`, its own sub-agents) reaches that agent with "the user's

@@ -642,7 +642,7 @@ def _remove_own(partial):
 # read them) and hold no agent session: a login session's helpers and the key agents. The name excuses only what
 # cannot be read: what can be read of such a process (its command line, its sockets) still keeps a session. Any
 # other hidden process of the user is judged by its nearest readable ancestor (_judged_by); one with none keeps
-# every session ("could not read"). Compared with /proc/<pid>/comm.
+# every session (HIDDEN). Compared with /proc/<pid>/comm.
 HIDDEN_OK = ('systemd', '(sd-pam)', 'gpg-agent', 'ssh-agent', 'scdaemon', 'keyboxd', 'gnome-keyring-d')
 # A hidden `ssh` that is the main process of a system service root installed, with User= this user (Proc.system_service,
 # facts.SERVICE_TUNNELS) is that service's tunnel, like a root daemon's helper: it hides itself and runs no agent.
@@ -650,8 +650,12 @@ HIDDEN_OK = ('systemd', '(sd-pam)', 'gpg-agent', 'ssh-agent', 'scdaemon', 'keybo
 # with User=) may be an agent's and is judged as above.
 # OpenSSH's session process and Tailscale's shell launcher can hide their files after dropping privileges.
 # Tailscale can also serve SFTP inside the same helper, so _root_helper checks its arguments. The shell and
-# its children are judged separately. Other root services' workers (vsftpd, smbd) stay unknown ("could not read").
+# its children are judged separately. Other root services' workers (vsftpd, smbd) stay unknown (HIDDEN).
 ROOT_HELPERS = ('sshd', 'sshd-session', 'tailscaled')
+# The code of what stays only because a process of the user hides what it works in. Such a process is often gone a
+# moment later (a crash handler), so the path waits for a later run and the run is no failure, until the same path
+# has waited on engine.HIDDEN_DAYS daily runs in a row. Who the process is changes nothing: the path always stays.
+HIDDEN = 'hidden process'
 # The user's service manager (systemd --user): where an ancestor walk stops, as at pid 1. A hidden process started
 # by it, or by pid 1, has no agent above it to be judged by.
 USER_MANAGER = 'systemd'
@@ -699,7 +703,7 @@ def session_alive(cfg, facts, path, look):
     refusal = _processes_refusal(processes, path, sid, project, newest)
     # A hidden process may only be starting or ending: one look again after a pause, for all of them at once
     # (read_processes). Then whatever it shows is asked again from the start, a process that started in the pause too.
-    if refusal is not None and refusal.code == 'could not read' and processes.look_again():
+    if refusal is not None and refusal.code == HIDDEN and processes.look_again():
         refusal = _processes_refusal(processes, path, sid, project, newest)
     return refusal
 
@@ -733,8 +737,8 @@ def _processes_refusal(processes, path, sid, project, newest):
     # folder and open files were asked above and are asked below, like every other process.
     unread = _hidden_unread(processes)
     if unread:
-        return Refusal('could not read', f'process {unread[0].pid} ({unread[0].name or "?"}) of this user does not '
-                                         'show its open files or environment')
+        return Refusal(HIDDEN, f'process {unread[0].pid} ({unread[0].name or "?"}) of this user does not show its open '
+                               'files or environment')
     for p in processes.own:
         for where in sorted(p.paths):
             if where.endswith(DELETED):

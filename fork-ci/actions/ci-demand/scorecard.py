@@ -20,6 +20,7 @@ import argparse, contextlib, datetime as dt, glob, json, os, re, sys, time
 FORMAT = 1              # of the snapshot and the baseline
 CACHE_FORMAT = 1        # ci_demand.FORMAT: a page of another format is left out and counted
 SEARCH_CAP = 1000       # ci_demand.SEARCH_CAP
+RESULT_UNKNOWN = 'result_unknown'   # ci_demand.RESULT_UNKNOWN
 WINDOW = 7              # active days before and after a rollout, and the days a provider may be silent
 PART_AGE = 3600
 MILESTONES = ('accepted', 'started', 'first_push', 'green', 'ready', 'merged', 'released', 'verified')
@@ -274,17 +275,25 @@ def read_ci(source, cfg, end, over=True):
     minutes and its result are not known. So is a run with a saved job or jobs page of a newer attempt than its saved
     list page: ci_demand.py keys a jobs page by the attempt its list page named, but GitHub answers with every attempt
     that exists when it is asked (a re-run between the two), so the conclusion on the list page is of an older attempt
-    and the newest attempt may not be over."""
-    runs, newest, windows, pages, later, seen = {}, {}, {}, {}, {}, {}
+    and the newest attempt may not be over. A job GitHub never finished (ci_demand.close_jobs) is on its page, so it is no
+    gap; it is counted in `unknown`, without minutes, unless another page of the run has its end."""
+    runs, newest, windows, pages, later, seen, unknown, ended = {}, {}, {}, {}, {}, {}, {}, {}
     prefix = f'repos/{cfg["repo"]}/actions/runs'
 
     def run(rid):
         return runs.setdefault(rid, {'id': rid, 'revision': None, 'at': None, 'workflow': None, 'conclusion': None,
                                      'attempts': 1, 'jobs': {}})
-    for path in sorted(glob.glob(os.path.join(glob.escape(source.folder), '*.json'))):
+    history = getattr(source, 'history', None)
+    gaps = history.read_gaps() if history else {}
+    if history:
+        source.found = True
+    docs = history.pages() if history else ((path, None) for path in sorted(
+        glob.glob(os.path.join(glob.escape(source.folder), '*.json'))))
+    for path, doc in docs:
         try:
-            with open(path, encoding='utf-8') as f:
-                doc = json.load(f)
+            if doc is None:
+                with open(path, encoding='utf-8') as f:
+                    doc = json.load(f)
             key, body = doc['key'], doc['body']
             if doc['v'] != CACHE_FORMAT or not isinstance(body, dict):
                 raise ValueError
@@ -292,8 +301,12 @@ def read_ci(source, cfg, end, over=True):
                 continue   # another repository's page
             m = re.match(re.escape(prefix) + r'\?created=([0-9-]{10}T[0-9:]{8}Z)\.\.([0-9-]{10}T[0-9:]{8}Z)&', key)
             if m and when(m.group(1)) < end:
-                got = windows.setdefault((when(m.group(1)), when(m.group(2))), [0, 0])
-                got[0], got[1] = max(got[0], body['total_count']), got[1] + len(body['workflow_runs'])
+                got = windows.setdefault((when(m.group(1)), when(m.group(2))), [0, set(), set()])
+                page = re.search(r'&page=(\d+)$', key)
+                if page:
+                    got[2].add(int(page.group(1)))
+                got[0] = max(got[0], body['total_count'], body.get('expected', 0))
+                got[1].update(r['id'] for r in body['workflow_runs'])
             one = re.match(re.escape(prefix) + r'/[0-9]+#attempt=[0-9]+$', key)
             for r in [body] if one else body.get('workflow_runs', []):
                 at, rid, attempt = when(r['created_at']), name_of(r['id']), count(r.get('run_attempt')) or 1
@@ -301,13 +314,16 @@ def read_ci(source, cfg, end, over=True):
                     raise ValueError
                 if at >= end or attempt < newest.get(rid, 0):
                     continue   # the list page of a later re-run is the newer copy
+                if attempt == newest.get(rid) and run(rid)['conclusion'] and not r.get('conclusion'):
+                    continue
                 newest[rid] = attempt
                 run(rid).update(revision=name_of(r.get('head_sha')), at=at, attempts=attempt,
                                 workflow=os.path.basename(r.get('path') or ''), conclusion=r.get('conclusion'))
             m = re.match(re.escape(prefix) + r'/([0-9]+)/jobs\?.*?(?:#attempt=([0-9]+))?$', key)
             if m:   # saved jobs per attempt: (the most total_count said, the jobs on its pages)
-                got = pages.setdefault(m.group(1), {}).setdefault(int(m.group(2) or 1), [0, 0])
-                got[0], got[1] = max(got[0], body['total_count']), got[1] + len(body['jobs'])
+                got = pages.setdefault(m.group(1), {}).setdefault(int(m.group(2) or 1), [0, set()])
+                got[0] = max(got[0], body['total_count'])
+                got[1].update(name_of(j.get('id')) for j in body['jobs'] if name_of(j.get('id')))
                 seen[m.group(1)] = max(seen.get(m.group(1), 0), int(m.group(2) or 1))
             for j in body.get('jobs', []) if m else []:
                 done, made = when(j.get('completed_at')), when(j.get('created_at')) or when(j.get('started_at'))
@@ -315,6 +331,12 @@ def read_ci(source, cfg, end, over=True):
                     made = done
                 attempt = count(j.get('run_attempt')) or 1
                 seen[m.group(1)] = max(seen[m.group(1)], attempt)
+                if j.get('status') == RESULT_UNKNOWN:
+                    unknown.setdefault(m.group(1), set()).add(name_of(j.get('id')))
+                    continue
+                ended.setdefault(m.group(1), set()).add(name_of(j.get('id')))
+                if done is None and history and j.get('status') == 'completed' and not j.get('runner_name'):
+                    done = made   # a job cancelled in queue can have only its creation time
                 if done is None or made is None:
                     continue
                 if done >= end:   # this snapshot's day is older: the run was not over by its end
@@ -323,7 +345,12 @@ def read_ci(source, cfg, end, over=True):
                 r = run(m.group(1))
                 # A check run of a batch page (ci_demand.py --jobs batch) names no runner: it ran when it started.
                 ran = j.get('runner_name') if 'runner_name' in j else j.get('started_at')
-                r['jobs'][name_of(j.get('id')) or f'{made}'] = {
+                jid = name_of(j.get('id')) or f'{made}'
+                if jid in r['jobs'] and 'runner_name' not in j:
+                    continue
+                r['jobs'][jid] = {
+                    'made': when(j.get('created_at')), 'result': j.get('conclusion'),
+                    'pool': j.get('labels'),
                     'done': done, 'start': when(j.get('started_at')), 'attempt': attempt,
                     'ran': bool(ran) and j.get('conclusion') != 'skipped'}
                 r['revision'] = r['revision'] or name_of(j.get('head_sha'))
@@ -331,14 +358,19 @@ def read_ci(source, cfg, end, over=True):
         except (OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
             source.refuse(os.path.basename(path), 'not a page of this ci-demand version')
     for r in runs.values():
-        jobs = r.pop('jobs').values()
+        jobs = (r['jobs'] if history else r.pop('jobs')).values()
         r['minutes'] = sum(max(0, (j['done'] - j['start']).total_seconds()) for j in jobs if j['ran'] and j['start']) / 60
         saved = pages.get(r['id'], {})
         last = max([r['attempts'], *saved])   # a page of attempt N holds the jobs of attempts 1..N
-        total, got = saved.get(last, (1, 0))
+        total, got = saved.get(last, (1, set()))
         stale = r['id'] in newest and seen.get(r['id'], 0) > newest[r['id']]   # re-run after its list page was saved
-        r['no_jobs'] = got < total and r['conclusion'] != 'skipped' or stale
+        r['no_jobs'] = len(got) != total and r['conclusion'] != 'skipped' or stale
+        if history:
+            r['refresh'] = stale or not r['conclusion']
+            r['observed_attempt'] = seen.get(r['id'], 0)
+            r['no_jobs'] |= r['refresh'] or int(r['id']) in gaps
         r['attempts'] = max([r['attempts'], *(j['attempt'] for j in jobs)])
+        r['unknown'] = len(unknown.get(r['id'], set()) - ended.get(r['id'], set()))
         r['rerun_later'] = False
         if r['id'] in later:   # its result on this day is not known: the attempts it had made by then, no conclusion
             r['attempts'], r['conclusion'] = max([1, *(j['attempt'] for j in jobs)]), None
@@ -348,26 +380,38 @@ def read_ci(source, cfg, end, over=True):
         source.took(r['at'])
     unlisted, holes, days, last = 0, 0, {s.date() for s, _ in windows}, end.date() - DAY * (1 if over else 2)
     first = min(days) if days else last
+    if history:
+        first = history.first_day(first)
+    source.intervals = {}
     no_list = [str(first + n * DAY) for n in range((last - first).days + 1) if first + n * DAY not in days]
 
     def walk(start, stop):
         """(runs listed in [start, stop], runs known to be missing, parts with no saved list): the window and the
         halves ci_demand.py asks for when its total is over the cap."""
         w = windows.get((start, stop))
-        if w and (w[0] <= SEARCH_CAP or stop - start <= dt.timedelta(seconds=1)):
-            return w[1], max(0, w[0] - w[1]), 0
-        if not w and not any(start <= s and e <= stop for s, e in windows):
+        if w and (w[0] <= SEARCH_CAP or stop == start):
+            # Count absent pages even if an extra page or a duplicate cache entry supplied enough rows.
+            required = set(range(1, max(1, (min(SEARCH_CAP, w[0]) + 99) // 100) + 1))
+            return len(w[1]), max(0, w[0] - len(w[1])), int(
+                w[0] > SEARCH_CAP or len(w[1]) > w[0] or not required <= w[2])
+        if not w and (start == stop or not any(start <= s and e <= stop for s, e in windows)):
             return 0, 0, 1
         mid = (start + (stop - start) / 2).replace(microsecond=0)
         parts = [walk(start, mid), walk(mid + dt.timedelta(seconds=1), stop)]
         n, missing, empty = (sum(x) for x in zip(*parts))
         if w:   # its total says how many runs the parts that were not saved hold
-            return n, max(missing, w[0] - n), 0
+            return n, max(missing, w[0] - n), empty
         return n, missing, empty
     for d in sorted(days):
         if d <= last:
-            _, missing, empty = walk(day_start(d), day_start(d) + DAY - dt.timedelta(seconds=1))
+            listed, missing, empty = walk(day_start(d), day_start(d) + DAY - dt.timedelta(seconds=1))
+            if str(d) in gaps and not missing and not empty:
+                empty = 1   # the saved list predates a failed refresh
+            source.intervals[str(d)] = dict(listed=listed, missing=missing, holes=empty)
             unlisted, holes = unlisted + missing, holes + empty
+    if source.found:
+        for d in no_list:
+            source.intervals[d] = dict(listed=0, missing=0, holes=1)
     return runs, unlisted, no_list if source.found else [], holes
 
 
@@ -491,7 +535,7 @@ class Joined:
                 cost['attempts'] += r['attempts'] / len(ids)
                 cost['no_jobs'] += r['no_jobs']
                 if cfg['greenWorkflow'] and r['workflow'] == cfg['greenWorkflow'] and r['conclusion'] == 'success' \
-                        and r['done'] and not r['no_jobs']:   # partly saved: its green time is not known
+                        and r['done'] and not r['no_jobs'] and not r['unknown']:   # else its green time is not known
                     cost['events'].append({'event': 'green', 'at': r['done'], 'revision': r['revision']})
         for a in sorted(agents.values(), key=lambda a: (a['at'], a['id'])):
             ids = sorted(next((self.runs[i] for i in a['ids'] if i in self.runs), ()))
@@ -697,6 +741,7 @@ def build(cfg, args, day, is_over):
     end = day_start(day + DAY)
     sources = {k: Source(os.path.join(args.archive, k)) for k in ('events', 'releases', 'agents')}
     sources['ci'] = Source(args.cache)
+    sources['ci'].history = getattr(args, 'history', None)
     other, ignored = {'events': 0, 'agents': 0}, {}
     events = sorted(read_events(sources['events'], cfg, end, other, ignored)
                     + read_events(sources['releases'], cfg, end, other, ignored), key=lambda e: e['at'])
@@ -760,12 +805,17 @@ def build(cfg, args, day, is_over):
            'other_projects_rows': other, 'unmatched': unmatched,
            'ci': {'runs': len(joined.ci), 'runner_minutes': total if joined.ci and not no_jobs else None,
                   'unmatched_minutes': sum(r['minutes'] for r, ids in joined.ci if not ids)
-                  if joined.ci and not any(r['no_jobs'] for r, ids in joined.ci if not ids) else None},
+                  if joined.ci and not any(r['no_jobs'] for r, ids in joined.ci if not ids) else None,
+                  'jobs_result_unknown': sum(r['unknown'] for r, _ in joined.ci)},
            'providers_last_days': providers,
            'states': {s: sum(r['state'] == s for r in rows) for s in sorted({r['state'] for r in rows})},
            'undelivered': {s: stats([r['age_s'] for r in going if r['state'] == s]) for s in sorted({r['state'] for r in going})},
            'last_days': numbers(window(active[-WINDOW:], rows, joined, backlog), cfg['stages']),
            'changes': [r for r in rows if r['change'] in changed or r['state'] not in ('delivered', 'dropped')]}
+    if unlisted or no_list or holes:
+        doc['ci']['intervals'] = {d: w for d, w in sources['ci'].intervals.items() if w['missing'] or w['holes']}
+    if sources['ci'].history and day == args.publish_day:
+        args.history.publish(sources['ci'].intervals, joined.ci, rows, sources['ci'].bad)
     return tidy(doc), tidy_windows(windows), joined
 
 
@@ -878,7 +928,7 @@ def open_days(cfg, state, today):
     """The days a run without --day makes: today so far, every day after the newest saved snapshot (none were made
     while no event came), and every earlier day whose saved snapshot is open: made before its day was over or while
     CI pages of it were missing (`final` false), or damaged. Snapshots of older versions (no `final`) were made after
-    their day: final. So a run that stopped half-way, or a late page or row of a day still open, is finished by the
+    their day: final unless they explicitly recorded missing CI pages. A day still open is finished by the
     next run, and a day once final is made again only with --day."""
     top, final = os.path.join(state, cfg['project']), {}
     for p in glob.glob(os.path.join(glob.escape(top), '*', '*.json')):
@@ -891,7 +941,10 @@ def open_days(cfg, state, today):
         except ValueError:
             doc = {'final': False}   # damaged: made again
         if doc is not None:   # None: gone since the listing (another run tidied it)
-            final[day] = final.get(day, True) and doc.get('final', True) is True
+            gaps = doc.get('gaps', [])
+            known_gap = not isinstance(gaps, list) or any(
+                isinstance(g, dict) and g.get('kind') in ('runs_not_listed', 'runs_without_jobs') for g in gaps)
+            final[day] = final.get(day, True) and doc.get('final', not known_gap) is True
     newest = max([d for d in final if d <= today], default=today)
     return sorted({d for d, ok in final.items() if not ok and d <= today}
                   | {newest + n * DAY for n in range(1, (today - newest).days + 1)} | {today})
@@ -918,6 +971,8 @@ def text(doc, path, what):
             for p, t in w['tokens_per_change'].items()]
     out += [f'not delivered, {s}: {v["n"] + v["missing"]}, age p50 {span(v["p50"])}, p90 {span(v["p90"])}'
             for s, v in doc['undelivered'].items()]
+    if doc['ci']['jobs_result_unknown']:
+        out.append(f'CI jobs GitHub never finished (result unknown, no minutes counted): {doc["ci"]["jobs_result_unknown"]}')
     out += [f'unmatched {k}: {u["total"]}, {len(u["today"])} on this day' for k, u in doc['unmatched'].items()]
     for name, r in doc['rollouts'].items():
         for against in ('against_before', 'against_baseline'):
@@ -929,7 +984,7 @@ def text(doc, path, what):
     return '\n'.join(out + [f'GAP {g["kind"]}: {g["text"]}' for g in doc['gaps']])
 
 
-def main(argv=None):
+def main(argv=None, history=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     for name, what in (('config', "the project's JSON file"), ('archive', 'the folder of exported rows'),
                        ('cache', 'the --cache folder of ci_demand.py'), ('state', 'the private folder for snapshots')):
@@ -944,6 +999,9 @@ def main(argv=None):
             raise ValueError(f'--day {day} has not begun yet (UTC)')
         state_folder(args.state, (('archive', args.archive), ('cache', args.cache)))
         cfg = read_config(args.config)
+        args.history, args.publish_day = history, today
+        if history:
+            history.begin(cfg['repo'])
         made = [snapshot(cfg, args, d) for d in ([day] if day else open_days(cfg, args.state, today))]
     except (ValueError, OSError) as e:
         print(f'scorecard: {shown(e)}', file=sys.stderr)

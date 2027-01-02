@@ -1,4 +1,5 @@
 """The T3 start hook reads the requested instance's usage and recent typed stops."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import datetime
 import json
@@ -510,7 +511,7 @@ class UsageGuard(unittest.TestCase):
                 ('bad maxUsedPercent null fails closed', delegate, {'task': 'Work.'},
                  10, with_entry({**entry_plain, 'maxUsedPercent': None}), game, None, 'maxUsedPercent'),
                 ('bad per-account maxUsedPercent value fails closed', delegate, {'task': 'Work.'},
-                 10, with_entry({**entry_plain, 'maxUsedPercent': {'claudeAgent': 0}}), game, None, 'maxUsedPercent'),
+                 10, with_entry({**entry_plain, 'maxUsedPercent': {'claudeAgent': -1}}), game, None, 'maxUsedPercent'),
             ):
                 with self.subTest(case=label):
                     for acct in ('claudeAgent', 'claudeAgent_alt'):
@@ -530,6 +531,93 @@ class UsageGuard(unittest.TestCase):
                     if reason:
                         self.assertIn(reason, result.stderr)
 
+    def test_an_account_with_limit_0_is_closed(self):
+        """#3303: a limit of 0 closes an account for agents: at any usage and with any reading, in every project, for
+        every provider and start tool; no hint names it. Without one the same config starts as before."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            caches, policy = root / 'caches', root / 'policy.json'
+            caches.mkdir()
+            game = str(root / 'game')
+            policy.write_text(json.dumps({'mode': 'enforce', 'allow': [
+                {'driver': 'claudeAgent', 'model': 'claude-opus-5-5', 'defaultEffort': 'high'},
+                {'driver': 'antigravity', 'model': 'gemini-4-neon', 'defaultEffort': 'high'},
+                {'driver': 'codex', 'model': 'gpt-6.3-astra', 'defaultEffort': 'high'}]}))
+            accounts = {'claudeAgent': 'seven_day', 'claudeAgent_alt': 'seven_day', 'codex_a': 'primary',
+                        'codex_b': 'primary', 'antigravity': 'gemini-weekly'}
+
+            def readings(used, age=5, gone=(), full=None):
+                for name, window in accounts.items():
+                    (caches / f'{name}.json').write_text(json.dumps({'usageLimits': {
+                        'checkedAt': (NOW - datetime.timedelta(minutes=age)).isoformat(),
+                        'windows': [{'id': window, 'kind': 'weekly', 'usedPercent': 100 if name == full else used,
+                                     'resetsAt': (NOW + datetime.timedelta(hours=5)).isoformat()}]}}))
+                for name in gone:
+                    (caches / f'{name}.json').unlink()
+
+            def run(tool, inp, limits, project=None, cfg=root / 'guard.json'):
+                cfg.write_text(json.dumps({
+                    'cacheDir': str(caches), 'maxUsedPercent': 95, 'maxAgeMinutes': 90, 'modelPolicyFile': str(policy),
+                    'maxUsedPercentByAccount': limits, 'remoteAccounts': {'env-b': {'claudeAgent': 'claudeAgent_alt'}},
+                    'inheritByConfigDir': {str(root / 'claude'): 'claudeAgent'},
+                    'reserve': {'log': str(root / 'reserve.jsonl'), 'exemptProjects': [
+                        {'name': 'game', 'paths': [game], **({} if project is None else {'maxUsedPercent': project})}]}}))
+                env = dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(root / 'claude'), USAGE_GUARD_CONFIG=str(cfg),
+                           CLAUDE_PROJECT_DIR=game)
+                return subprocess.run(
+                    [sys.executable, '-I', '-B', '-c', RUN_GUARD, str(GUARD), NOW.isoformat()],
+                    input=json.dumps({'tool_name': tool, 'tool_input': inp, 'session_id': 's-closed'}),
+                    capture_output=True, text=True, env=env)
+
+            delegate = 'mcp__t3-code__delegate_task'
+            to = lambda **target: {'task': 'Work.', 'target': target}  # noqa: E731
+            codex, claude = to(providerInstanceId='codex_a'), to(providerInstanceId='claudeAgent')
+            linked = to(providerInstanceId='claudeAgent', environmentId='env-b')   # mapped to claudeAgent_alt
+            starts = (
+                ('codex_a', delegate, codex),
+                ('codex_a', delegate, to(providerInstanceId='codex_a', environmentId='env-b')),
+                ('claudeAgent', delegate, claude),
+                ('claudeAgent', delegate, {'task': 'Work.'}),
+                ('claudeAgent', 'Agent', {'description': 'work', 'prompt': 'Do the work.'}),
+                ('claudeAgent_alt', delegate, linked),
+                ('antigravity', delegate, to(providerInstanceId='antigravity')),
+                ('antigravity', delegate, to(driverKind='antigravity')),
+                ('codex_a', 'mcp__t3-code__create_threads', {'threads': [claude, codex]}),
+            )
+            for state, used, age in (('just reset', 0, 5), ('65%', 65, 5), ('stale', 65, 900), ('missing', 0, 5)):
+                readings(used, age, gone=accounts if state == 'missing' else [])
+                cases = [(account, tool, inp, project) for account, tool, inp in starts
+                         for project in (None, 100, {account: 100})]
+                with ThreadPoolExecutor(4) as pool:
+                    results = list(pool.map(lambda i: run(*cases[i][1:3], {cases[i][0]: 0}, cases[i][3],
+                                                          root / f'guard-{i}.json'), range(len(cases))))
+                for (account, tool, inp, project), res in zip(cases, results):
+                    with self.subTest(state=state, account=account, tool=tool, inp=inp, project=project):
+                        self.assertEqual(res.returncode, 2, res.stderr)
+                        self.assertIn(f'{account} is closed for agents', res.stderr)
+                        self.assertNotIn(f'use {account} ', res.stderr)
+                        self.assertNotIn('is full', res.stderr)
+
+            readings(65)
+            for project in (0, {'codex_a': 0}):   # closed for this project only
+                self.assertIn('codex_a is closed', run(delegate, codex, {}, project).stderr)
+            for label, inp, limits in (('no closed account', codex, {}), ('another is closed', claude, {'codex_a': 0}),
+                                       ('the mapped account is open', linked, {'claudeAgent': 0})):
+                with self.subTest(label):
+                    res = run(delegate, inp, limits)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+
+            # A hint about another, full account names the open ones only, also when the closed one has no reading.
+            for gone in ([], ['codex_a']):
+                readings(65, gone=gone, full='claudeAgent')
+                res = run(delegate, claude, {'codex_a': 0, 'claudeAgent_alt': 0}, 100)
+                self.assertIn('claudeAgent is full', res.stderr)
+                self.assertIn('use codex_b gpt-6.3-astra high: 35% left', res.stderr)
+                self.assertNotIn('codex_a', res.stderr)
+                self.assertNotIn('claudeAgent_alt', res.stderr)
+            res = run(delegate, claude, dict.fromkeys(accounts, 0))
+            self.assertIn('Every policy provider is closed for agents', res.stderr)
+
     def test_refusal_routes_to_policy_providers_or_queues(self):
         """A usage refusal (reserve or full) names available policy providers best-first (with stale/missing as
         'try, unknown', never free), or queues for the earliest reset when every policy provider is out."""
@@ -544,6 +632,8 @@ class UsageGuard(unittest.TestCase):
                 'mode': 'enforce',
                 'allow': [
                     {'driver': 'claudeAgent', 'model': 'claude-opus-5-5', 'defaultEffort': 'high'},
+                    # limited to named jobs (model-guard "roles"), so never named as a stand-in
+                    {'driver': 'antigravity', 'model': 'gemini-small', 'defaultEffort': 'high', 'roles': ['title']},
                     {'driver': 'antigravity', 'model': 'gemini-4-neon', 'defaultEffort': 'high'},
                     {'driver': 'codex', 'model': 'gpt-6.3-astra', 'defaultEffort': 'high'},
                 ],
@@ -759,13 +849,13 @@ runpy.run_path(sys.argv[1], run_name="__main__")
             inp = {'title': 'Urgent fix', 'task': 'Do it', 'target': {'providerInstanceId': 'claudeAgent'}}
             sha = guard_override.input_sha256(guard_override.canonical_payload(delegate, inp))
 
-            # 96% used (>= 95% hard stop, >= 80% reserve, < 100%): first call refused & files pending request.
+            # 96% used (>= 95% hard stop, >= 80% reserve, < 100%): refused, kept for the agent to ask about, no card.
             write_usage(96)
             r1 = run_call(delegate, inp, 'tu_1')
             self.assertEqual(r1.returncode, 2, r1.stderr)
-            self.assertIn('Allow this once?', r1.stderr)
-            reqs = list((approvals_dir / 'requests').glob('*.json'))
-            self.assertEqual(len(reqs), 1)
+            self.assertIn('The owner was not asked. Take another way.', r1.stderr)
+            self.assertEqual(len(list((approvals_dir / 'refused').glob('*.json'))), 1)
+            self.assertFalse((approvals_dir / 'requests').exists())
 
             # Forged disk decision file does NOT grant override.
             dec_dir = approvals_dir / 'decisions'
@@ -804,7 +894,7 @@ runpy.run_path(sys.argv[1], run_name="__main__")
             }
             r_ceil = run_call(delegate, inp, 'tu_6')
             self.assertEqual(r_ceil.returncode, 2)
-            self.assertNotIn('Allow this once?', r_ceil.stderr)
+            self.assertNotIn('needs_you_step', r_ceil.stderr)
 
             # A stale reading (the account may be at 100% by now) is refused, and the approval is not spent.
             write_usage(96, age_minutes=120)
@@ -816,6 +906,25 @@ runpy.run_path(sys.argv[1], run_name="__main__")
             self.assertEqual(r_stale.returncode, 2)
             self.assertIn('min old', r_stale.stderr)
             self.assertFalse(approvals[('usage-guard', 'thread-override', sha)]['used'])
+
+            # #3303: an account closed in the config (limit 0) is never offered to the owner; a click never opens it.
+            write_usage(65)
+            open_cfg = cfg.read_text()
+            cfg.write_text(json.dumps(dict(json.loads(open_cfg), maxUsedPercentByAccount={'claudeAgent': 0})))
+            for p in (approvals_dir / 'refused').glob('*.json'):
+                p.unlink()
+            for tool, call in ((delegate, inp), ('Agent', {'description': 'Urgent fix', 'prompt': 'Do it'})):
+                key = ('usage-guard', 'thread-override',
+                       guard_override.input_sha256(guard_override.canonical_payload(tool, call)))
+                approvals[key] = {'id': 'abababababababab', 'guard': 'usage-guard', 'title': 'Urgent fix',
+                                  'expired': False, 'used': False}
+                r_closed = run_call(tool, call, f'tu_closed_{tool}')
+                self.assertEqual(r_closed.returncode, 2)
+                self.assertIn('claudeAgent is closed for agents', r_closed.stderr)
+                self.assertNotIn('needs_you_step', r_closed.stderr)
+                self.assertFalse(approvals.pop(key)['used'])
+            self.assertEqual(list((approvals_dir / 'refused').glob('*.json')), [])
+            cfg.write_text(open_cfg)
 
             # One click is not spent when another start of the same call is refused outright.
             write_usage(96)
@@ -831,65 +940,45 @@ runpy.run_path(sys.argv[1], run_name="__main__")
             self.assertIn('providerInstanceId', r_both.stderr)
             self.assertFalse(approvals[('usage-guard', 'thread-override', both_sha)]['used'])
 
-            # #3070: the owner is asked only when their click is the only way on.
-            def cards():
-                return sorted(json.loads(json.loads(p.read_text())['command'])['input']['title']
-                              for p in (approvals_dir / 'requests').glob('*.json'))
-
-            def neon(body):
-                (caches / 'antigravity.json').write_text(json.dumps(body))
-
-            def start(title, prov='claudeAgent', task=None, tool=delegate):
-                call = {'title': title, 'task': task or f'{title}: do it', 'target': {'providerInstanceId': prov}}
-                return run_call(tool, call, f'tu_{title}_{prov}')
-
-            for p in (approvals_dir / 'requests').glob('*.json'):
-                p.unlink()
+            # #3377: no refusal asks the owner, other route or not; the same work started another way takes the
+            # agent's own ask back.
             policy = root / 'model-policy.json'
             policy.write_text(json.dumps({'mode': 'enforce', 'allow': [
                 {'driver': 'claudeAgent', 'model': 'claude-opus-5-5', 'defaultEffort': 'high'},
                 {'driver': 'antigravity', 'model': 'gemini-4-neon', 'defaultEffort': 'high'}]}))
             cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), modelPolicyFile=str(policy))))
-            window = {'id': 'gemini-weekly', 'usedPercent': 10,
-                      'resetsAt': (NOW + datetime.timedelta(hours=9)).isoformat()}
-            room = {'usageLimits': {'checkedAt': NOW.isoformat(), 'windows': [window]}}
-            full = {'usageLimits': {'checkedAt': NOW.isoformat(), 'windows': [dict(window, usedPercent=100)]}}
 
-            # usage %, Neon's snapshot (None: no file, so nothing shows it is there), is a card filed
-            for name, pct, snapshot, asked in (
-                    ('full-room', 96, room, False), ('reserve-room', 85, room, False),
-                    ('full-unknown', 96, {'usageLimits': {}}, False), ('full-absent', 96, None, True),
-                    ('full-full', 96, full, True), ('reserve-full', 85, full, True)):
+            def start(title, prov='claudeAgent', task=None):
+                call = {'title': title, 'task': task or f'{title}: do it', 'target': {'providerInstanceId': prov}}
+                return run_call(delegate, call, f'tu_{title}_{prov}')
+
+            def titles(folder_name):
+                return sorted(json.loads(json.loads(p.read_text())['command'])['input']['title']
+                              for p in (approvals_dir / folder_name).glob('*.json'))
+
+            for p in (approvals_dir / 'refused').glob('*.json'):
+                p.unlink()
+            for name, pct, neon_used in (('full-room', 96, 10), ('reserve-room', 85, 10), ('full-full', 96, 100),
+                                         ('reserve-full', 85, 100)):
                 with self.subTest(name):
                     write_usage(pct)
-                    neon(snapshot) if snapshot else (caches / 'antigravity.json').unlink(missing_ok=True)
+                    (caches / 'antigravity.json').write_text(json.dumps({'usageLimits': {
+                        'checkedAt': NOW.isoformat(),
+                        'windows': [{'id': 'gemini-weekly', 'usedPercent': neon_used,
+                                     'resetsAt': (NOW + datetime.timedelta(hours=9)).isoformat()}]}}))
                     r = start(name)
                     self.assertEqual(r.returncode, 2, r.stderr)
-                    self.assertEqual('Allow this once?' in r.stderr, asked, r.stderr)
-                    self.assertEqual(name in cards(), asked)
+                    self.assertIn('The owner was not asked.', r.stderr)
+            self.assertEqual(titles('refused'), ['full-full', 'full-room', 'reserve-full', 'reserve-room'])
+            self.assertFalse((approvals_dir / 'requests').exists())
 
-            # The owner asked for this model and the call says so: a card, other route or not.
-            write_usage(96)
-            neon(room)
-            r = start('asked', task='Asked work.\n[owner-asked-model] "use opus for this one"')
-            self.assertEqual(r.returncode, 2)
-            self.assertIn('asked', cards())
-
-            # An approval given while no route was open still counts once one is.
-            ok = {'title': 'late', 'task': 'Late work.', 'target': {'providerInstanceId': 'claudeAgent'}}
-            late_sha = guard_override.input_sha256(guard_override.canonical_payload(delegate, ok))
-            approvals[('usage-guard', 'thread-override', late_sha)] = {
-                'id': 'abababababababab', 'guard': 'usage-guard', 'title': 'late', 'expired': False, 'used': False}
-            self.assertEqual(run_call(delegate, ok, 'tu_late').returncode, 0)
-
-            # A card goes when its thread starts the same work another way, or is refused again with a route open.
-            before = cards()
+            (approvals_dir / 'refused').rename(approvals_dir / 'requests')   # the agents asked for all four
+            neon = json.loads((caches / 'antigravity.json').read_text())
+            neon['usageLimits']['windows'][0]['usedPercent'] = 10
+            (caches / 'antigravity.json').write_text(json.dumps(neon))
             self.assertEqual(start('Other name', 'antigravity', task='full-full:  do it').returncode, 0)
             self.assertEqual(start('new work', 'antigravity').returncode, 0)
-            self.assertEqual(start('asked', 'antigravity', task='Asked work.').returncode, 0)
-            self.assertEqual(start('full-absent').returncode, 2)
-            self.assertEqual(cards(), ['reserve-full'])
-            self.assertEqual(before, ['asked', 'full-absent', 'full-full', 'reserve-full'])
+            self.assertEqual(titles('requests'), ['full-room', 'reserve-full', 'reserve-room'])
 
     def test_pace_mode(self):
         """#2388: with `pacing` set, a start whose account is ahead of its weekly pace counts as reserve mode (only

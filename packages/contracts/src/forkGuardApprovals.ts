@@ -42,12 +42,17 @@ export const GuardApproval = Schema.Struct({
   cwd: Schema.String,
   /** Why the guard refused it, one line. Written in the agent's session, so the agent can word it. */
   reason: Schema.String,
+  /** The work that stops without it, and the other ways the agent tried; absent if it did not ask. */
+  why: Schema.optionalKey(Schema.String),
+  tried: Schema.optionalKey(Schema.String),
   /** When the guard refused it (ms since the epoch). */
   createdAt: Schema.Number,
   /** The thread that hit the guard; `null` when the session had no T3 thread id. */
   threadId: Schema.NullOr(Schema.String),
   /** Its title now; `null` when it is gone or cannot be read. */
   threadTitle: Schema.NullOr(Schema.String),
+  /** Its project's title; absent when it cannot be read, and from older builds. */
+  project: Schema.optionalKey(Schema.String),
   /** Its top orchestrator thread (parents walked up); the thread itself when it has no parent. */
   /** `null` when the thread is not known here: the request shows on the page alone. */
   topThreadId: Schema.NullOr(Schema.String),

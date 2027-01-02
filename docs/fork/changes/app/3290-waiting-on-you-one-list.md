@@ -1,0 +1,5 @@
+- Change: Waiting on you is one list instead of one section per kind. **Needs your thought** comes first, with what stops work on top and then the longest waiting; **Quick yes** holds the questions whose issue has a `Quick yes: yes` line and a recommendation. Each row says what to do, its project, since when it waits, what it blocks, and has one button. A question shows its text, recommendation and answer box. **Accept all** shows every exact answer, each of which can be unticked, and posts them one after the other; each issue is read again just before. A question the daily check (`fork-kit/gardener`, waiting-list) flagged says **Check again** and is never in Quick yes. The sidebar counts the same rows and hides its entry when there are none. The texts are in the app's languages.
+- Why: The sections hid what was urgent, the sidebar counted something else than the page showed, and a question that needs only a yes took as long as a hard one.
+- Setting: `client.ownerQuestionsPage`
+- Default: on (owner decision)
+- PR: [#3290](https://github.com/scuttletoby/t3code/issues/3290), [#3362](https://github.com/scuttletoby/t3code/issues/3362)

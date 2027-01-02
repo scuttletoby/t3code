@@ -160,7 +160,7 @@ it("refuses a user's change to any field of a whole-locked handoff or modelPolic
   });
   assert.deepEqual(current.modelPolicy, { mode: "enforce", allow: [] });
   const handoffChanges: ReadonlyArray<Partial<ServerSettings["handoff"]>> = [
-    { mode: "handoff" },
+    { mode: current.handoff.mode === "handoff" ? "off" : "handoff" },
     { source: "command", command: ["handoff-cmd"] },
     { instructions: "write a summary" },
     { sizeTokens: 200_000 },

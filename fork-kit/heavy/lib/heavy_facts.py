@@ -37,7 +37,7 @@ reservation_files, line_end, release_idle) in *.conf files of $T3_CAPACITY_RESER
 ~/.config/t3-capacity/reserve.d. A folder matches itself and what is below it, never a sibling that shares its
 first letters (`/x/app` is not `/x/app-x`); its real path (links resolved) matches too. Each holds MB less what
 its user's processes working in the folder use (RssAnon + RssShmem + VmSwap), and less what the agents and heavy
-jobs with a process working in it still owe the rule (their cost less their demand: that room is held as their debt
+jobs with a process working in it still owe the rule (only what this decision charges: that room is held as debt
 already, so it is counted once, #923). A process counts toward one reservation only (the deepest folder holding it,
 then the first by name), and a piece's debt is split over its processes by their use, so no debt is taken off two
 reservations (#945). It does not hold back a caller whose working folder is in it. Every line ends: at its until=
@@ -83,16 +83,17 @@ project's writer cost as before. Other users' agents cost the start cost, never 
 older or newer file is no runs (the start cost; a v2 file's runs have no time, so they count as old, while its live
 scopes are kept); a busy file lock skips learning once.
 """
-import collections, datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select, signal, stat, subprocess
+import bisect, collections, datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select, signal, stat, subprocess
 import sys, time
 
 CACHE_SECONDS, CARRY_SECONDS, ANSWER_SECONDS, STALE_TMP_SECONDS = 5, 300, 5, 60
 EXIT_FREE, EXIT_BUSY, EXIT_ERROR = 0, 75, 1
-CACHE_VERSION = 11                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
+CACHE_VERSION = 13                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
 #                                                 6: reservations until/ends; 7: dotted sub-kind resolution and learned costs
 #                                                 8: a running job's owesMb; 9: job slice pressure attribution (#2850)
 #                                                 10: verified empty job slice and idle recovery timer (#2850)
 #                                                 11: agents marked `starting` (#2523)
+#                                                 12: macOS CPU load and core count (#2661); 13: folder shares per piece
 AGENT_SETTLE_SECONDS = 600                      # #2523: how long a new agent counts as `starting` (README.md there, as
 #                                                 `AGENT_SETTLE_MS` in slotObserve.ts): the time the shared amount covers
 AGENT_SCOPE_RE = re.compile(r'^t3code-[A-Za-z0-9_.:\\-]+\.scope\Z')
@@ -146,31 +147,59 @@ def _read_names(path, limit):
     return os.fsdecode(raw[:limit]), len(raw) > limit
 
 
-def load1():
+def _valid_load(value):
+    return float(value) if cr.is_num(value) and value >= 0 else None
+
+
+def load1(host=None):
+    """The 1-minute load average, or None when it cannot be read (never 0). Reads /proc/loadavg on Linux; on macOS
+    or where /proc/loadavg does not exist, asks the host (os.getloadavg()). An unreadable or broken /proc/loadavg
+    never falls back."""
+    host = host or rd.RealHost(ROOT)
+    if host.platform == 'darwin':
+        read = {'error': 'missing'}
+    else:
+        read = rd._read_text(host, '/proc/loadavg')
+        if 'text' in read:
+            try:
+                return _valid_load(float(read['text'].split()[0]))
+            except (ValueError, IndexError):
+                return None
+    if read['error'] != 'missing':
+        return None
     try:
-        return float(_read('/proc/loadavg').split()[0])
-    except (OSError, ValueError, IndexError):
+        avg = host.load_avg() if hasattr(host, 'load_avg') else None
+        return _valid_load(avg[0]) if isinstance(avg, (tuple, list)) and avg else None
+    except (OSError, TypeError, ValueError, IndexError):
         return None
 
 
 def cpu_reading(host):
     """The CPU readings of the brake (#1047): {'pressureSome10': the "some avg10" CPU pressure in percent (the share
-    of time some runnable task waited for a CPU) or None, 'hostCores': the CPUs the kernel has online (what
-    /proc/loadavg is a load of) or None}. In a container with a CPU limit (the cgroup root's cpu.max), its own
-    cpu.pressure, not the host's /proc/pressure/cpu: the host can be busy while the container's share is free. Only
-    the some line: a kernel before 5.13 writes no full line for the CPU. None: missing, turned off or unreadable."""
+    of time some runnable task waited for a CPU) or None, 'pressureSome60': "some avg60" or None, 'hostCores': the
+    CPUs the machine has online (what load1 is a load of; /sys/devices/system/cpu/online on Linux, host.cpu_count()
+    where that file does not exist) or None}. In a Linux container with a CPU limit (the cgroup root's cpu.max), its
+    own cpu.pressure, not the host's /proc/pressure/cpu: the host can be busy while the container's share is free.
+    Only the some line: a kernel before 5.13 writes no full line for the CPU. None: missing, turned off or unreadable."""
+    if host.platform == 'darwin':
+        return {'pressureSome10': None, 'pressureSome60': None, 'hostCores': rd._node_number(host.cpu_count)}
     capped = cr.is_num(rd._container_cpus(host, 'v2'))
     read = rd._read_text(host, rd.CGROUP + '/cpu.pressure' if capped else '/proc/pressure/cpu')
     some = rd._psi_line('some', read['text']) if 'text' in read else None
     m = re.search(r'^some avg10=[0-9]+\.[0-9]+ avg60=([0-9]+\.[0-9]+) ', read['text'], re.M | re.A) \
         if some is not None else None
     online = rd._read_text(host, '/sys/devices/system/cpu/online')
-    cores = 0
-    for part in online.get('text', '').strip().split(',') if 'text' in online else ():
-        lo, _, hi = part.partition('-')
-        cores = cores + int(hi or lo) - int(lo) + 1 if lo.isdigit() and (hi or lo).isdigit() else None
-        if cores is None:
-            break
+    cores = None
+    if 'text' in online:
+        cores = 0
+        for part in online['text'].strip().split(','):
+            lo, _, hi = part.partition('-')
+            if not (lo.isdigit() and (hi or lo).isdigit()) or int(hi or lo) < int(lo):
+                cores = None
+                break
+            cores += int(hi or lo) - int(lo) + 1
+    elif online['error'] == 'missing':
+        cores = rd._node_number(host.cpu_count)
     return {'pressureSome10': float(some) if some is not None and float(some) <= 100 else None,
             'pressureSome60': float(m.group(1)) if m and float(m.group(1)) <= 100 else None,
             'hostCores': cores or None}
@@ -325,6 +354,29 @@ def tickets(queue_dir):
                 # names it): counted twice, the safe side; it cannot be told which scope is its own
                 data = {'kind': '', 'state': 'admitted'}
             out.append(data)
+        finally:
+            os.close(fd)
+    return out
+
+
+def starting(queue_dir):
+    """#3367: the scopes of this user's admitted jobs without --kind that systemd is still making (heavy_queue.Starting),
+    read only. A note no heavy holds is skipped: that heavy is gone."""
+    out = []
+    try:
+        names = sorted(n for n in os.listdir(queue_dir) if n.startswith('s-') and SCOPE_RE.match(n[2:]))
+    except OSError:
+        return out
+    for name in names:
+        try:
+            fd = os.open(os.path.join(queue_dir, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as e:
+            if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                out.append(name[2:])
         finally:
             os.close(fd)
     return out
@@ -789,12 +841,18 @@ def best(res, uid, cwd):
     return found
 
 
-def count_in_reservations(res, owners, debts):
+def process_memory(pid):
+    status = dict(line.split(':', 1) for line in _read(f'/proc/{pid}/status').splitlines() if ':' in line)
+    kb = sum(int(status.get(k, '0 kB').split()[0]) for k in ('RssAnon', 'RssShmem', 'VmSwap'))
+    return status, kb
+
+
+def count_in_reservations(res, owners, pieces):
     """Each reservation's useMb (what its user's processes working in it use: RssAnon + RssShmem + VmSwap) and
-    owedMb (#923: what counted pieces with a process working in it still owe). Every process counts toward one
+    each piece's shares for computing owedMb after caller and mode selection. Every process counts toward one
     reservation only (best()), and a piece's debt is split over its processes by their use (equally when they use
     nothing), each share going to that process's reservation, so a piece's debt is taken off once at most (#945).
-    owners: {pid: piece index}; debts: {piece index: MB}. A process whose working folder cannot be read (another
+    owners: {pid: piece index}. A process whose working folder cannot be read (another
     user's, for a caller that is not root) counts toward none: its reservation keeps holding that room."""
     if not res:
         return
@@ -807,8 +865,7 @@ def count_in_reservations(res, owners, debts):
             uid = os.stat(f'{ROOT}/proc/{pid}').st_uid
             if uid not in uids and pid not in owners:
                 continue
-            st = dict(line.split(':', 1) for line in _read(f'/proc/{pid}/status').splitlines() if ':' in line)
-            kb = sum(int(st.get(k, '0 kB').split()[0]) for k in ('RssAnon', 'RssShmem', 'VmSwap'))
+            _, kb = process_memory(pid)
         except (OSError, ValueError, IndexError):
             continue                                # gone meanwhile, or not readable
         try:
@@ -816,10 +873,13 @@ def count_in_reservations(res, owners, debts):
         except OSError:
             cwd = None
         procs[pid] = (uid, cwd, kb)
+    indices = {id(r): str(i) for i, r in enumerate(res)}  # JSON keys stay the same on a cache hit
+    matches = {}
     for pid, (uid, cwd, kb) in procs.items():
         r = best(res, uid, cwd) if cwd else None
         if r:
             r['useMb'] += kb / 1024
+            matches[pid] = indices[id(r)]
         for o in res if cwd else ():                # works in every folder of that user's that holds cwd: an outer
             if o['uid'] == uid and under(cwd, o['prefixes']):   # one with idle= is not idle (its use goes to one)
                 o['procs'] = o.get('procs', 0) + 1
@@ -828,14 +888,12 @@ def count_in_reservations(res, owners, debts):
         if pid in procs:
             members.setdefault(i, []).append(pid)
     for i, pids in members.items():
-        if not debts.get(i):
-            continue
         total = sum(procs[p][2] for p in pids)
         for p in pids:
-            uid, cwd, kb = procs[p]
-            r = best(res, uid, cwd) if cwd else None
-            if r:
-                r['owedMb'] += debts[i] * (kb / total if total else 1 / len(pids))
+            if p in matches:
+                key, kb = matches[p], procs[p][2]
+                shares = pieces[i].setdefault('folderShares', {})
+                shares[key] = shares.get(key, 0) + (kb / total if total else 1 / len(pids))
 
 
 def release_idle(res, now_s):
@@ -912,15 +970,15 @@ def reserve_dir_spec(required):
 
 def capacity_settings(mf, section_spec, path=None, owner_uid=0):
     """heavy.capacity of the machine file (mf: fork-kit/common/machine_file.py): {'holds': [...], 'reserveDirs': [...],
-    'ceilings': {group: n}, 'growthBlocks': bool, 'zeroAgentGrowth': bool, 'mode': one of MODES}. Trials require
-    literal true. An unknown mode means "reserve" (#2850: a typo cannot keep the new rule on). A broken safety
+    'ceilings': {group: n}, 'growthBlocks': bool, 'zeroAgentGrowth': bool, 'mode': one of MODES,
+    'booking': heavy.queue.booking ('recent' or 'highest')}. Trials require literal true. An unknown mode means "reserve" (#2850: a typo cannot keep the new rule on). A broken safety
     setting raises mf.MachineFileError naming the key. `ceilings` ({"agent": n, "job": n}, either may be left out) is this
     machine's safety stop for a broken reading (#882 S7), in place of the rule's; memory and pressure still decide."""
     where = path or mf.default_path()
     section = mf.read_section('heavy', path, owner_uid, optional=True)
     if section is None:
         return {'holds': [], 'reserveDirs': [], 'ceilings': {}, 'growthBlocks': False,
-                'zeroAgentGrowth': False, 'mode': 'reserve'}
+                'zeroAgentGrowth': False, 'mode': 'reserve', 'booking': 'recent'}
     section = mf.fields(section, section_spec, f'{where}: heavy')
     # A bad opt-in value cannot turn the trial on. Keep strict validation of every other setting.
     raw = dict(section.get('capacity') or {})
@@ -928,6 +986,9 @@ def capacity_settings(mf, section_spec, path=None, owner_uid=0):
     zero = raw.pop('zeroAgentGrowth', False) is True
     mode = raw.pop('mode', 'reserve')
     mode = mode if isinstance(mode, str) and mode in MODES else 'reserve'
+    # heavy.queue.booking (heavy_queue.booked_peak): the queue checks it; here only its one other value counts
+    queue = section.get('queue')
+    booking = 'highest' if isinstance(queue, dict) and queue.get('booking') == 'highest' else 'recent'
     cap = mf.fields(raw, {'holds': (list, [], None), 'reserveDirs': (list, [], None),
                           'ceilings': (dict, {}, None)},
                     f'{where}: heavy.capacity')
@@ -960,7 +1021,7 @@ def capacity_settings(mf, section_spec, path=None, owner_uid=0):
             raise mf.MachineFileError(f'{where}: heavy.capacity.reserveDirs[{i}]: user {d["user"]!r} is there twice')
         dirs.append(d)
     return {'holds': holds, 'reserveDirs': dirs, 'ceilings': ceilings, 'growthBlocks': blocks,
-            'zeroAgentGrowth': zero, 'mode': mode}
+            'zeroAgentGrowth': zero, 'mode': mode, 'booking': booking}
 
 
 MODES = ('reserve', 'shadow', 'real')   # heavy.capacity.mode (#2850): agents hold room one by one; the same, with both
@@ -1185,15 +1246,16 @@ def heavy_gone(folder, manager):
     return bool(inside)
 
 
-def _learned_mb(hq, runs, start_mb, max_percent):
-    """Learned MB from one kind's peak runs in peaks.json, matching heavy_queue.reservation() without a slice cap.
+def _learned_mb(hq, runs, start_mb, max_percent, booking):
+    """Learned MB from one kind's peak runs in peaks.json, matching heavy_queue.reservation() without a slice cap
+    (booked_peak, the same rule and the same setting).
     Invalid or out-of-range samples are ignored so a corrupt peaks.json entry never crashes heavy facts."""
     limit = getattr(hq, 'MAX_PEAK_MB', 1 << 30)
     valid = [r for r in (runs or ()) if type(r) is int and 0 < r <= limit]
     if not valid:
         return start_mb
     try:
-        mb = hq._learned(max(valid))
+        mb = hq._learned(hq.booked_peak(valid, booking)[0])
     except (OverflowError, ValueError, TypeError):
         return start_mb
     return start_mb if mb <= start_mb else min(max(start_mb, start_mb * max_percent // 100), mb)
@@ -1230,10 +1292,10 @@ def kind_learned(rule, learned, raw_kind, rule_kind):
     return {rule_kind: own} if isinstance(own, dict) else {}
 
 
-def step_costs(hq, rule, steps):
+def step_costs(hq, rule, steps, booking):
     """{raw kind: {step: MB}}: what a job of a step that has learned its peak is charged (#2650), for every such step
     in peaks.json (steps: heavy_queue.read_steps). Whether a step counts is the queue's own rule (heavy_queue.step_runs,
-    the one its reservation uses); its MB is its own highest peak x 1.15 the way a kind's is (_learned_mb): the rule
+    the one its reservation uses); its MB is its own booked peak x 1.15 the way a kind's is (_learned_mb): the rule
     kind's start value its floor, learnedBounds.maxPercent of it its cap. A step that has not learned, a kind the rule
     charges by its declared size (plusDeclared), a history that cannot be read, or an older queue module without
     step_runs: no entry, so the job is charged its kind's value as before (the safe side)."""
@@ -1248,7 +1310,8 @@ def step_costs(hq, rule, steps):
         for step in mine:
             runs = hq.step_runs(steps, kind, step)
             if runs:
-                out.setdefault(kind, {})[step] = _learned_mb(hq, runs, spec['startMb'], top)
+                which = 'highest' if step.startswith('hold:') else booking     # a hold's, as hold_reservation
+                out.setdefault(kind, {})[step] = _learned_mb(hq, runs, spec['startMb'], top, which)
     return out
 
 
@@ -1260,15 +1323,6 @@ def step_learned(rule, costs, raw_kind, step):
     if not (cr.is_num(mb) and mb > 0):
         return None
     return {ticket_kind(rule, raw_kind): {'mb': mb}}
-
-
-def debt(rule, learned, piece, total_mb):
-    """What a piece still owes the rule: its cost less its demand (capacity_rule.decision's owed part for it)."""
-    learned = None if piece.get('unlearned') is True else learned
-    cost = cr.cost_of(rule, cr.capacity_kind(rule, piece['kind']), learned, piece.get('declaredMb'))['mb']
-    d = piece['demandMb']
-    d = math.floor(d) if cr.is_num(d) and total_mb is not None and 0 <= d <= total_mb else 0
-    return max(0, cost - d)
 
 
 EMPTY_MIN_AGE_SECONDS = 2                       # empty_cgroup: a younger empty scope may be about to get its process
@@ -1601,8 +1655,8 @@ def machine_tier(host, m, uid):
     kern.memorystatus_vm_pressure_level), else 'basic': a reading that failed is never free."""
     if host.platform != 'darwin':
         return cgroup_tier(m['cgroup'], uid)
-    whole = m.get('availableMb') is not None and m.get('totalMb') is not None and m.get('osLevel') in DARWIN_LEVELS \
-        and not any(g.get('reading') == 'available' for g in m.get('gaps') or ())
+    whole = m.get('availableMb') is not None and m.get('totalMb') is not None and m.get('cpuCores') is not None \
+        and m.get('osLevel') in DARWIN_LEVELS and not any(g.get('reading') == 'available' for g in m.get('gaps') or ())
     return 'macos' if whole else 'basic'
 
 
@@ -1668,6 +1722,7 @@ SHADOW_REPEAT_SECONDS = 600                     # a job both rules refuse has a 
 SHADOW_KEEP_SECONDS = 3600                      # an entry is kept this long after its last line or its run time
 SHADOW_MAX_JOBS = 512                           # entries kept; held ones always
 USUAL_SECONDS = 3600                            # the run time of a kind nobody has measured (long: the safe side)
+OWED_JOBS = 8                                   # the jobs `memory.owedParts` names, the largest charges first
 AGENT_GROWTH_TOP = 8                            # the largest growths a line keeps
 SCOPE_UNIT_RE = re.compile(r'^t3code-(.+)-[0-9a-f]{8}\.scope\Z')
 _AGENT_UNITS = []
@@ -2026,7 +2081,8 @@ def record_sample(path, record, now_s=None, *, make_state=False):
             # Only a job check can initialize state. A periodic facts sample may use an existing folder.
             if make_state:
                 hfold.private_folders(os.path.dirname(path))
-        hist.append(path, record)
+        # Defer the growth sample's process reads until the sample is due.
+        hist.append(path, record() if callable(record) else record)
     except (OSError, ValueError):
         pass
 
@@ -2066,28 +2122,82 @@ def record_decision(state_dir, kind, d):
     return growth.get('on') is True and growth.get('otherAdmit') is False
 
 
-def used_to_charge(rule, facts, learned):
+def top_processes(scope):
+    """#2840: distinguish the provider from its tools without recording arguments, paths or scope names."""
+    pids = scope_pids(scope)
+    largest = []
+    for pid in pids:
+        try:
+            if not pid.isdigit() or os.stat(f'{ROOT}/proc/{pid}').st_uid != os.getuid():
+                continue
+            status, kb = process_memory(pid)
+            name = status['Name'].strip()
+            if kb > 0:
+                largest.append((kb, name if re.fullmatch(r'[\w.+-]{1,32}', name) else '?',
+                                status['PPid'].strip() in pids))
+        except (OSError, KeyError, ValueError, IndexError):
+            continue  # exited or unreadable between the cgroup and process reads
+    return [{'name': name, 'mb': (kb + 1023) // 1024, 'child': child}
+            for kb, name, child in sorted(largest, reverse=True)[:3]]
+
+
+def agent_usage(rule, facts, learned, own_scopes):
     """#2850: the MB all agents of the reading use, each counted up to what it is charged: how far this rises is what
     the rule's one amount for all agents has to cover. Past its charge an agent was never held room."""
     facts, agent_costs, _on = per_project(rule, facts, learned)
     used = 0
-    for p in facts['pieces']:
+    over = []
+    for i, p in enumerate(facts['pieces']):
         kind = cr.capacity_kind(rule, p['kind'])
         if rule['kinds'][kind]['group'] == 'agent' and cr.is_num(p.get('demandMb')):
             learned_cost = None if p.get('unlearned') is True else agent_costs
-            used += min(p['demandMb'], cr.cost_of(rule, kind, learned_cost, p.get('declaredMb'))['mb'])
-    return math.ceil(used)
+            charge = cr.cost_of(rule, kind, learned_cost, p.get('declaredMb'))['mb']
+            used += min(p['demandMb'], charge)
+            if p['demandMb'] > charge and i in own_scopes:
+                over.append((p['demandMb'] - charge, i, charge))
+    details = []
+    for excess, i, charge in sorted(over, reverse=True)[:AGENT_GROWTH_TOP]:
+        scope, tagged = own_scopes[i]
+        details.append({'tagged': tagged, 'demandMb': math.ceil(excess + charge), 'chargeMb': charge,
+                        'top': top_processes(scope)})
+    return math.ceil(used), details
 
 
-def growth_amounts(rule, rows, now_s):
-    """#2850: ([{agents, mb}] or None, seconds seen) from the recorder's lines, oldest first: for each number of agents
+def _point(points, agents, mb):
+    """Add one measured count to the rising points: never less than for fewer agents, the same amount one point."""
+    mb = max(mb, points[-1]['mb'] if points else 0)
+    if points and points[-1]['mb'] == mb:
+        points[-1]['agents'] = agents           # the same amount up to this count
+    elif mb > 0:                                # agents that never grew: a broken reading, not calm ones
+        points.append({'agents': agents, 'mb': mb})
+
+
+def _p99(growth):
+    return math.ceil(sorted(growth)[min(len(growth) - 1, len(growth) * AGENT_AMOUNT_PERCENTILE // 100)])
+
+
+def growth_amounts(rule, rows, now_s, runs=()):
+    """#2850: ([{agents, mb}] or None, the same by starting agents or None, seconds seen) from the recorder's lines,
+    oldest first: for each number of agents
     with AGENT_AMOUNT_COUNT_SECONDS of readings the p99 of how much all agents together grew within
     AGENT_AMOUNT_SECONDS from there, each counted up to its charge (`usedMb`), never less than for fewer agents
     (cr.agent_growth_mb reads it). None, so today's rule, below a day of time with agents in it. A line with no
     measured agent (including older logs blind to agents of other users, #2841) is no evidence and
     ends the stretch, as a gap or a clock that went back does. A line of a kit before `usedMb` counts the agents'
     whole use less what each of its growths has above the largest charge the rule allows, so an update does not start
-    the day again."""
+    the day again.
+
+    By starting agents: the p99 of the same growth over the readings with at least that many agents `starting`, once
+    there are AGENT_AMOUNT_COUNT_SECONDS of them. A line of a kit before `starting` counts the agents of `runs`
+    ([(first, last reading)] of the runs still known) that were new then. A run no longer known makes that count too
+    low, so its growth only raises the amount of fewer."""
+    born = sorted(first for first, _ in runs)
+    grown_up = sorted(min(last, first + AGENT_SETTLE_SECONDS) for first, last in runs)
+
+    def starting_of(row):
+        if 'starting' in row:
+            return row['starting'] if type(row['starting']) is int else 0
+        return bisect.bisect_right(born, row['atS']) - bisect.bisect_right(grown_up, row['atS'])
     rest = max(math.floor(k['startMb'] * rule['learnedBounds']['maxPercent'] / 100) - cr.usual_mb(rule, name)
                for name, k in rule['kinds'].items() if k['group'] == 'agent')
 
@@ -2110,15 +2220,16 @@ def growth_amounts(rule, rows, now_s):
             continue
         if last is None or last[1] != used[0] or not 0 <= at - last[0] <= AGENT_AMOUNT_GAP_SECONDS:
             stretches.append([])
-        stretches[-1].append((at, used[1], row['agents']))
+        stretches[-1].append((at, used[1], row['agents'], starting_of(row)))
         last = at, used[0]
     seen_s = sum(s[-1][0] - s[0][0] for s in stretches)
     if seen_s < AGENT_AMOUNT_DAY_SECONDS:
-        return None, seen_s
+        return None, None, seen_s
     grew = {}                                   # agents: [seconds read, growth from each reading]
+    began = []                                  # the readings with starting agents: (how many, seconds, growth)
     for s in stretches:
         end, tops = 0, collections.deque()      # tops: the window's readings, each higher than those after it
-        for i, (at, used, agents) in enumerate(s):
+        for i, (at, used, agents, starting) in enumerate(s):
             if s[-1][0] < at + AGENT_AMOUNT_SECONDS:
                 break                           # not seen to its end
             while end < len(s) and s[end][0] <= at + AGENT_AMOUNT_SECONDS:
@@ -2131,17 +2242,29 @@ def growth_amounts(rule, rows, now_s):
             of = grew.setdefault(agents, [0, []])
             of[0] += s[i + 1][0] - at
             of[1].append(s[tops[0]][1] - used)
-    points = []
+            if starting > 0:
+                began.append((starting, s[i + 1][0] - at, of[1][-1]))
+    points, starts = [], []
     for agents, (read_s, growth) in sorted(grew.items()):
-        if read_s < AGENT_AMOUNT_COUNT_SECONDS:
-            continue
-        mb = math.ceil(sorted(growth)[min(len(growth) - 1, len(growth) * AGENT_AMOUNT_PERCENTILE // 100)])
-        mb = max(mb, points[-1]['mb'] if points else 0)
-        if points and points[-1]['mb'] == mb:
-            points[-1]['agents'] = agents       # the same amount up to this count
-        elif mb > 0:                            # agents that never grew: a broken reading, not calm ones
-            points.append({'agents': agents, 'mb': mb})
-    return points or None, seen_s
+        if read_s >= AGENT_AMOUNT_COUNT_SECONDS:
+            _point(points, agents, _p99(growth))
+    for starting in range(1, max((n for n, _, _ in began), default=0) + 1):
+        began = [reading for reading in began if reading[0] >= starting]
+        if sum(read_s for _, read_s, _ in began) < AGENT_AMOUNT_COUNT_SECONDS:
+            break
+        _point(starts, starting, _p99([growth for _, _, growth in began]))
+    return points or None, points and starts or None, seen_s
+
+
+def known_runs(rule, state_dir):
+    """[(first, last reading)] in epoch seconds of this user's agent runs still on file; one that runs has no end."""
+    out = []
+    for name in (AGENT_RUNS_FILE, AGENT_RUNS_OTHER_FILE):
+        runs, live, _ok = read_agent_runs(rule, os.path.join(state_dir, name), [])
+        out += [(r['atMs'] / 1000 - r['ranS'], r['atMs'] / 1000) for of in runs.values() for r in of
+                if cr.is_num(r.get('ranS')) and r['ranS'] >= 0]
+        out += [(rec['first'], math.inf) for rec in live.values() if rec['first'] is not None]
+    return out
 
 
 def _growth_points(value):
@@ -2155,28 +2278,29 @@ def _growth_points(value):
 
 
 def agent_growth(hq, rule, state_dir, now_s):
-    """growth_amounts from this user's log, worked out at most every AGENT_AMOUNT_SECONDS: (points or None, seconds
-    seen). The kept answer is only a shortcut: missing, broken, older or from the future, it is worked out again."""
+    """growth_amounts from this user's log, worked out at most every AGENT_AMOUNT_SECONDS: (points or None, points by
+    starting agents or None, seconds seen). The kept answer is only a shortcut: missing, broken, older, from the future
+    or of a kit before `byStarting`, it is worked out again."""
     path, now_s = os.path.join(state_dir, AGENT_AMOUNT_FILE), math.floor(now_s)
     try:
         with open(path, encoding='utf-8') as f:
             kept = cr.loads(f.read(1 << 14))
         if (kept['v'] == 1 and type(kept['atS']) is int and 0 <= now_s - kept['atS'] < AGENT_AMOUNT_SECONDS
                 and type(kept['seenS']) is int):
-            return _growth_points(kept['byAgents']), kept['seenS']
+            return _growth_points(kept['byAgents']), _growth_points(kept['byStarting']), kept['seenS']
     except (OSError, ValueError, KeyError, TypeError):
         pass
     try:
-        rows = [row for name in (AGENT_GROWTH_FILE + '.1', AGENT_GROWTH_FILE) for row in hq._records(state_dir, name)]
+        rows = hq._history(state_dir, AGENT_GROWTH_FILE, now_s - AGENT_AMOUNT_LOOKBACK_SECONDS)
+        points, starts, seen_s = growth_amounts(rule, rows, now_s, known_runs(rule, state_dir))
     except OSError:
-        return None, 0
-    points, seen_s = growth_amounts(rule, rows, now_s)
+        return None, None, 0
     try:
         if writable_state_home():
-            _write_state(path, {'v': 1, 'atS': now_s, 'byAgents': points, 'seenS': seen_s})
+            _write_state(path, {'v': 1, 'atS': now_s, 'byAgents': points, 'byStarting': starts, 'seenS': seen_s})
     except OSError:
         pass
-    return points, seen_s
+    return points, starts, seen_s
 
 
 def usual_seconds(hq, rule, state_dir, kind, rule_kind):
@@ -2310,11 +2434,12 @@ def asker(kind, mb):
     return named if JOB_ID_RE.match(named) else f'ask:{caller_id()}:{kind or ""}:{mb}'
 
 
-def record_growth(rule, path, host, scopes, complete, now_s, available_mb, level, waiting, used_mb):
+def growth_sample(rule, host, scopes, complete, now_s, readings, own_scopes):
     """#1816, #2841: record the growth of every user's live scopes counted by capacity. Only this user's
     agents enter learn_agents. Never store another user's scope name or project in the log."""
+    available_mb = readings['facts'].get('availableMb')
     row = {'atS': math.floor(now_s), 'availableMb': math.floor(available_mb) if cr.is_num(available_mb) else None,
-           'level': level, 'waiting': waiting}
+           'level': readings['pressure']['job']['level'], 'waiting': readings['queue']['waiting']}
     units = agent_units()
     if not complete or units.get('problem') or any(mb is None for _, mb, _ in scopes.values()):
         row.update(agents=len(scopes) if complete else None, tagged=None, untagged=None, growMb=None,
@@ -2336,9 +2461,13 @@ def record_growth(rule, path, host, scopes, complete, now_s, available_mb, level
         def largest(values):
             return sorted((v for v in values if v > 0), reverse=True)[:AGENT_GROWTH_TOP]
 
-        row.update(agents=len(scopes), tagged=len(tagged), untagged=len(untagged), growMb=largest(tagged),
+        used_mb, over = agent_usage(rule, readings['facts'], readings['learned'], own_scopes)
+        if over:
+            row['overshoots'] = over
+        row.update(agents=len(scopes), starting=sum(p.get('starting') is True for p in readings['facts']['pieces']),
+                   tagged=len(tagged), untagged=len(untagged), growMb=largest(tagged),
                    otherGrowMb=largest(untagged), agentsMb=math.ceil(total), usedMb=used_mb)
-    record_sample(path, row, now_s)
+    return row
 
 
 def owes_of(where, ticket, demand, now, heavy_box, scope):
@@ -2402,6 +2531,8 @@ def read_machine(rule, where, carry, now):
             notes += waiter_notes(t, installed)
             continue
         running += 1
+        if where.get('holdNote') and where['holdNote'](t):      # #2467: its work is counted twice
+            notes.append(where['holdNote'](t))
         scope = t.get('scope')
         demand = None
         if mine and isinstance(scope, str) and SCOPE_RE.match(scope):
@@ -2430,6 +2561,7 @@ def read_machine(rule, where, carry, now):
         # its heavy runs. One whose heavy is gone (#2624: a cancelled CI job's) is no job: counted as a running job
         # owing its whole cost it took the slice's first-job floor and about 3 GB for a day; its memory is in the
         # machine's reading, and the sweep stops it
+        coming = starting(where['queueDir'])    # before the list: a scope made in between is in the list
         try:
             plain = sorted(n for n in os.listdir(ROOT + heavy_box) if SCOPE_RE.match(n) and n not in ticketed)
         except FileNotFoundError:
@@ -2438,6 +2570,7 @@ def read_machine(rule, where, carry, now):
             plain = []
             notes.append(f'{heavy_box} cannot be listed ({e.strerror}): plain heavy jobs not counted')
             full, tier = False, 'basic'
+        counted = set()
         for n in plain:
             demand = with_containers(host, where, heavy_box, n, scope_demand(host, f'{heavy_box}/{n}', empty))
             if demand is not False and heavy_gone(f'{heavy_box}/{n}', manager):
@@ -2446,9 +2579,15 @@ def read_machine(rule, where, carry, now):
                 owners.update(dict.fromkeys(scope_pids(f'{heavy_box}/{n}'), len(pieces)))
                 pieces.append({'kind': unknown_job, 'demandMb': demand, 'declaredMb': unknown_job_mb, 'scope': n})
                 running += 1
+                counted.add(n)
+        for n in coming:
+            if n not in counted:    # #3367: admitted, its scope not there yet, or made but not ready to be read (no
+                # memory.stat, no process): it owes its whole cost, as a ticket's job does then
+                pieces.append({'kind': unknown_job, 'demandMb': None, 'declaredMb': unknown_job_mb, 'scope': n})
+                running += 1
     own_jobs = running
     agent_box, seen, seen_other, untagged = None, {}, {}, []
-    growth, errors = {}, []
+    growth, own_scopes, errors = {}, {}, []
     if mine:
         scopes, agent_box, more = agent_scopes(manager, errors)
         notes += more
@@ -2463,6 +2602,8 @@ def read_machine(rule, where, carry, now):
                 # any other agent scope (untagged, shared, a terminal) a writer, the safe side
                 unit = agent_unit(os.path.basename(s))
                 growth[s] = (unit, demand, agent_box)
+                if unit and unit[0] in agent_units()['agents']:
+                    own_scopes[len(pieces)] = (s, bool(unit[1]))
                 kind = unit[1] if unit and unit[1] in rule['kinds'] else rule['unknownKinds']['other']
                 project = agent_project(s)
                 pieces.append(dict({'kind': kind, 'demandMb': demand, 'agentScope': s},
@@ -2506,6 +2647,7 @@ def read_machine(rule, where, carry, now):
     # Missing managers and scopes that ended during the walk are normal. A closed subtree can hide agents.
     unreadable = next((e for e in errors if e.errno != errno.ENOENT), None)
     if unreadable:
+        full, tier = False, 'basic'
         notes.append(f'cannot list all agent scopes ({unreadable.strerror}): agent count may be incomplete')
     if orphaned:
         notes.append(f'{len(orphaned)} heavy scope(s) whose heavy is gone counted by the memory they use only (no job, '
@@ -2565,7 +2707,7 @@ def read_machine(rule, where, carry, now):
         elif blind:
             notes += [b.replace(': never free here', '') + ': not counted' for b in blind[:8]]
     # #923, #945: a piece working in a reservation's folder owes its debt once, not there too, and never in two
-    count_in_reservations(res, owners, {i: debt(rule, {}, pieces[i], m['totalMb']) for i in set(owners.values())})
+    count_in_reservations(res, owners, pieces)
     notes += release_idle(res, now.timestamp())
     held, more = held_cgroups(host, where['holds'], where['user'], heavy_rel)
     notes += [f'reservation {n}.conf has the name of a machine-file hold: both hold; rename the file'
@@ -2573,6 +2715,11 @@ def read_machine(rule, where, carry, now):
     res += held
     notes += more
     notes += [f'{g["reading"]}: {g["instead"]}' for g in m['gaps']]
+    load = load1(host)
+    cpu = cpu_reading(host)
+    if tier == 'macos' and (load is None or cpu.get('hostCores') is None):
+        tier = 'basic'
+        notes.append('CPU load or core count gave no answer: CPU brake cannot be checked, never free')
     if tier == 'basic':
         notes.append(BASIC_WHY)
     elif tier == 'machine':
@@ -2593,7 +2740,7 @@ def read_machine(rule, where, carry, now):
                           'pieceCaps': tier == 'full', 'swap': m['swap'], 'psi': m['psi'], 'osLevel': m['osLevel'],
                           'capPsi': cap, 'pieces': pieces},
                 'boxPsi': box_psi, 'reservations': res, 'learned': learned, 'carry': carry,
-                'notes': notes, 'load1': load1(), 'cpu': cpu_reading(host),
+                'notes': notes, 'load1': load, 'cpu': cpu,
                 'queue': {'running': running, 'waiting': waiting, 'agents': agents}}
     readings['pressure'] = {}
     for group in ('agent', 'job'):
@@ -2605,9 +2752,9 @@ def read_machine(rule, where, carry, now):
             record_sample(os.path.join(where['stateDir'], 'pressure.jsonl'),
                           {'atMs': at_ms, 'group': group, 'from': old, 'to': level, 'signal': signal}, make_state=True)
     if write_history:
-        record_growth(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE), host, growth,
-                      full and not unreadable, now.timestamp(), m.get('availableMb'),
-                      readings['pressure']['job']['level'], waiting, used_to_charge(rule, readings['facts'], learned))
+        record_sample(os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE),
+                      lambda: growth_sample(rule, host, growth, full, now.timestamp(), readings,
+                                            own_scopes), now.timestamp())
     return readings
 
 
@@ -2749,12 +2896,9 @@ def group_facts(readings, group):
                 boxCapAtMs=readings.get('jobCapAtMs') if group == 'job' else None)
 
 
-def facts_for(readings, group, cwds, job=None):
-    """The rule's facts for a piece of the group, as its caller sees them (its own reservations left out, and its
-    own heavy job for a job-group ask: own_piece)."""
-    res = [{'mb': r['mb'], 'useMb': r['useMb'], 'owedMb': r['owedMb']}
-           for r in readings['reservations'] if not own(r, cwds)]
-    facts = dict(group_facts(readings, group), reservations=res)
+def facts_for(readings, group, job=None):
+    """Leave out the caller's own job before pricing the pieces and their folder shares."""
+    facts = group_facts(readings, group)
     if own_piece(readings, group, job) is not None:
         facts['pieces'] = [p for p in facts['pieces'] if not (isinstance(p, dict) and p.get('scope') == job)]
     return facts
@@ -2919,17 +3063,34 @@ def without_owes(readings):
     return dict(readings, facts=dict(readings['facts'], pieces=pieces))
 
 
+def owed_parts(rule, pieces, charges):
+    """#3427: what `owedMb` is made of, from the charges the decision used: the agents' (with how many are new, and how
+    much those not read yet hold) and each job's, the largest first."""
+    agents, new, unread, jobs = 0, 0, 0, []
+    for p, mb in zip(pieces, charges):
+        kind = cr.capacity_kind(rule, p.get('kind'))
+        read = cr.is_num(p.get('demandMb'))
+        if rule['kinds'][kind]['group'] == 'agent':
+            agents += mb
+            new += p.get('starting') is True
+            unread += 0 if read else mb
+        else:
+            jobs.append({'kind': kind, 'mb': mb, 'useMb': math.floor(p['demandMb']) if read else None})
+    return {'agentsMb': agents, 'newAgents': new, 'unreadAgentsMb': unread, 'jobsMb': sum(j['mb'] for j in jobs),
+            'jobs': sorted(jobs, key=lambda j: -j['mb'])[:OWED_JOBS]}
+
+
 def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=None, step_cost=None, pending=(),
-           mode='reserve', points=None, shadow=None):
+           mode='reserve', points=None, starts=None, shadow=None):
     """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job);
     project: the project of the agent the caller runs in (own_agent_project), whose cost a new agent is charged.
     step_cost: the learned cost map of the asked job's step (step_learned, `--step`), which replaces its kind's.
     pending: (raw kind, count) of the caller's starts that run nowhere yet (`--pending`): added to the ask's cost.
     mode: heavy.capacity.mode; points: the measured growth of all agents together (agent_growth), None without any:
-    then every mode answers as "reserve" (#2850). shadow: the starts it holds ([{kind, mb}], Shadow.held), None:
+    then every mode answers as "reserve" (#2850); starts: the same by how many of them started. shadow: the starts it holds ([{kind, mb}], Shadow.held), None:
     no start's ask, so only one answer."""
     if mode == 'real' and points:
-        rule = dict(rule, agentGrowth=points)
+        rule = dict(rule, agentGrowth=points, startGrowth=starts)
     given = readings                # #2850: with each running job's owesMb, which only mode real decides by
     if mode != 'real':
         readings = without_owes(readings)
@@ -2941,7 +3102,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
     ask = {'kind': ask_rk}
     if need_mb is not None:
         ask['declaredMb'] = need_mb
-    facts_group, agent_costs, by_project = per_project(rule, facts_for(readings, group, cwds, job), learned)
+    facts_group, agent_costs, by_project = per_project(rule, facts_for(readings, group, job), learned)
     ask_learned = kind_learned(rule, learned, raw_kind or ask_rk, ask_rk)
     if raw_kind and isinstance(step_cost, dict) and set(step_cost) == {ask_rk} == {ticket_kind(rule, raw_kind)}:
         ask_learned = step_cost             # a job kind's step that has learned: its own peak, not the kind's (#2650)
@@ -2960,26 +3121,47 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
         eval_rule, ask, ask_learned = _mb_rule(rule, need_mb, facts_group.get('cpuCores')), {'kind': MB_KIND}, {}
     extra_pieces, extra_mb = pending_pieces(rule, learned, pending, project) if kind and pending else ([], 0)
     facts_eval = dict(facts_group, pieces=facts_group['pieces'] + extra_pieces) if extra_pieces else facts_group
-    d = read_only_gate(
-        facts_eval,
-        cr.decision(eval_rule, facts_eval, ask, dict(ask_learned, **agent_costs), carry.get(group), now_ms),
-    )
+    costs = dict(ask_learned, **agent_costs)
     mine = own_piece(readings, group, job)
-    free_mb, own_room = d['freeMb'], None
-    if mine is not None:
-        # what the rule owed for it (its cost less its use) is room it still holds: back in freeMb for its own ask
-        with_facts = per_project(rule, facts_for(readings, group, cwds), learned)[0]
-        if extra_pieces:
-            with_facts = dict(with_facts, pieces=with_facts['pieces'] + extra_pieces)
-        with_it = cr.decision(eval_rule, with_facts, ask, agent_costs, carry.get(group), now_ms)
-        held_mb = None if with_it['owedMb'] is None or d['owedMb'] is None else with_it['owedMb'] - d['owedMb']
-        own_room = own_job_room(readings['facts'], d, held_mb)
-        free_mb = free_mb if own_room is None or free_mb is None else max(free_mb, own_room)
+    folders = readings['reservations']
+    report = [dict(r, owedMb=0) for r in folders]
+
+    def reservations_for(pieces, charges, show=False):
+        # The same cached processes can owe different amounts for each projection. Credit only the
+        # pieces still present, after project prices, pending starts and any pool or cap have applied.
+        res = report if show else [dict(r, owedMb=0) for r in folders]
+        for piece, charge in zip(pieces, charges):
+            for index, share in piece.get('folderShares', {}).items():
+                res[int(index)]['owedMb'] += charge * share
+        return [r for r in res if not own(r, cwds)]
+
+    parts = {}
+
+    def evaluate(by_rule, facts, source, show=False):
+        def holds(pieces, charges):
+            if show:
+                parts.update(owed_parts(rule, pieces, charges))
+            return reservations_for(pieces, charges, show) if folders else facts.get('reservations') or []
+        result = read_only_gate(facts, cr.decision(by_rule, facts, ask, costs, carry.get(group), now_ms,
+                                                  reservations_for=holds if folders or show else None))
+        held = room = None
+        if mine is not None:
+            # Include just this job again, under the same projection, to find what it still holds.
+            pieces = facts['pieces'] + [own_piece(source, group, job)]
+            with_it = cr.decision(by_rule, dict(facts, pieces=pieces), ask, agent_costs, carry.get(group), now_ms)
+            if with_it['owedMb'] is not None and result['owedMb'] is not None:
+                held = with_it['owedMb'] - result['owedMb']
+            room = own_job_room(source['facts'], result, held)
+        # #1683, #1694: own room can overcome the budget only, never the ceiling or cores.
+        within = (room is not None and result['level'] == 'ok' and result['reason'] in OWN_ROOM_REASONS
+                  and result['costMb'] <= room)
+        return result, held, room, within
+
+    d, held_mb, own_room, within = evaluate(eval_rule, facts_eval, readings, show=True)
+    free_mb = d['freeMb']
+    if own_room is not None and free_mb is not None:
+        free_mb = max(free_mb, own_room)
     basic = readings['tier'] not in GATE_TIERS
-    # #1683: an ask inside the room its own job still holds is free at level ok however the others' debts stand.
-    # #1694: only those debts (a refusal for the budget): the job ceiling and the cores still hold
-    within = (own_room is not None and d['level'] == 'ok' and d['reason'] in OWN_ROOM_REASONS
-              and d['costMb'] <= own_room)
     # the rule alone decides: for a kind with its floor (a declared size is already a floor of the cost), for MB alone
     # as for a job of that size without it (_mb_rule)
     roomy = not basic and (within or d['admit'])
@@ -2988,35 +3170,26 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
     free = roomy and not busy_cpu
     # Compare one ask on the same facts. The unrelated fill projections, probes and hold run only once.
     blocks = eval_rule.get('growthBlocks') is True
-    other = read_only_gate(
-        facts_eval,
-        cr.decision(dict(eval_rule, growthBlocks=not blocks), facts_eval, ask, dict(ask_learned, **agent_costs),
-                    carry.get(group), now_ms),
-    )
-    other_free = not basic and not busy_cpu and (within or other['admit'])
-    points = None if mode == 'reserve' else points
+    other, _, _, other_within = evaluate(dict(eval_rule, growthBlocks=not blocks), facts_eval, readings)
+    other_free = not basic and not busy_cpu and (other_within or other['admit'])
+    points, starts = (None, None) if mode == 'reserve' else (points, starts)
     growth = {'mode': mode, 'mb': points and cr.agent_growth_mb(points, readings['queue']['agents']),
-              'byAgents': points}
+              'byAgents': points, 'byStarting': starts}
     if points and shadow is not None:           # #2850: both rules on this one reading
         # The starts held are not there yet: each owes just its charge, and counts as one more of its group.
         kinds = {f'held-{i}': {k: v for k, v in dict(rule['kinds'][cr.capacity_kind(rule, h['kind'])], startMb=max(
             1, h['mb'])).items() if k != 'plusDeclared'} for i, h in enumerate(shadow)}
-        real_group = facts_group if given is readings else per_project(
-            rule, facts_for(given, group, cwds, job), learned)[0]
-        reserve_group = facts_group if given is not readings else per_project(
-            rule, facts_for(without_owes(given), group, cwds, job), learned)[0]
-        if extra_pieces:
-            real_group = dict(real_group, pieces=real_group['pieces'] + extra_pieces)
-            reserve_group = dict(reserve_group, pieces=reserve_group['pieces'] + extra_pieces)
-        for name, by_rule, facts_by in (
-                ('reserve', dict(eval_rule, agentGrowth=None), reserve_group),
-                ('real', dict(eval_rule, agentGrowth=points, kinds=dict(eval_rule['kinds'], **kinds)),
-                 dict(real_group, pieces=real_group['pieces'] + [{'kind': k, 'demandMb': None} for k in kinds]))):
-            by = read_only_gate(
-                facts_by,
-                cr.decision(by_rule, facts_by, ask, dict(ask_learned, **agent_costs), carry.get(group), now_ms),
-            )
-            growth[name + 'Admit'] = not basic and not busy_cpu and (within or by['admit'])
+        for name, by_rule, source, held in (
+                ('reserve', dict(eval_rule, agentGrowth=None), without_owes(given), []),
+                ('real', dict(eval_rule, agentGrowth=points, startGrowth=starts,
+                              kinds=dict(eval_rule['kinds'], **kinds)),
+                 given, [{'kind': k, 'demandMb': None} for k in kinds])):
+            facts_by = facts_group if source is readings else per_project(
+                rule, facts_for(source, group, job), learned)[0]
+            if extra_pieces or held:
+                facts_by = dict(facts_by, pieces=facts_by['pieces'] + extra_pieces + held)
+            by, _, _, by_within = evaluate(by_rule, facts_by, source)
+            growth[name + 'Admit'] = not basic and not busy_cpu and (by_within or by['admit'])
             growth[name + 'OwedMb'] = by['owedMb']
         growth['heldMb'] = sum(h['mb'] for h in shadow)
     fits = {}
@@ -3025,7 +3198,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
         if basic or busy_cpu:
             fits[k] = 0
             continue
-        fg, fg_agents, _on = per_project(rule, facts_for(readings, g, cwds, job), learned)
+        fg, fg_agents, _on = per_project(rule, facts_for(readings, g, job), learned)
         fl = kind_learned(rule, learned, k, k)
         step = {'kind': k, 'count': rule['ceilings'][g]}
         step_rule = rule
@@ -3035,7 +3208,8 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
             fl = {}
         if _on and k in fg_agents:
             step['declaredMb'] = own_agent_cost(rule, learned, k, project)
-        fits[k] = cr.fill(step_rule, fg, [step], dict(fl, **fg_agents), carry.get(g), now_ms)['admitted'][0]
+        fits[k] = cr.fill(step_rule, fg, [step], dict(fl, **fg_agents), carry.get(g), now_ms,
+                          reservations_for=reservations_for if folders else None)['admitted'][0]
     facts, swap = readings['facts'], readings['facts']['swap']
     swap = swap if isinstance(swap, dict) and swap['totalMb'] > 0 else None
     avail = None if facts['availableMb'] is None else math.floor(facts['availableMb'])
@@ -3047,6 +3221,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
                       'budgetMb': None if d['marginMb'] is None or avail is None else avail - d['marginMb'],
                       'reservedMb': None if d['owedMb'] is None else d['owedMb'] + d['reservedMb'],
                       'freeMb': free_mb, 'marginMb': d['marginMb'], 'owedMb': d['owedMb'],
+                      'owedParts': parts or None,
                       'holdMb': d['reservedMb'], 'costMb': d['costMb'], 'costLearned': cost_learned,
                       'swapFreeMb': math.floor(swap['freeMb']) if swap else 0,
                       'swapUsedPercent': round(100 - 100 * swap['freeMb'] / swap['totalMb'], 1) if swap else None,
@@ -3056,7 +3231,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
                                                'pressureSome10': (readings.get('cpu') or {}).get('pressureSome10')},
            'reservations': [{'name': r['name'], 'mb': r['mb'], 'useMb': math.floor(r['useMb']),
                              'owedMb': math.floor(r['owedMb']), 'own': own(r, cwds), 'until': r.get('until')}
-                            for r in readings['reservations']],
+                            for r in report],
            'notes': list(readings['notes']), 'accepts': list(ACCEPTS)}
     if mine is not None:
         # always said when the piece was left out, so the object says why it reads more free memory (heldMb None: the
@@ -3690,17 +3865,17 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
                 if spec['group'] == 'job' and not spec.get('plusDeclared'):
                     q = k[4:] if k.startswith('job-') else k
                     runs = kinds.get(q, [])
-                    out[k] = {'mb': _learned_mb(hq, runs, spec['startMb'], top), 'learned': has_runs(runs)}
+                    out[k] = {'mb': _learned_mb(hq, runs, spec['startMb'], top, booking), 'learned': has_runs(runs)}
             for q, runs in kinds.items():
                 if '.' not in q or not runs or q in out:
                     continue
                 rk = ticket_kind(rule, q)
                 spec = rule['kinds'][rk]
                 if not spec.get('plusDeclared'):
-                    out[q] = {'mb': _learned_mb(hq, runs, spec['startMb'], top), 'learned': has_runs(runs)}
+                    out[q] = {'mb': _learned_mb(hq, runs, spec['startMb'], top, booking), 'learned': has_runs(runs)}
             return out
         def step_cost_map(notes):
-            return step_costs(hq, rule, hq.read_steps(state_dir, out=notes.append))
+            return step_costs(hq, rule, hq.read_steps(state_dir, out=notes.append), booking)
         where = {'slice': slice_name, 'learned': learned, 'stepCosts': step_cost_map,
                  'agentRuns': os.path.join(state_dir, AGENT_RUNS_FILE), 'stateDir': state_dir,
                  'jobOwes': getattr(hq, 'job_owes', None),
@@ -3708,11 +3883,14 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
                  'reserveDir': reserve_dir()}
         if hasattr(hq, 'container_cgroups'):    # #2698: what each job's labelled containers hold counts as its use
             where['containers'] = lambda scope, own: hq.container_cgroups(where['queueDir'], scope, own)
+        if hasattr(hq, 'hold_note'):
+            where['holdNote'] = hq.hold_note
         # the machine file: under HEAVY_FACTS_ROOT too (tests: a fake machine, which also fakes all of /proc and /sys)
         mf = hq.machine_file
         settings = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
                                      os.getuid() if ROOT else 0)
         where['holds'], where['reserveDirs'] = settings['holds'], settings['reserveDirs']
+        booking = settings['booking']       # learned() and step_cost_map() run later, in read_machine
         rule = dict(rule, ceilings=dict(rule['ceilings'], **settings['ceilings']),
                     growthBlocks=settings['growthBlocks'])
         where['user'] = user_name()
@@ -3753,14 +3931,14 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         if caps:
             readings = dict(readings, facts=dict(readings['facts']), notes=list(readings['notes']))
             readings['notes'] += apply_caps(readings['facts'], caps)
-        points = None
+        points = starts = None
         if settings['mode'] != 'reserve':       # #2850: per call, so the setting counts at once, both ways
             # A nonempty curve keeps the shared rule even with no history. Only already measured
             # agents owe zero. Unread starts, job debts, the margin and pressure checks still count.
             if settings['zeroAgentGrowth']:
                 points = [{'agents': 1, 'mb': 0}]
             else:
-                points, seen_s = agent_growth(hq, rule, state_dir, now.timestamp())
+                points, starts, seen_s = agent_growth(hq, rule, state_dir, now.timestamp())
                 if points is None:
                     readings = dict(readings, notes=list(readings['notes']) + [
                         f'capacity mode {settings["mode"]}: {seen_s // 3600} h of agent growth seen, less than a day (or '
@@ -3772,7 +3950,7 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             if step_notes:
                 readings = dict(readings, notes=list(readings['notes']) + step_notes)
         asked = (opts.get('--kind'), int(opts['--mb']) if '--mb' in opts else None, (os.getcwd(),), job,
-                 own_agent_project(), step_cost, opts.get('--pending', ()), settings['mode'], points)
+                 own_agent_project(), step_cost, opts.get('--pending', ()), settings['mode'], points, starts)
         box = os.environ.get(BOX_ENV)           # #1711: per call too, like the caps (the cache is the machine's); set
 
         def answered(shadow=None):
@@ -3903,7 +4081,7 @@ def ready(hq, slice_name=None):
     cgroup = m['cgroup']
     tier = machine_tier(host, m, uid)
     if tier == 'basic':
-        what = 'vm_stat or the memory pressure level cannot be read' if host.platform == 'darwin' else \
+        what = 'vm_stat, the memory pressure level or CPU cores cannot be read' if host.platform == 'darwin' else \
             'no cgroup v2' if cgroup != 'v2' else 'neither a systemd user manager for this user nor user.slice'
         return f'basic tier ({what}): heavy facts is never free on this machine'
     # #998 item 2: a caller outside its cgroup namespace (`0::/..`, the machine tier) is busy for every kind, and

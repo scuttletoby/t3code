@@ -1,180 +1,125 @@
 /**
- * Fork: the "Waiting on you" page's steps only a person at a machine can take (an OS dialog, say),
- * recorded by agents with `needs_you_step`. Each row says "Needs you at <machine>", the step, and
- * has Done; needsYouSteps.logic.ts decides the rows.
+ * Fork: "Waiting on you" rows for steps only a person at a machine can take (an OS dialog, say),
+ * recorded by agents with `needs_you_step` here or on a linked machine.
  */
-/* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import type { EnvironmentId } from "@t3tools/contracts";
-import { useNavigate } from "@tanstack/react-router";
-import { MonitorSmartphoneIcon } from "lucide-react";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import type { EnvironmentId, NeedsYouStep } from "@t3tools/contracts";
+import { T, useGT, Var } from "gt-react";
+import { HandIcon } from "lucide-react";
+import { useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import {
   useConnectedEnvironmentIds,
-  useEnvironments,
+  useEnvironment,
   usePrimaryEnvironmentId,
 } from "~/state/environments";
-import { buildThreadRouteParams } from "~/threadRoutes";
 
+import { watchStepSource } from "../ownerViews/ownerViewsApi";
+import { ownerViewCache } from "../ownerViews/ownerViewCache.logic";
 import { markNeedsYouStepDone, readNeedsYouSteps } from "./needsYouStepsApi";
-import {
-  doneNotSaved,
-  initialNeedsYouStepsState,
-  type NeedsYouStepsState,
-  type NeedsYouStepsView,
-  needsYouStepsView,
-  stepDoneSaved,
-  stepsReadArrived,
-} from "./needsYouSteps.logic";
-import { NEEDS_YOU_ROW, NEEDS_YOU_ROW_TEXT } from "./needsYouRow";
+import { doneSaved, type NeedsYouStepsView, needsYouStepsView } from "./needsYouSteps.logic";
+import { StepInstructions } from "./StepInstructions";
+import type { WaitingPlace } from "./waitingList.logic";
+import { RowLink, useOpenThread, WaitingRow } from "./WaitingRow";
 
-/** How often the page reads the steps again while it is open. */
+/** How often the steps are read again while they show. */
 const READ_EVERY_MS = 30_000;
+const steps = ownerViewCache(readNeedsYouSteps, watchStepSource);
 
-/** The primary machine's steps as the page shows them, a Done for one, and a read now. */
-export function useNeedsYouSteps(): {
-  /** The machine whose steps these are; `null` while no machine is connected. */
+export const refreshNeedsYouSteps = (id: EnvironmentId) => void steps.refresh(id);
+
+/** A step done here leaves at once, on the connection it was read over. */
+function stepLeft(environmentId: EnvironmentId, id: string) {
+  steps.saved(environmentId, (current) =>
+    current.state === "read"
+      ? { ...current, steps: current.steps.filter((step) => step.id !== id) }
+      : current,
+  );
+}
+
+/** The steps of this app's own machine. */
+export function useNeedsYouSteps(): NeedsYouStepsView & {
   readonly environmentId: EnvironmentId | null;
-  readonly view: NeedsYouStepsView;
-  readonly done: (id: string) => Promise<void>;
-  readonly refresh: () => void;
-  readonly pressing: ReadonlySet<string>;
-  readonly doneError: string | null;
 } {
-  const primaryId = usePrimaryEnvironmentId();
-  const { environments } = useEnvironments();
+  const environmentId = usePrimaryEnvironmentId();
   // A read before the connection is up fails, and would show as a problem until the next one.
-  const connected = useConnectedEnvironmentIds().includes(primaryId as EnvironmentId);
-  const machine =
-    environments.find((environment) => environment.environmentId === primaryId)?.label ??
-    "this app's machine";
-  const [state, setState] = useState<NeedsYouStepsState>(initialNeedsYouStepsState);
-  const [pressing, setPressing] = useState<ReadonlySet<string>>(() => new Set());
-  const [doneError, setDoneError] = useState<string | null>(null);
-  // Reads and Dones take tickets from one counter (needsYouSteps.logic.ts), so a late read cannot
-  // undo a Done; every read stops when the page closes.
-  const tickets = useRef(0);
-  const reads = useRef<AbortController | null>(null);
-
-  const read = () => {
-    const signal = reads.current?.signal;
-    if (signal === undefined || signal.aborted) return;
-    const ticket = ++tickets.current;
-    if (primaryId === null) return;
-    void readNeedsYouSteps(primaryId, { signal }).then((answer) => {
-      if (signal.aborted) return;
-      setState((current) => stepsReadArrived(current, ticket, answer));
-    });
-  };
-  const readNow = useEffectEvent(read);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the server's open steps once it is connected and every 30 s while the page is open
-  useEffect(() => {
-    if (primaryId === null || !connected) return;
-    const controller = new AbortController();
-    reads.current = controller;
-    readNow();
-    const timer = window.setInterval(readNow, READ_EVERY_MS);
-    return () => {
-      controller.abort();
-      reads.current = null;
-      window.clearInterval(timer);
-    };
-  }, [primaryId, connected]);
-
-  const stopPressing = (id: string) =>
-    setPressing((current) => {
-      const next = new Set(current);
-      next.delete(id);
-      return next;
-    });
-
-  const done = async (id: string) => {
-    setDoneError(null);
-    setPressing((current) => new Set(current).add(id));
-    const notSaved = await (
-      primaryId === null
-        ? Promise.reject(new Error("No machine is connected."))
-        : markNeedsYouStepDone(primaryId, id)
-    ).then(doneNotSaved, (error: unknown) =>
-      error instanceof Error ? error.message : String(error),
-    );
-    if (notSaved === null) {
-      const ticket = ++tickets.current;
-      setState((current) => stepDoneSaved(current, id, ticket));
-    } else {
-      setDoneError(notSaved);
-    }
-    stopPressing(id);
-    // Read again at once: the rows then show what the server holds.
-    read();
-  };
-
+  const connected = useConnectedEnvironmentIds().includes(environmentId as EnvironmentId);
+  const source = connected ? environmentId : null;
+  const answers = steps.useRows(source ? [source] : [], READ_EVERY_MS);
   return {
-    environmentId: primaryId,
-    view: needsYouStepsView(
-      // Rows read before the connection dropped may be stale; before the first read, nothing is known.
-      connected || state.load.type === "loading" ? state.load : { type: "loaded", answer: null },
-      machine,
-      new Set(state.doneHere.keys()),
-    ),
-    done,
-    refresh: read,
-    pressing,
-    doneError,
+    environmentId,
+    ...needsYouStepsView(source ? answers.get(source) : environmentId ? null : undefined),
   };
 }
 
-export function NeedsYouSteps({ steps }: { readonly steps: ReturnType<typeof useNeedsYouSteps> }) {
-  const { environmentId, view, done, pressing, doneError } = steps;
-  const navigate = useNavigate();
-  if (view.rows.length === 0 && view.problem === null) return null;
+export interface StepToDo extends Pick<NeedsYouStep, "id" | "step" | "link" | "code" | "why"> {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: NeedsYouStep["threadId"];
+  readonly threadTitle: string | null;
+  readonly project?: string | undefined;
+}
+
+export function StepRow({
+  place,
+  step,
+  onDone,
+}: {
+  readonly place: WaitingPlace;
+  readonly step: StepToDo;
+  /** Takes a saved step off the list it came from; this app's own steps when left out. */
+  readonly onDone?: (environmentId: EnvironmentId, id: string) => void;
+}) {
+  const gt = useGT();
+  const openThread = useOpenThread();
+  const { environmentId, id, threadId } = step;
+  const machine = useEnvironment(environmentId)?.label.trim();
+  const [saving, setSaving] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const done = async () => {
+    setSaving(true);
+    setProblem(null);
+    const failed = await markNeedsYouStepDone(environmentId, id).then(
+      (answer) =>
+        doneSaved(answer) ? null : gt`That machine could not read or write its list of steps.`,
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    );
+    setSaving(false);
+    setProblem(failed);
+    if (failed === null) (onDone ?? stepLeft)(environmentId, id);
+    else if (!onDone) refreshNeedsYouSteps(environmentId);
+  };
   return (
-    <section aria-label="Steps that need you at a machine" className="flex flex-col gap-1">
-      {view.rows.length > 0 ? (
-        <h2 className="px-3 text-xs font-medium text-muted-foreground">Needs you at a machine</h2>
+    <WaitingRow
+      place={place}
+      icon={HandIcon}
+      title={machine ? gt`On ${{ machine }}: ${{ step: step.step }}` : step.step}
+      project={step.project}
+      until={
+        step.threadTitle === null ? null : (
+          <T>
+            Until then{" "}
+            <Var>
+              <RowLink onClick={() => openThread({ environmentId, threadId })}>
+                {step.threadTitle}
+              </RowLink>
+            </Var>{" "}
+            waits
+          </T>
+        )
+      }
+      button={
+        <Button size="sm" variant="outline" disabled={saving} onClick={() => void done()}>
+          <T context="button: a person did this step">Done</T>
+        </Button>
+      }
+    >
+      {step.why ? <p className="text-xs text-muted-foreground wrap-anywhere">{step.why}</p> : null}
+      <StepInstructions link={step.link} code={step.code} />
+      {problem ? (
+        <p role="alert" className="text-xs text-destructive">
+          {gt`Not saved: ${{ problem }}`}
+        </p>
       ) : null}
-      {view.rows.map((row) => (
-        <div key={row.id} className={NEEDS_YOU_ROW}>
-          <MonitorSmartphoneIcon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
-          <div className={`${NEEDS_YOU_ROW_TEXT} gap-0.5`}>
-            <p className="text-sm">{row.title}</p>
-            <p className="text-sm break-words">{row.step}</p>
-            {row.detail ? <p className="text-xs text-muted-foreground">{row.detail}</p> : null}
-          </div>
-          <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
-            {environmentId === null ? null : (
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() =>
-                  void navigate({
-                    to: "/$environmentId/$threadId",
-                    params: buildThreadRouteParams({ environmentId, threadId: row.threadId }),
-                  })
-                }
-              >
-                Open its thread
-              </Button>
-            )}
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={pressing.has(row.id)}
-              onClick={() => void done(row.id)}
-            >
-              Mark step done
-            </Button>
-          </div>
-        </div>
-      ))}
-      {view.problem ? (
-        <p className="px-3 py-1 text-xs text-muted-foreground">{view.problem}</p>
-      ) : null}
-      {doneError ? (
-        <p className="px-3 py-1 text-xs text-muted-foreground">Done was not saved: {doneError}</p>
-      ) : null}
-    </section>
+    </WaitingRow>
   );
 }

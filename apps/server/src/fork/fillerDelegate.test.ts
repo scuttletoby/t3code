@@ -24,6 +24,7 @@ import {
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -38,6 +39,7 @@ import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter, HttpServerRequest } from "effect/http";
@@ -53,6 +55,7 @@ import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecovery from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
@@ -68,8 +71,10 @@ import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import { ServerActivation } from "../serverActivation.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
+import { Waits } from "../waits/WaitWorker.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
+import * as HeldMessages from "./heldMessages.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 
 const parentId = ThreadId.make("thread:filler-parent");
@@ -441,7 +446,9 @@ const wakesOf = (store: Store) => store.dispatched.filter((c) => c.type === "mes
 
 const layerStore = (store: Store) =>
   Layer.mergeAll(
+    NodeSqliteClient.layer({ filename: ":memory:" }).pipe(Layer.orDie),
     Layer.mock(ThreadManagement.ThreadManagementService)({
+      streamDomainEvents: Stream.empty,
       getThreadShell: () =>
         Effect.succeed(
           store.shell === null
@@ -639,12 +646,19 @@ const serveWith = (layerServices: ReturnType<typeof layerStore>, mcp: FillerDele
     yield* fs.writeFileString(path.join(staticDir, "index.html"), "<!doctype html><p>app");
     yield* FillerDelegate.installFillerDelegateServer(mcp, undefined);
     const layerApp = Layer.merge(
-      FillerDelegate.layerRoutes.pipe(Layer.provide(layerServices)),
+      FillerDelegate.layerRoutes.pipe(
+        Layer.provide(HeldMessages.layerOver),
+        Layer.provide(layerServices),
+      ),
       ServerHttp.layerStaticAndDevRoute,
     );
     const services = yield* Layer.build(
       HttpRouter.serve(layerApp, { disableListenLog: true, disableLogger: true }).pipe(
         Layer.provideMerge(layerFakeAuth),
+        Layer.provideMerge(Layer.mock(Waits)({})),
+        Layer.provide(
+          Layer.mock(ProjectStore.ProjectStoreV2)({ listShells: () => Effect.succeed([]) }),
+        ),
         Layer.provideMerge(ServerSettingsService.ServerSettingsService.layerTest()),
         Layer.provideMerge(ManagedPolicy.layerTest()),
         Layer.provideMerge(ServerConfig.layer({ ...config, staticDir })),
@@ -1213,6 +1227,7 @@ describe("the slot filler routes in the server's router", () => {
           [null, "not_found"],
         ] as const) {
           const layerUnread = Layer.mock(ThreadManagement.ThreadManagementService)({
+            streamDomainEvents: Stream.empty,
             getThreadShell: () => Effect.succeed(shell as never),
             getThreadRecords: () => Effect.fail("down" as never),
           });
@@ -1343,13 +1358,19 @@ describe("the slot filler routes in the server's router", () => {
         expect(JSON.parse(listed.text).parentSettled).toBe(false);
         store.shell = { activeRunId: null, settled: true };
         const settled = yield* server.get({ authorization: "Bearer reader" });
-        expect(JSON.parse(settled.text).parentSettled).toBe(true);
+        expect(JSON.parse(settled.text)).toMatchObject({
+          parentSettled: true,
+          parentSettlement: "unknown",
+        });
         expect((yield* server.get({ authorization: "Bearer reader" }, "")).status).toBe(400);
         expect((yield* server.get({})).status).toBe(401);
         store.shell = { activeRunId: null, archived: true };
         const archived = yield* server.get({ authorization: "Bearer reader" });
         expect(archived.status).toBe(404);
-        expect(JSON.parse(archived.text)).toMatchObject({ code: "parent_missing" });
+        expect(JSON.parse(archived.text)).toMatchObject({
+          code: "parent_missing",
+          parentGone: "archived",
+        });
         expect(JSON.parse(archived.text).children).toEqual(JSON.parse(listed.text).children);
         store.shell = null;
         const gone = yield* server.get({ authorization: "Bearer reader" });
@@ -1555,7 +1576,7 @@ describe("a message to the parent while every agent slot is taken", () => {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const config = yield* ServerConfig.ServerConfig;
-        const file = path.join(config.stateDir, FillerDelegate.HELD_NOTIFIES_FILE);
+        const file = path.join(config.stateDir, HeldMessages.HELD_NOTIFIES_FILE);
         const store: Store = {
           shell: { activeRunId: null },
           dispatched: [],
@@ -1618,7 +1639,7 @@ describe("a message to the parent while every agent slot is taken", () => {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const config = yield* ServerConfig.ServerConfig;
-        const file = path.join(config.stateDir, FillerDelegate.HELD_NOTIFIES_FILE);
+        const file = path.join(config.stateDir, HeldMessages.HELD_NOTIFIES_FILE);
         // A folder in its place fails the write or the read on every system, for root too.
         yield* fs.makeDirectory(broken(file), { recursive: true });
         const store = fullStore();
@@ -1666,7 +1687,7 @@ describe("a message to the parent while every agent slot is taken", () => {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const config = yield* ServerConfig.ServerConfig;
-        const file = path.join(config.stateDir, FillerDelegate.HELD_NOTIFIES_FILE);
+        const file = path.join(config.stateDir, HeldMessages.HELD_NOTIFIES_FILE);
         const heldText = yield* fs.readFileString(file);
 
         store.slotsFull = false;
@@ -1734,6 +1755,7 @@ describe("a slot filler start on the real orchestrator", () => {
   type Projections = ProjectionStore.ProjectionStoreV2["Service"];
   const layerRealWith = (wrapProjectionStore?: (store: Projections) => Projections) =>
     Layer.mergeAll(
+      SqlitePersistence.layerMemory,
       CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
       ProjectionStore.layer.pipe(
         Layer.provide(Layer.merge(SqlitePersistence.layerMemory, NodeCrypto.layer)),
@@ -1760,6 +1782,7 @@ describe("a slot filler start on the real orchestrator", () => {
   const idleThread = Effect.fn("test.idleThread")(function* (
     threadId: ThreadId,
     during?: (run: OrchestrationV2Run) => Effect.Effect<unknown, Orchestrator.OrchestratorV2Error>,
+    delegated = false,
   ) {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const sink = yield* EventSink.EventSinkV2;
@@ -1770,6 +1793,20 @@ describe("a slot filler start on the real orchestrator", () => {
       threadId,
       projectId: ProjectId.make("project:filler"),
       title: "Parent",
+      ...(delegated
+        ? {
+            linkOrigin: {
+              sessionId: "session:link",
+              label: "link",
+              access: "full-access" as const,
+            },
+            delegatedFrom: {
+              environmentId: EnvironmentId.make("env:link"),
+              threadId: ThreadId.make("thread:lead"),
+              title: "Lead",
+            },
+          }
+        : {}),
       modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
@@ -1814,7 +1851,10 @@ describe("a slot filler start on the real orchestrator", () => {
     return yield* serveWith(
       Layer.mergeAll(
         gate,
+        Layer.succeed(SqlClient.SqlClient, yield* SqlClient.SqlClient),
         Layer.mock(ThreadManagement.ThreadManagementService)({
+          readShellSnapshot: orchestrator.readShellSnapshot,
+          streamDomainEvents: Stream.empty,
           getThreadShell: orchestrator.getThreadShell,
           getThreadRecords: orchestrator.getThreadRecords,
           dispatch: (command) => {
@@ -1838,6 +1878,7 @@ describe("a slot filler start on the real orchestrator", () => {
     id: NodeId,
     threadId = parentId,
     origin: "app_owned" | "provider_native" = "app_owned",
+    linked?: EnvironmentId,
   ) {
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const now = yield* DateTime.now;
@@ -1865,14 +1906,56 @@ describe("a slot filler start on the real orchestrator", () => {
         prompt: "Read the brief.",
         title: null,
         model: modelSelection.model,
-        status: "cancelled",
+        status: linked ? "running" : "cancelled",
+        ...(linked
+          ? {
+              remoteChild: {
+                environmentId: linked,
+                threadId: ThreadId.make("thread:linked"),
+                label: "linked",
+              },
+            }
+          : {}),
         result: null,
         startedAt: null,
-        completedAt: now,
+        completedAt: linked ? null : now,
         updatedAt: now,
       },
     });
   });
+
+  it.effect("counts local runs and linked children of other parents only on request", () =>
+    provided(
+      Effect.gen(function* () {
+        yield* idleThread(parentId);
+        const other = ThreadId.make("thread:other");
+        yield* recordTask(
+          NodeId.make("node:linked"),
+          other,
+          "app_owned",
+          EnvironmentId.make("env:other"),
+        );
+        yield* recordTask(NodeId.make("node:ended"), other);
+        const server = yield* serveReal([], fakeMcp({ shell: null, dispatched: [], calls: [] }));
+        expect(JSON.parse((yield* server.get(operate)).text)).not.toHaveProperty("accountAgents");
+        const read = server
+          .get(operate, `?parentThreadId=${parentId}&accountAgents=1`)
+          .pipe(Effect.orDie);
+        const remote = { providerInstanceId: instanceId, environmentId: "env:other" };
+        yield* idleThread(other, () =>
+          Effect.gen(function* () {
+            const answer = JSON.parse((yield* read).text);
+            expect(answer.children).toEqual([]);
+            expect(answer.accountAgents).toEqual([
+              remote,
+              { providerInstanceId: instanceId, environmentId: null },
+            ]);
+          }),
+        );
+        expect(JSON.parse((yield* read).text).accountAgents).toEqual([remote]);
+      }).pipe(Effect.provide(Layer.merge(layerReal, SqlitePersistence.layerMemory))),
+    ),
+  );
 
   it.effect("replays a cancelled remote start without a receipt despite a damaged sibling", () =>
     provided(
@@ -1964,12 +2047,49 @@ describe("a slot filler start on the real orchestrator", () => {
     ),
   );
 
-  it.effect("the default start records the child without a parent turn", () =>
+  const autoSettleLead = Effect.fn("test.autoSettleLead")(function* () {
+    yield* idleThread(parentId, undefined, true);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    yield* orchestrator.dispatch({
+      type: "thread.auto-settle",
+      threadId: parentId,
+      commandId: CommandId.make(`server:auto-settle:${parentId}:first`),
+      snapshotAt: yield* DateTime.now,
+    });
+  });
+
+  it.effect(
+    "an explicit settle after an automatic one blocks even a start using an earlier list",
+    () =>
+      provided(
+        Effect.gen(function* () {
+          yield* autoSettleLead();
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const server = yield* serveReal([], { callTool: () => Effect.die("unexpected start") });
+          expect(JSON.parse((yield* server.get(operate)).text).parentSettled).toBe(false);
+          yield* orchestrator.dispatch({
+            type: "thread.settle",
+            threadId: parentId,
+            commandId: CommandId.make("command:handover"),
+          });
+          expect(JSON.parse((yield* server.get(operate)).text)).toMatchObject({
+            parentSettled: true,
+            parentSettlement: "explicit",
+          });
+          expect(JSON.parse((yield* server.post(operate, input)).text).code).toBe(
+            "thread_not_sendable",
+          );
+          expect(yield* runsOf(parentId)).toHaveLength(1);
+        }).pipe(Effect.provide(layerReal)),
+      ),
+  );
+
+  it.effect("reopens an auto-settled lead without a parent turn", () =>
     provided(
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const outbox = yield* EffectOutbox.EffectOutboxV2;
-        yield* idleThread(parentId);
+        yield* autoSettleLead();
         const runs = runsOf(parentId);
         const sent: Array<OrchestrationV2ServerCommand> = [];
         const turnStarts = (runId: RunId) =>
@@ -2014,7 +2134,9 @@ describe("a slot filler start on the real orchestrator", () => {
         };
         const server = yield* serveReal(sent, mcp);
         expect((yield* server.post(operate, input)).status).toBe(200);
-        expect(seen).toEqual(["idle", "preparing"]);
+        expect((yield* orchestrator.getThreadShell(parentId))?.settledOverride).toBeNull();
+        expect((yield* server.post(operate, input)).status).toBe(200);
+        expect(seen).toEqual(["preparing"]);
         expect(sent.map((command) => command.type)).toEqual([
           "message.dispatch",
           "prepared-run.release",

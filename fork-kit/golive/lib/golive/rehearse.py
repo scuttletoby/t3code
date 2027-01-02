@@ -37,6 +37,7 @@ FEATURE_OFF = {
     'activityProbe': False,
     'stopFinishedChildren': {'enabled': False},
     'childPullRequestWatch': False,
+    'checkoutCleanupCommand': [],   # the clone's database holds the live worktree paths: it would delete real ones
     'armedSweep': {'mode': 'off'},
     'limitReportOnce': False,
 }
@@ -430,21 +431,19 @@ def _prechecks(cfg, copy_dir, port, held):
     db_bytes = sum(e.get('bytes', 0) for e in files if e.get('path') in coldcopy._family(live.DATABASE))
     backup_parent = coldcopy._existing(cfg.backup_dir)
     floor, floor_why = coldcopy.floor_bytes(cfg, backup_parent)
-    reflink = coldcopy.supports_reflink(os.path.join(copy_dir, 'userdata'), backup_parent)
+    reflink = coldcopy.restores_by_reflink(backup_parent, os.path.dirname(os.path.normpath(copy_dir)), copy_dir)
     keep = None
+    writes, why = space.start(db_bytes)
     if reflink:  # it shares the clone's and the restore's blocks; only what the migration and the server write is new
         overhead = coldcopy.reflink_overhead(clone_bytes)
-        if space.written() is None:  # nothing to watch by
-            writes = db_bytes
-            why = f'migration writes {db_bytes // MB} MB (the full database size: not measurable here)'
-        else:
-            writes, why = space.start(db_bytes)
+        if space.written() is not None:  # else nothing to watch by
             keep = floor + writes // 2  # Watch stops above the floor: a look may come a little late
         need = writes + overhead + floor
         why_need = f'{why} + reflink overhead {overhead // MB} MB + {floor_why}'
     else:
-        need = clone_bytes + 2 * db_bytes + floor  # clone + migration growth + restore's temp/kept database
-        why_need = f'clone {clone_bytes // MB} MB + migration/restore {2 * db_bytes // MB} MB + {floor_why}'
+        back = space.rollback_bytes(clone_bytes, clone_bytes + writes)  # R5 puts the copy back, keeping the clone's
+        need = clone_bytes + writes + back + floor
+        why_need = f'clone {clone_bytes // MB} MB + {why} + restore {back // MB} MB + {floor_why}'
     have = coldcopy._free_bytes(backup_parent)
     if have < need:
         raise journal.Refused(f'{cfg.backup_dir}: {have // MB} MB free, needs {need // MB} MB for the rehearsal '
@@ -452,7 +451,7 @@ def _prechecks(cfg, copy_dir, port, held):
     hold = held.enter_context(_choose_port(cfg, port))
     return {'copy': copy_dir, 'manifest': m, 'from': old_version, 'protocol': protocol, 'old': old, 'fork': fork,
             'targetSha256': target_sha, 'root': root, 'home': os.path.join(root, 'home'),
-            'port': hold.getsockname()[1], 'hold': hold, 'keep': keep, 'keepWhy': f'{floor_why} and a margin'}
+            'port': hold.getsockname()[1], 'hold': hold, 'floor': floor, 'keep': keep, 'keepWhy': f'{floor_why} and a margin'}
 
 
 def _guard_old(cfg, root):
@@ -1014,7 +1013,8 @@ def run_rehearse(cfg, copy_dir=None, port=None, say=print):
                              f'{want}{"" if result["migrations"] else " (no migrations)"} (reason: {facts["reason"]})')
             result['oldBuildOnMigrated'] = facts['old']
         with run.step('restore') as facts:
-            facts.update(coldcopy.restore(run, p['copy'], p['home'], from_home=cfg.home, version=p['from']))
+            facts.update(coldcopy.restore(run, p['copy'], p['home'], from_home=cfg.home, version=p['from'],
+                                          floor_bytes=p['floor']))  # the whole floor: no T3 is down for it
             facts['old'], why = _preflight(p['old'], p['home'], p['protocol'], p['from'])
             if facts['old'] != 'ready':
                 raise Failed(f'R5: the old build\'s preflight on the restored clone says {facts["old"]}: {why}')

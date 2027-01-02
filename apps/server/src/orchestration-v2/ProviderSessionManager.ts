@@ -74,6 +74,7 @@ import {
 } from "../mcp/mcpEnvironmentReferences.ts";
 import { readLoginShellVariables } from "../os-jank.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { handsOnForThread } from "../fork/roleQuestion.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -609,6 +610,7 @@ export const layerWithOptions = (
         function* (threadId: ThreadId) {
           if (Option.isNone(serverSettings))
             return {
+              handsOn: true,
               mcpProject: undefined,
               mcpGatewayEnabled: false,
               browser: true,
@@ -621,6 +623,7 @@ export const layerWithOptions = (
             settingsRead = settings;
             const thread = yield* projectionStore.getThread(threadId);
             const mcp = {
+              handsOn: handsOnForThread(settings, threadId),
               mcpProject: mcpProjectFor(settings, thread),
               mcpGatewayEnabled: settings.mcpGatewayEnabled,
               tools: resolveAgentTools(settings, thread.projectId, thread.toolOverrides),
@@ -678,6 +681,7 @@ export const layerWithOptions = (
                   Effect.orElseSucceed(() => []),
                 );
                 return {
+                  handsOn: true,
                   browser: false,
                   device: false,
                   mcpProject: undefined,
@@ -867,6 +871,7 @@ export const layerWithOptions = (
           Effect.gen(function* () {
             // Live providers build MCP clients once; reuse credentials across workspace handoffs.
             const {
+              handsOn,
               mcpProject,
               mcpGatewayEnabled,
               browser: browserToolsAvailable,
@@ -930,6 +935,7 @@ export const layerWithOptions = (
                 yield* Effect.gen(function* () {
                   yield* mcpSessions.set({
                     ...existing,
+                    handsOn,
                     mcpProject,
                     ...gatewayHooks(threadId, routedFingerprint),
                     tools: yield* routeThroughGateway(existing, tools, mcpGatewayEnabled),
@@ -964,6 +970,7 @@ export const layerWithOptions = (
             });
             yield* mcpSessions.set({
               ...credential.config,
+              handsOn,
               subagent,
               mcpProject,
               ...gatewayHooks(threadId, routedFingerprint),

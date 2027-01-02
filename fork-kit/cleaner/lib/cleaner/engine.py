@@ -49,6 +49,11 @@ HALF = ('an earlier run stopped while deleting it, so it may be partly gone; not
 
 UNREAD = ('could not read', 'half deleted')     # kept codes that make the exit code 1: named again at the end
 UNREAD_NAMED = 20
+# What only a hidden process keeps (rules.HIDDEN) waits for a later run: no failure, until the same path has waited on
+# this many daily runs in a row. HIDDEN_FILE, in outDir, holds since when: {path: {days, last}}.
+HIDDEN_DAYS = 3
+HIDDEN_FILE = 'hidden-process.json'
+HIDDEN_VERSION = 1
 
 
 class Budget:
@@ -255,6 +260,10 @@ def half_deleted(cfg, entries, facts=None):
             finish.append(again)
             continue
         why = f'{again.code}: {again.detail}; ' if again is not None else ''
+        if again is not None and again.code == rules.HIDDEN:    # only that stops the finish: it waits, as a whole one
+            kept.append(rules.Kept(entry['path'], entry['rule'], rules.HIDDEN,
+                                   f'half deleted since {entry.get("at", "?")}, {again.detail}'))
+            continue
         kept.append(rules.Kept(entry['path'], entry['rule'], 'half deleted',
                                f'since {entry.get("at", "?")}: {why}' + HALF.format(journal=cfg.journal_file)))
     return kept, left, finish
@@ -363,7 +372,28 @@ def _groups(things, key):
     return sorted(groups.items())
 
 
-def _execute(cfg, facts, really, say, log, budget=None, checkpoints_only=False, temp_only=False):
+def _waiting(cfg, hidden, looked_at, day, keep):
+    """{path: on how many daily runs in a row it has now waited for a hidden process} for the paths `hidden`.
+    Counted in days, so a second run of the day (the hourly temp batch, a retry) adds nothing. A path seen without a
+    hidden process starts again at none; one this run did not look at (`looked_at`) keeps its count. `keep`: writes
+    the counts (raises OSError). No file, a broken one or another version's counts as none: the count starts now."""
+    from . import daily
+    stored = daily.read_status(cfg, HIDDEN_FILE)
+    paths = stored.get('paths') if stored.get('version') == HIDDEN_VERSION else None
+    before = {path: entry for path, entry in (paths if isinstance(paths, dict) else {}).items()
+              if isinstance(entry, dict) and type(entry.get('days')) is int and entry['days'] > 0}
+    now = {path: entry for path, entry in before.items() if not looked_at(path)}
+    for path in hidden:
+        entry = before.get(path)
+        days = 1 if entry is None else entry['days'] + (entry.get('last') != day)
+        now[path] = {'days': days, 'last': day}
+    if keep and now != before:
+        os.makedirs(cfg.daily_dir, mode=0o700, exist_ok=True)
+        daily.write_json(cfg.daily_dir, HIDDEN_FILE, {'version': HIDDEN_VERSION, 'paths': now})
+    return {path: now[path]['days'] for path in hidden}
+
+
+def _execute(cfg, facts, really, say, log, budget=None, checkpoints_only=False, temp_only=False, day=None):
     def out(line):
         line = one_line(line)
         say(line)
@@ -475,15 +505,43 @@ def _execute(cfg, facts, really, say, log, budget=None, checkpoints_only=False, 
     unread = [k for k in plan.kept if k.code in UNREAD]
     unread += [rules.Kept(item.label, item.rule, item.refusal.code, item.refusal.detail) for item in refused
                if item.refusal.code == 'could not read']
+    hidden = {k.path: k for k in plan.kept if k.code == rules.HIDDEN}
+    hidden.update((item.path, rules.Kept(item.label, item.rule, item.refusal.code, item.refusal.detail))
+                  for item in refused if item.refusal.code == rules.HIDDEN)
+    unwritten = False
+    if not checkpoints_only:            # that run looks at no folder a process could work in
+        seen = {k.path for k in plan.kept} | {item.path for item in plan.items}
+        today = day or time.strftime('%Y-%m-%d', time.gmtime(facts.now))
+        try:
+            waited = _waiting(cfg, hidden, lambda path: not temp_only or path in seen or not os.path.lexists(path),
+                              today, keep=really or day is not None)
+        except OSError as ex:
+            unwritten, waited = True, {}
+            out(f'fork-cleaner: could not keep {HIDDEN_FILE} in {cfg.daily_dir} ({ex.strerror}): a process that stays '
+                'hidden would not be noticed')
+        later = []
+        for path, kept in hidden.items():
+            days = waited.get(path, 1)
+            kept = rules.Kept(kept.path, kept.rule, kept.code, f'{kept.detail}; daily run {days} in a row')
+            (unread if days >= HIDDEN_DAYS else later).append(kept)
+        if later:
+            say(f'left for a later run: {count(len(later), "path")}, a process hides what it works in (a failure '
+                f'from daily run {HIDDEN_DAYS} in a row):')
+            _name(later, say)
     # The exit code is 1 for these: each one is named here once more, at the end, so a reader of a long plan (or
     # of `fork-cleaner compare`, or the daily alert) does not have to find them among every kept line.
     if unread:
         say(f'exit 1: {count(len(unread), "path")} could not be read or {"is" if len(unread) == 1 else "are"} half deleted:')
-        for kept in sorted(unread, key=lambda k: (k.rule, k.path))[:UNREAD_NAMED]:
-            say(one_line(f'  {kept.path} ({kept.rule}: {kept.code}{": " + kept.detail if kept.detail else ""})'))
-        if len(unread) > UNREAD_NAMED:
-            say(f'  ... and {len(unread) - UNREAD_NAMED} more (their kept lines above)')
-    return 1 if unread_journal or unread or failed else 0
+        _name(unread, say)
+    return 1 if unread_journal or unread or failed or unwritten else 0
+
+
+def _name(keeps, say):
+    """The lines of a list at the end of a plan or run: the first UNREAD_NAMED paths, each with its rule and why."""
+    for kept in sorted(keeps, key=lambda k: (k.rule, k.path))[:UNREAD_NAMED]:
+        say(one_line(f'  {kept.path} ({kept.rule}: {kept.code}{": " + kept.detail if kept.detail else ""})'))
+    if len(keeps) > UNREAD_NAMED:
+        say(f'  ... and {len(keeps) - UNREAD_NAMED} more (their kept lines above)')
 
 
 def execute(cfg, facts, really, say=print, budget=None, *, checkpoints_only=False, day=None, temp_only=False):
@@ -511,13 +569,13 @@ def execute(cfg, facts, really, say=print, budget=None, *, checkpoints_only=Fals
             try:
                 # A crash can drop the number of entries below the trigger before the cursors are saved.
                 daily.write_json(cfg.daily_dir, 'temp-batch.json', {'pending': True})
-                code = _execute(cfg, facts, really, say, log, budget, temp_only=True)
+                code = _execute(cfg, facts, really, say, log, budget, temp_only=True, day=day)
                 daily.write_json(cfg.daily_dir, 'temp-batch.json', {'pending': bool(budget.left)})
                 return code
             except OSError as ex:
                 say(f'fork-cleaner: could not record temp progress ({ex.strerror})')
                 return 1
-        code = _execute(cfg, facts, really, say, log, budget, checkpoints_only)
+        code = _execute(cfg, facts, really, say, log, budget, checkpoints_only, day=day)
         if really and cfg.checkpoint_repos and not code and not (budget and budget.left):
             # Record both full and checkpoint-only runs under the run lock. Plans and partial runs never count.
             from . import daily

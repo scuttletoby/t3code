@@ -109,6 +109,20 @@ describe("IssueTrackerConnections", () => {
     );
     return Effect.gen(function* () {
       const connections = yield* IssueTrackerConnections.IssueTrackerConnections;
+      const projectId = "notes" as ProjectId;
+      const binding = { tracker: IssueTrackerKind.make("github"), scope: "acme/notes" };
+      yield* connections.bindProject({ projectId, binding });
+      for (const invalid of [
+        { scope: "acme/.." },
+        { scope: "https://github.com/acme/notes" },
+        { additionalScopes: ["other/repo"] },
+      ]) {
+        const bad = { ...binding, ...invalid };
+        yield* Effect.flip(connections.bindProject({ projectId, binding: bad }));
+      }
+      expect((yield* connections.list).bindings[projectId]).toEqual(binding);
+      yield* connections.bindProject({ projectId, binding: null });
+      expect((yield* connections.list).bindings[projectId]).toBeUndefined();
       yield* connections.connect({ tracker: LINEAR, token: "work" });
       const { accountId } = yield* connections.connect({
         tracker: LINEAR,

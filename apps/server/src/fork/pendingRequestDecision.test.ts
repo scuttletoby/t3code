@@ -1,6 +1,7 @@
 // Fork: t3_pending_request lists approvals and answers a delegated task's approval with a decision
 // (pendingRequestDecision.ts on childPromptAnswer.ts's rules), here and over a link.
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
@@ -21,9 +22,14 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import { TestClock } from "effect/testing";
 import { McpSchema, McpServer } from "effect/ai";
+import { HttpClient, HttpClientResponse } from "effect/http";
 
+import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
@@ -40,7 +46,12 @@ import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { childPromptAnswerCommandId } from "./childPromptAnswer.ts";
+import { makeCardWithdrawals } from "./cardWithdrawals.ts";
+import { approvalSha } from "./guardApprovals/guardApprovalsStore.ts";
+import { makeNeedsYouStore } from "./needsYou/needsYouStore.ts";
+import { recordStep } from "./needsYou/needsYouSteps.ts";
 
 const here = EnvironmentId.make("env-here");
 const there = EnvironmentId.make("env-there");
@@ -49,6 +60,9 @@ const orchestrator = ThreadId.make("orchestrator");
 const child = ThreadId.make("child-here");
 const stranger = ThreadId.make("stranger-here");
 const remoteChild = ThreadId.make("child-there");
+const subOrchestrator = ThreadId.make("sub-orchestrator");
+const grandchild = ThreadId.make("grandchild");
+const forked = ThreadId.make("fork-of-orchestrator");
 const requestId = RuntimeRequestId.make("approval-1");
 const LINK_SESSION = "link-session-1";
 const localTaskId = NodeId.make("task-here");
@@ -135,6 +149,16 @@ const approvalItem = (
     ...fields,
   }) as unknown as OrchestrationV2TurnItem;
 
+/** orchestrator -> child; orchestrator -> (mark) sub-orchestrator -> grandchild; and a fork of it. */
+const lineageOf = (id: ThreadId): Partial<OrchestrationV2ThreadShell> => {
+  const under = (parentThreadId: ThreadId, relationshipToParent: "subagent" | "fork") => ({
+    lineage: { parentThreadId, rootThreadId: parentThreadId, relationshipToParent },
+  });
+  if (id === child) return under(orchestrator, "subagent");
+  if (id === grandchild) return under(subOrchestrator, "subagent");
+  return id === forked ? under(orchestrator, "fork") : {};
+};
+
 interface World {
   readonly callerMode?: RuntimeMode;
   readonly callerInteraction?: ProviderInteractionMode;
@@ -156,6 +180,8 @@ interface World {
   /** There: the run started from a message with no sender thread (a local MCP credential). */
   readonly noSenderThread?: boolean;
   readonly dispatchError?: OrchestratorV2Error;
+  /** The linked machine does not answer. */
+  readonly away?: boolean;
 }
 
 const run = <A, E>(
@@ -163,7 +189,11 @@ const run = <A, E>(
   body: (calls: {
     readonly dispatched: Array<OrchestrationV2ServerCommand>;
     readonly forwarded: Array<{ environmentId: EnvironmentId; params: unknown }>;
-  }) => Effect.Effect<A, E, McpServer.McpServer>,
+  }) => Effect.Effect<
+    A,
+    E,
+    McpServer.McpServer | ServerConfig.ServerConfig | FileSystem.FileSystem | Path.Path
+  >,
 ) => {
   const dispatched: Array<OrchestrationV2ServerCommand> = [];
   const forwarded: Array<{ environmentId: EnvironmentId; params: unknown }> = [];
@@ -176,6 +206,7 @@ const run = <A, E>(
           ? (world.callerInteraction ?? "default")
           : (world.childInteraction ?? "default"),
     }),
+    ...lineageOf(id),
     ...(id !== orchestrator && world.childLinkSession !== undefined
       ? {
           linkOrigin: {
@@ -264,13 +295,42 @@ const run = <A, E>(
         Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
         Layer.provide(forwarding),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
-        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(PeerLinks.PeerLinks)({
+              resolve: () => Effect.succeed({ url: "http://there.test", token: "link" } as never),
+            }),
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make((request) =>
+                Effect.succeed(
+                  // An older machine has no such route: the call itself still goes there.
+                  HttpClientResponse.fromWeb(
+                    request,
+                    new Response("", { status: world.away === true ? 503 : 404 }),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
         Layer.provide(
           Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
         ),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
         Layer.provide(threads),
+        // The orchestrator has a sub-orchestrator; the cards' files are in the state folder.
+        Layer.provide(
+          ServerSettings.layerTest({
+            threadRoles: { subOrchestrators: { [subOrchestrator]: orchestrator } },
+          }),
+        ),
+        Layer.provideMerge(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-open-cards-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
       ),
     ),
   );
@@ -323,6 +383,7 @@ it.effect("does list show a thread's pending approvals with their kind and decis
               ownerOnly: false,
             },
           ],
+          cards: [],
         });
       }),
   ),
@@ -783,4 +844,145 @@ it.effect(
         );
       }
     }),
+);
+
+const CARDS_AT = 1_800_000_000_000;
+
+/** A refused command and a step of `threadId`, filed as a guard and `needs_you_step` do. */
+const fileCards = Effect.fnUntraced(function* (threadId: ThreadId, id: string) {
+  yield* TestClock.setTime(CARDS_AT);
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const requests = path.join(
+    (yield* ServerConfig.ServerConfig).stateDir,
+    "guard-approvals",
+    "requests",
+  );
+  yield* fs.makeDirectory(requests, { recursive: true, mode: 0o700 });
+  yield* fs.chmod(path.dirname(requests), 0o700);
+  yield* fs.writeFileString(
+    path.join(requests, `${id}.json`),
+    JSON.stringify({
+      version: 1,
+      id,
+      guard: "actions-disable-guard",
+      threadId,
+      command: "ls",
+      commandSha256: approvalSha("ls", []),
+      cwd: "/work",
+      reason: "refused",
+      createdAt: CARDS_AT,
+      ask: { blocks: "this_task", why: "the build", until: "it is built", tried: "a mirror" },
+    }),
+    { mode: 0o600 },
+  );
+  yield* (yield* makeNeedsYouStore).update((records) => {
+    const step = {
+      threadId,
+      step: "Sign in",
+      why: "",
+      ask: { blocks: "more", until: "signed in" } as const,
+      now: CARDS_AT,
+      newId: `step_${id}`,
+    };
+    const result = recordStep(records, step);
+    return { records: result.type === "recorded" ? result.records : null, answer: null };
+  });
+  return requests;
+});
+
+const listed = (result: McpSchema.CallToolResult) =>
+  (
+    result.structuredContent as { readonly cards: ReadonlyArray<{ readonly requestId: string }> }
+  ).cards
+    .map((card) => card.requestId)
+    .toSorted();
+
+it.effect("does an agent see and take back only its own and its helpers' cards?", () =>
+  run({ taskStatus: "completed", callerMode: "approval-required" }, ({ dispatched }) =>
+    Effect.gen(function* () {
+      let requests = "";
+      const idOf = (at: number) => `${at}`.repeat(16);
+      const threads = [orchestrator, child, grandchild, stranger, forked];
+      for (const [at, threadId] of threads.entries())
+        requests = yield* fileCards(threadId, idOf(at));
+      const mine = [0, 1, 2].flatMap((at) => [idOf(at), `step_${idOf(at)}`]).toSorted();
+      const asCaller = threadScope();
+      expect(listed(yield* call({ action: "list" }, asCaller))).toEqual(mine);
+      expect(listed(yield* call({ action: "list", threadId: child }))).toEqual([
+        idOf(1),
+        `step_${idOf(1)}`,
+      ]);
+
+      const take = (requestId: string, more: object = {}) =>
+        call({ action: "respond", requestId, withdraw: "the task is done", ...more });
+      for (const id of [idOf(3), `step_${idOf(3)}`, idOf(4), "nothing"]) {
+        expect(failure(yield* take(id))).toMatchObject({ code: "invalid_request" });
+      }
+      // The id of another thread than the named one, no reason, or an answer beside it.
+      for (const more of [{ threadId: grandchild }, { withdraw: " " }, { decision: "accept" }]) {
+        expect(failure(yield* take(idOf(1), more))).toMatchObject({ code: "invalid_request" });
+      }
+      for (const id of mine) {
+        expect((yield* take(id)).structuredContent).toEqual({ requestId: id, card: "withdrawn" });
+      }
+      expect(listed(yield* call({ action: "list" }))).toEqual([]);
+      const left = yield* (yield* FileSystem.FileSystem).readDirectory(requests);
+      expect(left.toSorted()).toEqual([`${idOf(3)}.json`, `${idOf(4)}.json`]);
+      expect(dispatched).toEqual([]);
+    }),
+  ),
+);
+
+it.effect("does a linked machine's caller take back a card of the thread it delegated?", () =>
+  run({ childLinkSession: LINK_SESSION, runStatus: "completed" }, () =>
+    Effect.gen(function* () {
+      const id = "a".repeat(16);
+      yield* fileCards(child, id);
+      const input = { action: "respond", threadId: child, requestId: id, withdraw: "done" };
+      const other = { ...sender, threadId: stranger };
+      for (const scope of [linkScope("another-link"), linkScope(LINK_SESSION, other)]) {
+        expect((yield* call(input, scope)).isError).toBe(true);
+      }
+      expect((yield* call(input, linkScope(LINK_SESSION))).structuredContent).toEqual({
+        requestId: id,
+        card: "withdrawn",
+      });
+    }),
+  ),
+);
+
+it.effect("does a finished linked task's card go to its machine, and only for an own task?", () =>
+  run({ taskStatus: "completed" }, ({ forwarded }) =>
+    Effect.gen(function* () {
+      const input = { action: "respond", requestId: "a".repeat(16), withdraw: "done" };
+      yield* call({ ...input, threadId: remoteChild, environmentId: there });
+      expect(forwarded).toHaveLength(1);
+      const refused = yield* call({ ...input, threadId: stranger, environmentId: there });
+      expect(failure(refused)).toMatchObject({ code: "capability_denied" });
+      expect(forwarded).toHaveLength(1);
+    }),
+  ),
+);
+
+it.effect("is a take-back for a machine that is away kept here, once, and the agent told?", () =>
+  run({ taskStatus: "completed", away: true }, ({ forwarded }) =>
+    Effect.gen(function* () {
+      const take = (requestId: string, environmentId = there, threadId = remoteChild) =>
+        call({ action: "respond", requestId, withdraw: "done", threadId, environmentId });
+      for (let again = 0; again < 2; again++)
+        expect(failure(yield* take("step_1")).message).toContain("Your take-back waits here");
+      expect(failure(yield* take("step_1", there, stranger)).code).toBe("capability_denied");
+      expect(forwarded).toEqual([]);
+      const waiting = yield* (yield* makeCardWithdrawals).read;
+      expect(
+        waiting.map((each) => [
+          each.environmentId,
+          each.threadId,
+          each.requestId,
+          each.parentThreadId,
+        ]),
+      ).toEqual([[there, remoteChild, "step_1", orchestrator]]);
+    }),
+  ),
 );

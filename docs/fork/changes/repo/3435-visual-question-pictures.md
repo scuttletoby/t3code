@@ -1,0 +1,5 @@
+- Change: agent-guards kit: `issues-named-guard` keeps a question about how something looks together with its pictures. An issue that gets the label `question:visual` needs a picture in its body, and a Claude Code reply that links an open one waiting for the owner is sent back once when it shows none. Linux only; Codex and Antigravity get the first half.
+- Why: a person was asked whether screens looked good with only a link, and the issue behind it said the pictures were in the chat.
+- Setting: the machine file's `agent-guards.issuesNamed.visualRepos`
+- Default: off (no repository)
+- PR: [#3435](https://github.com/scuttletoby/t3code/issues/3435)

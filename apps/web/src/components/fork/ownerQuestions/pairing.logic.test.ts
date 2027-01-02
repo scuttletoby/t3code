@@ -48,10 +48,9 @@ describe("pairingWaits: a device waiting for approval", () => {
       {
         environmentId: server,
         machineLabel: "Server",
-        step: "Approve this device on Server. It shows code 4821. It is in Server's Settings → Connections, or on another device signed in to it.",
+        detail: "It shows code 4821.",
       },
     ]);
-    expect(view.count).toBe(1);
   });
 
   it("lists nothing for a machine that is connected, failing, switched off or not waiting", () => {
@@ -70,14 +69,6 @@ describe("pairingWaits: a device waiting for approval", () => {
       now: NOW,
     });
     expect(view.approvals).toEqual([]);
-    expect(view.count).toBe(0);
-  });
-
-  it("keeps the step when the connection gives no words of its own", () => {
-    const view = pairingWaits({ machines: [machine({ detail: "  " })], hosts: [], now: NOW });
-    expect(view.approvals[0]?.step).toBe(
-      "Approve this device on Server, in its Settings → Connections, or from another device signed in to it.",
-    );
   });
 });
 
@@ -104,8 +95,8 @@ describe("pairingWaits: a machine link that needs a new pairing code", () => {
         linkedEnvironmentId: desktop,
         linkedLabel: "Desktop",
         expiresInDays: null,
-        title: "Server's link to Desktop expired",
-        step: "Link Desktop from Server again with a new pairing code from Desktop. Agents on Server cannot work on Desktop until then.",
+        // Ended before its time, so since when is not known.
+        expiredAt: null,
       },
       {
         hostEnvironmentId: server,
@@ -113,8 +104,7 @@ describe("pairingWaits: a machine link that needs a new pairing code", () => {
         linkedEnvironmentId: laptop,
         linkedLabel: "Laptop",
         expiresInDays: null,
-        title: "Server's link to Laptop expired",
-        step: "Link Laptop from Server again with a new pairing code from Laptop. Agents on Server cannot work on Laptop until then.",
+        expiredAt: Date.parse("2026-11-30T11:59:00.000Z"),
       },
     ]);
   });
@@ -129,16 +119,9 @@ describe("pairingWaits: a machine link that needs a new pairing code", () => {
       expect.objectContaining({
         linkedLabel: "Desktop",
         expiresInDays: 2,
-        title: "Server's link to Desktop expires in 2 days",
-        step: "Link Desktop from Server again with a new pairing code from Desktop before then.",
+        expiredAt: null,
       }),
     ]);
-    const oneDay = pairingWaits({
-      machines: [],
-      hosts: [host([link({ expiresAt: at("2026-12-01T00:00:00.000Z") })])],
-      now: NOW,
-    });
-    expect(oneDay.links[0]?.title).toBe("Server's link to Desktop expires in 1 day");
   });
 
   it("lists nothing for a link with time left, or one that is only unreachable or failing", () => {
@@ -154,7 +137,6 @@ describe("pairingWaits: a machine link that needs a new pairing code", () => {
       now: NOW,
     });
     expect(view.links).toEqual([]);
-    expect(view.count).toBe(0);
   });
 
   it("names a host whose links could not be read, and lists nothing for one still loading", () => {
@@ -168,10 +150,11 @@ describe("pairingWaits: a machine link that needs a new pairing code", () => {
       now: NOW,
     });
     expect(view.unreadHosts).toEqual(["Laptop"]);
+    expect(view.loading).toBe(true);
     expect(view.links.map((row) => row.hostLabel)).toEqual(["Desktop"]);
   });
 
-  it("sorts approvals and links by machine, and counts both", () => {
+  it("sorts approvals and links by machine", () => {
     const view = pairingWaits({
       machines: [
         machine({ environmentId: server, label: "Server" }),
@@ -188,7 +171,6 @@ describe("pairingWaits: a machine link that needs a new pairing code", () => {
       "Atelier>Desktop",
       "Server>Laptop",
     ]);
-    expect(view.count).toBe(4);
   });
 });
 

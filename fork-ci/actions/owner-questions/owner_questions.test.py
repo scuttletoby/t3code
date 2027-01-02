@@ -2,7 +2,7 @@
 that serves issues and comments and records every write.
 Run: python3 fork-ci/actions/owner-questions/owner_questions.test.py
 """
-import datetime, json, os, subprocess, sys, tempfile, unittest
+import copy, datetime, json, os, subprocess, sys, tempfile, unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True   # the tests import owner_questions.py: leave no __pycache__ in the action folder
@@ -28,55 +28,72 @@ def comment(body, association='OWNER', at=DECIDED_AT):
 
 
 def issue(number, title, labels=(), comments=(), pull=False, labelled_at=(), body=None):
-    """A plain string comment is the owner's; `labelled_at` holds the rule label's events as (time, by a bot) or
-    (time, by a bot, the actor's login). `body` None is an issue with no text (GitHub's null)."""
+    """A plain string comment is the owner's. Label events are (time, by a bot)."""
     return {'number': number, 'title': title, 'labels': list(labels), 'pull': pull, 'body': body,
             'comments': [c if isinstance(c, dict) else comment(c) for c in comments],
-            'events': [{'label': LABEL, 'bot': e[1], 'login': e[2] if len(e) > 2 else ('bot' if e[1] else 'someone'),
-                        'createdAt': e[0]} for e in labelled_at]}
+            'events': [{'label': LABEL, 'bot': e[1], 'createdAt': e[0]} for e in labelled_at]}
 
 
 class FakeGh:
-    """Serves `gh api --paginate <path> --jq ...` reads from `repos` ({repo: [issue]}) and records writes. `user` is the
-    token's login (`gh api user`); None is a token with no user (GITHUB_TOKEN: a 403)."""
+    """GitHub pages, comment read-back and the writes in order."""
 
-    def __init__(self, repos, fail=None, user=None):
-        self.repos, self.fail, self.user, self.writes, self.user_reads = repos, fail, user, [], 0
+    def __init__(self, repos, fail=None):
+        self.repos, self.fail, self.writes = copy.deepcopy(repos), fail, []
 
     def __call__(self, *args, input=None):
-        args = list(args)
         done = lambda out='', code=0, err='': subprocess.CompletedProcess(args, code, out, err)   # noqa: E731
-        if args[:2] == ['api', 'user']:
-            self.user_reads += 1
-            if self.fail == 'user':
-                return done(code=1, err='gh: Bad credentials (HTTP 401)')
-            if self.fail == 'user rate limit':
-                return done(code=1, err='gh: API rate limit exceeded for user ID 1. (HTTP 403)')
-            if self.user is None:
-                return done(code=1, err='gh: Resource not accessible by integration (HTTP 403)')
-            return done(self.user + '\n')
-        if '-X' in args:
-            method, path = args[args.index('-X') + 1], args[args.index('-X') + 2]
-            self.writes.append((method, path, json.loads(input) if input else None))
-            if self.fail == method + ' 404':
-                return done(code=1, err='gh: Not Found (HTTP 404)')
-            return done(code=1, err='refused') if self.fail == method else done()
-        path = args[args.index('--paginate') + 1]
+        path = args[3] if '-X' in args else args[2] if '--paginate' in args else args[1]
         if self.fail == path:
             return done(code=1, err='HTTP 502')
         parts = path.split('?')[0].split('/')
         repo = '/'.join(parts[1:3])
+        issues = self.repos[repo]
+
+        def detail(i):
+            return {'number': i['number'], 'title': i['title'], 'html_url': f'https://github.com/{repo}/issues/{i["number"]}',
+                    'comments': len(i['comments']), 'labels': [{'name': name} for name in i['labels']],
+                    'body': i['body'], 'state': i.get('state', 'open'), **({'pull_request': {}} if i['pull'] else {})}
+
         if parts[3:] == ['issues']:
-            rows = [{'number': i['number'], 'title': i['title'], 'url': f'https://github.com/{repo}/issues/{i["number"]}',
-                     'comments': len(i['comments']), 'labels': i['labels'], 'body': i['body']}
-                    for i in self.repos[repo] if not i['pull']]
-            return done(''.join(json.dumps(r) + '\n' for r in rows))
-        found = next(i for i in self.repos[repo] if i['number'] == int(parts[4]))
-        return done(''.join(json.dumps(row) + '\n' for row in found[parts[5]]))   # comments or events
+            state = 'open' if 'state=open' in path else 'closed'
+            return done(json.dumps([[detail(i) for i in issues if i.get('state', 'open') == state]]))
+        found = next(i for i in issues if i['number'] == int(parts[4]))
+        if '-X' in args:
+            method = args[2]
+            self.writes.append((method, path, json.loads(input) if input else None))
+            if self.fail == method + ' 404':
+                return done(code=1, err='gh: Not Found (HTTP 404)')
+            if self.fail == method:
+                return done(code=1, err='refused')
+            if parts[5] == 'comments':
+                found['comments'].append(comment(json.loads(input)['body'], 'NONE'))
+                if self.fail == 're-asked':
+                    found['events'].append({'label': LABEL, 'bot': False, 'createdAt': '2026-12-01T00:00:00Z'})
+            elif method == 'DELETE':
+                found['labels'].remove(LABEL)
+            return done()
+        if len(parts) == 5:
+            if self.fail == 'reopened':
+                found['state'] = 'open'
+            return done(json.dumps(detail(found)))
+        if parts[5] == 'comments':
+            rows = [{'id': n, 'body': c['body'], 'author_association': c['authorAssociation'],
+                     'created_at': c['createdAt']} for n, c in enumerate(found['comments'], 1)]
+            if self.fail == 'short':
+                rows = rows[:-1]
+        else:
+            events = found['events'] or [{'label': LABEL, 'bot': True, 'createdAt': '2026-10-01T00:00:00Z'}]
+            rows = [{'id': n, 'event': 'labeled', 'label': {'name': e['label']}, 'created_at': e['createdAt'],
+                     'actor': {'type': 'Bot' if e['bot'] else 'User'}} for n, e in enumerate(events, 1)]
+            if found.get('missing_actor'):
+                rows[0]['actor'] = None
+            if self.fail == 'no events':
+                rows = []
+        return done(json.dumps([rows]))
 
 
-def run(repos, mode='list', config=None, fail=None, user=None, gh=None, template=None):
-    gh, lines = gh or FakeGh(repos, fail, user), []
+def run(repos, mode='list', config=None, fail=None, gh=None, template=None):
+    gh, lines = gh or FakeGh(repos, fail), []
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, 'issues.json')
         if config is not None:
@@ -200,6 +217,11 @@ class ListMode(unittest.TestCase):
         self.assertIn('x ::error::y \\| z', summary)
 
 
+def removal(number):
+    path = f'repos/acme/web/issues/{number}'
+    return [('POST', path + '/comments', mock.ANY), ('DELETE', path + '/labels/status%3Aneeds-owner-decision', None)]
+
+
 class LabelMode(unittest.TestCase):
     """Does label mode put the label on exactly the waiting questions and take it off the answered ones?"""
 
@@ -208,6 +230,7 @@ class LabelMode(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(writes, [
             ('POST', 'repos/acme/web/issues/1/labels', {'labels': [LABEL]}),
+            ('POST', 'repos/acme/web/issues/3/comments', mock.ANY),
             ('DELETE', 'repos/acme/web/issues/3/labels/status%3Aneeds-owner-decision', None),
             ('POST', 'repos/acme/web/issues/5/labels', {'labels': [LABEL]}),
         ])
@@ -251,8 +274,7 @@ class WhoDecides(unittest.TestCase):
                                                                              comment('Owner decision: B', who)])]}
             with self.subTest(who):
                 _, writes, outputs, _, _ = run(repos, mode='label')
-                self.assertEqual(writes, [('DELETE', 'repos/acme/web/issues/2/labels/status%3Aneeds-owner-decision',
-                                           None)])
+                self.assertEqual(writes, removal(2))
                 self.assertEqual(outputs['count'], '0')
 
     def test_a_question_asked_again_after_an_old_decision_keeps_its_label(self):
@@ -267,14 +289,14 @@ class WhoDecides(unittest.TestCase):
         repos = {'acme/web': [issue(7, 'Deploy plan', labels=[LABEL], comments=['Owner decision: use A'],
                                     labelled_at=[('2026-11-01T00:00:00Z', False)])]}
         _, writes, _, _, _ = run(repos, mode='label')
-        self.assertEqual(writes, [('DELETE', 'repos/acme/web/issues/7/labels/status%3Aneeds-owner-decision', None)])
+        self.assertEqual(writes, removal(7))
 
     def test_a_label_this_action_put_on_after_the_decision_does_not_ask_again(self):
         # the owner decided while a run labelled the title question: the next run takes the label off
         repos = {'acme/web': [issue(1, 'Owner question: x', labels=[LABEL], comments=['Owner decision: no'],
                                     labelled_at=[('2026-11-20T10:00:05Z', True)])]}
         _, writes, _, _, _ = run(repos, mode='label')
-        self.assertEqual(writes, [('DELETE', 'repos/acme/web/issues/1/labels/status%3Aneeds-owner-decision', None)])
+        self.assertEqual(writes, removal(1))
 
 
 class DatedDecisions(unittest.TestCase):
@@ -288,56 +310,71 @@ class DatedDecisions(unittest.TestCase):
         ]}
         code, writes, outputs, _, _ = run(repos, mode='label')
         self.assertEqual(code, 0)
-        self.assertEqual(writes, [('DELETE', 'repos/acme/web/issues/80/labels/status%3Aneeds-owner-decision', None)])
+        self.assertEqual(writes, removal(80))
         self.assertEqual(outputs['count'], '0')
 
 
-class TokenOwnLabels(unittest.TestCase):
-    """#1121 follow-up: run with a personal access token, the action's own label events come from a User. Do they still
-    not count as a person asking again?"""
+class WaitingList(unittest.TestCase):
+    def test_interrupted_after_comment_finishes_once_then_stays_off(self):
+        for record in ('Owner decision (in chat): yes', 'Owner decision: parked until #42 ships',
+                       'Waiting list: no open question.', 'Waiting list: no open question. Orchestrator decision: one lane.'):
+            with self.subTest(record):
+                question = issue(3, 'Owner question: build it?', [LABEL], [record])
+                gh = FakeGh({'acme/web': [question]}, fail='DELETE')
+                self.assertEqual(run(None, mode='label', gh=gh)[0], 1)
+                gh.fail = None
+                for _ in range(2):
+                    self.assertEqual(run(None, mode='label', gh=gh)[0], 0)
+                self.assertEqual([w[0] for w in gh.writes], ['POST', 'DELETE', 'DELETE'])
+                note = gh.writes[0][2]['body']
+                self.assertIn('To undo', note)
+                self.assertIn(LABEL, note)
+                self.assertFalse(note.startswith('Owner decision'))
+                if 'parked' in record:
+                    self.assertIn('return event', note)
 
-    def decided_then_labelled_by(self, login):
-        # a run read the title question while it waited, the owner decided, then that run's POST landed
-        return {'acme/web': [issue(1, 'Owner question: x', labels=[LABEL], comments=['Owner decision: no'],
-                                   labelled_at=[('2026-11-20T10:00:05Z', False, login)])]}
+    def test_closed_issues_lose_only_the_label_unless_reopened_during_verification(self):
+        repos = {'acme/web': [dict(issue(7, 'Plan', [LABEL]), state='closed')]}
+        self.assertEqual(run(repos, mode='label')[:2], (0, removal(7)[1:]))
+        self.assertEqual(run(repos, mode='label', fail='reopened')[:2], (1, []))
 
-    def test_the_tokens_own_label_does_not_ask_again(self):
-        gh = FakeGh(self.decided_then_labelled_by('Deploy-Bot'), user='deploy-bot')
-        code, writes, outputs, _, _ = run(None, mode='label', gh=gh)
-        self.assertEqual(code, 0)
-        self.assertEqual(writes, [('DELETE', 'repos/acme/web/issues/1/labels/status%3Aneeds-owner-decision', None)])
-        self.assertEqual((outputs['count'], gh.user_reads), ('0', 1))
+    def test_bad_history_between_two_good_issues_stays_private_and_does_not_stop_cleanup(self):
+        issues = [issue(n, 'Private title', [LABEL], ['Owner decision: private answer']) for n in (1, 2, 3)]
+        issues[1]['missing_actor'] = True
+        code, writes, outputs, report, lines = run({'acme/web': issues}, mode='label')
+        self.assertEqual((code, writes, outputs), (1, removal(1) + removal(3), {}))
+        for text in (report, '\n'.join(lines)):
+            self.assertIn('skipped: acme/web#2', text)
+            self.assertIn('missing label actor', text)
+            self.assertNotIn('private', text.lower())
 
-    def test_another_persons_label_still_asks_again(self):
-        _, writes, outputs, _, _ = run(self.decided_then_labelled_by('someone'), mode='label', user='deploy-bot')
-        self.assertEqual((writes, outputs['count']), ([], '1'))
+    def test_reask_including_same_login_and_unreadable_history_leave_the_label(self):
+        repos = {'acme/web': [issue(7, 'Plan', [LABEL], ['Owner decision: first part only'],
+                                    labelled_at=[('2026-11-25T00:00:00Z', False)])]}
+        self.assertEqual(run(repos, mode='label')[2]['count'], '1')
+        for fail in ('short', 'no events', 're-asked', 'POST', 'repos/acme/web/issues/7/events?per_page=100'):
+            with self.subTest(fail):
+                gh = FakeGh({'acme/web': [issue(7, 'Plan', [LABEL], ['Owner decision: yes'])]}, fail=fail)
+                self.assertEqual(run(None, mode='label', gh=gh)[0], 1)
+                self.assertFalse(any(w[0] == 'DELETE' for w in gh.writes))
 
-    def test_a_token_with_no_user_reads_label_events_as_before(self):
-        # GITHUB_TOKEN: `gh api user` is a 403; its own labels are a Bot's, a person's still asks again
-        _, writes, outputs, _, _ = run(self.decided_then_labelled_by('someone'), mode='label', user=None)
-        self.assertEqual((writes, outputs['count']), ([], '1'))
+    def test_cut_off_after_a_full_page_does_not_hide_a_reask(self):
+        gh = mock.Mock(side_effect=[subprocess.CompletedProcess([], 0, json.dumps([[{}] * 100])),
+                                    subprocess.CompletedProcess([], 0, '[{"event":"labeled"}]')])
+        with self.assertRaisesRegex(RuntimeError, 'incomplete pages'):
+            oq._pages(gh, 'repos/acme/web/issues/7/events?per_page=100')
 
-    def test_the_user_is_read_once_and_only_when_a_persons_label_event_needs_it(self):
-        gh = FakeGh(REPO, user='deploy-bot')
-        run(None, mode='label', gh=gh)
-        self.assertEqual(gh.user_reads, 0)   # REPO's labelled answered question has no label events
-        repos = {'acme/web': [self.decided_then_labelled_by('a')['acme/web'][0],
-                              {**self.decided_then_labelled_by('b')['acme/web'][0], 'number': 2}]}
-        gh = FakeGh(repos, user='deploy-bot')
-        run(None, mode='label', gh=gh)
-        self.assertEqual(gh.user_reads, 1)
-
-    def test_a_failed_user_read_fails_the_step(self):
-        code, writes, outputs, _, lines = run(self.decided_then_labelled_by('x'), mode='label', fail='user')
-        self.assertEqual((code, writes, outputs), (1, [], {}))
-        self.assertIn('gh api user failed', lines[0])
-
-    def test_a_rate_limited_user_read_fails_the_step_rather_than_reading_as_no_user(self):
-        # also a 403, but the token may well be a person's: guessing "no user" could keep a question waiting
-        code, writes, outputs, _, lines = run(self.decided_then_labelled_by('x'), mode='label',
-                                              fail='user rate limit')
-        self.assertEqual((code, writes, outputs), (1, [], {}))
-        self.assertIn('rate limit', lines[0])
+    def test_flags_ambiguous_evidence_without_acting_on_it(self):
+        gh = FakeGh({'acme/web': [
+            issue(1, 'Roadmap', [LABEL], body='Approved in chat.\n- [ ] See #8'),
+            issue(2, 'Reversible technical choice', [LABEL], ['Owner decision: later']),
+            issue(3, 'Design', [LABEL], [comment('Waiting list: no open question.', 'NONE')]),
+        ]})
+        code, _, outputs, summary, _ = run(None, mode='label', gh=gh)
+        self.assertEqual((code, outputs['count'], gh.writes), (0, '3', []))
+        for flag in ('missing clear question', 'missing recommendation', 'orchestrator to decide',
+                     'questions tracked separately', 'check again for a decision'):
+            self.assertIn(flag, summary)
 
 
 class GitHubTimes(unittest.TestCase):
@@ -363,7 +400,7 @@ class GitHubTimes(unittest.TestCase):
         with mock.patch.object(oq.datetime, 'datetime', self.Py310):
             code, writes, outputs, _, _ = run(repos, mode='label')
         self.assertEqual(code, 0)
-        self.assertEqual(writes, [('DELETE', 'repos/acme/web/issues/7/labels/status%3Aneeds-owner-decision', None)])
+        self.assertEqual(writes, removal(7))
         self.assertEqual(outputs['count'], '0')
 
 
@@ -383,7 +420,8 @@ class Failures(unittest.TestCase):
     def test_a_refused_label_write_fails_the_step(self):
         code, writes, outputs, _, lines = run(REPO, mode='label', fail='POST')
         self.assertEqual(code, 1)
-        self.assertEqual(len(writes), 1)
+        # Both title labels and the reason comment were attempted, no delete followed the refusal.
+        self.assertEqual([w[0] for w in writes], ['POST', 'POST', 'POST'])
         self.assertEqual(outputs, {})
         self.assertIn('could not change the label on acme/web#1', lines[0])
 
@@ -391,7 +429,7 @@ class Failures(unittest.TestCase):
         """Fix round 1 of #1121: someone took the label off between the read and the DELETE (a 404)."""
         code, writes, outputs, _, lines = run(REPO, mode='label', fail='DELETE 404')
         self.assertEqual(code, 0, lines)
-        self.assertEqual(len(writes), 3)
+        self.assertEqual(len(writes), 4)
         self.assertEqual(outputs['changed'], '2')
         self.assertNotIn('unlabelled: acme/web#3', lines)
 
@@ -417,6 +455,11 @@ class TemplateCases(unittest.TestCase):
             body = case['body'] if isinstance(case['body'], str) else '\n'.join(case['body'])
             with self.subTest(case['name']):
                 self.assertEqual(oq.template_gaps(body), case['missing'])
+
+    def test_quick_yes_shared_cases(self):
+        for case in CASES['quickYes']:
+            with self.subTest(case['//']):
+                self.assertEqual(oq.quick_yes(case['body']), case['expect'])
 
     def test_no_text_lacks_every_part(self):
         self.assertEqual(oq.template_gaps(None), ['recommendation', 'options', 'if no answer', 'not checked'])

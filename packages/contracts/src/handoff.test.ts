@@ -5,6 +5,7 @@ import {
   DEFAULT_HANDOFF_SETTINGS,
   HANDOFF_THREADS_MAX,
   HandoffSettings,
+  handoffWhen,
   OFF_HANDOFF_SETTINGS,
   holdsThreadRole,
   resolveHandoffSettings,
@@ -24,9 +25,9 @@ const decodeRepoFile = Schema.decodeUnknownSync(T3ProjectFile);
 const ON = { mode: "handoff" } as const;
 
 describe("handoff settings", () => {
-  it("defaults to off for ordinary threads, handoff for role threads, no writing turn, 150K backstop and 75K idle", () => {
+  it("defaults to handoff for ordinary and role threads, no writing turn, 150K backstop and 75K idle", () => {
     expect(DEFAULT_HANDOFF_SETTINGS).toEqual({
-      mode: "off",
+      mode: "handoff",
       roles: "handoff",
       threads: {},
       source: "none",
@@ -196,6 +197,39 @@ describe("handoff settings", () => {
     ).toBeNull();
   });
 
+  it("knows a sub-orchestrator under any project's orchestrator and a gardener under its own (#3306, #3308)", () => {
+    const roles = {
+      assistant: null,
+      orchestrators: { "p-1": "t-orch", "p-2": "t-orch-2" },
+      subOrchestrators: { "t-sub": "t-orch", "t-stale": "t-gone", "t-orch": "t-orch" },
+      gardeners: { "t-garden": "t-orch", "t-stale-garden": "t-gone" },
+    };
+    const role = (id: string, projectId = "p-1") => holdsThreadRole(roles, { id, projectId });
+    expect(role("t-sub")).toBe("subOrchestrator");
+    expect(role("t-garden")).toBe("gardener");
+    expect(role("t-orch")).toBe("orchestrator");
+    // A stale mark: its orchestrator was replaced; a gardener's also when it is another project's.
+    for (const id of ["t-stale", "t-stale-garden"]) expect(role(id)).toBeNull();
+    for (const projectId of ["p-2", "p-3", "toString"]) {
+      expect(role("t-sub", projectId)).toBe("subOrchestrator");
+      expect(role("t-garden", projectId)).toBeNull();
+    }
+    expect(role("toString")).toBeNull();
+    // The roles mode, below the thread's own mode, on and off; not the assistant's low backstops.
+    for (const held of ["subOrchestrator", "gardener"] as const) {
+      const server = decodeHandoff({ mode: "off", roles: "handoff", threads: { t1: "off" } });
+      expect(resolveHandoffSettings(server, undefined, "t2", held)).toEqual({
+        settings: server,
+        mode: "handoff",
+      });
+      expect(resolveHandoffSettings(server, undefined, "t1", held).mode).toBe("off");
+      const listed = decodeHandoff({ roles: "off", threads: { t1: "handoff" } });
+      expect(resolveHandoffSettings(listed, undefined, "t1", held).mode).toBe("handoff");
+      // An older file without `roles`: its `mode`, as before.
+      expect(resolveHandoffSettings(decodeHandoff({}), undefined, "t2", held).mode).toBe("off");
+    }
+  });
+
   it("takes the command from the person's settings only, never an agent or a repository file", () => {
     const fromCommand = { ...ON, source: "command", command: ["print-state", "--json"] };
     // The command is a field of `handoff`, a person-only key: no T3 tool's input may name it
@@ -209,6 +243,13 @@ describe("handoff settings", () => {
     expect("handoff" in repoFile).toBe(false);
     // `command` without a command is refused, never run as an empty program.
     expect(() => decodePatch({ handoff: { ...ON, source: "command" } })).toThrow();
+  });
+
+  it("hands off early, just before full or never: a saved `off` and a bad value are never early", () => {
+    expect(handoffWhen("handoff")).toBe("early");
+    expect(handoffWhen(readFile({}).mode)).toBe("full");
+    expect(handoffWhen(readFile({ mode: "handof" }).mode)).toBe("full");
+    expect(handoffWhen("compact")).toBe("never");
   });
 });
 

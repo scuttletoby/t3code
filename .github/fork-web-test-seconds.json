@@ -259,7 +259,6 @@
     "src/components/fork/calmSidebar/calmSidebar.logic.test.ts": 0.03,
     "src/components/fork/calmSidebar/calmSidebarList.browser.test.tsx": 3.74,
     "src/components/fork/calmSidebar/calmSidebarList.test.ts": 0.02,
-    "src/components/fork/calmSidebar/threadRoleMenu.logic.test.ts": 0.03,
     "src/components/fork/calmSidebar/threadRoleMenu.test.ts": 0.01,
     "src/components/fork/commandPaletteStepBackFocus.browser.test.tsx": 0.35,
     "src/components/fork/fleetUsage/ForkFleetUsage.browser.test.tsx": 1.09,

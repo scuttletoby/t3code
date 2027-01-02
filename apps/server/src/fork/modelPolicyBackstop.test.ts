@@ -385,7 +385,10 @@ describe("the backstop's fix round 1 (#876 M4)", () => {
       })) as string;
       assert.isAtMost(Array.from(refused).length, ModelPolicyBackstop.REFUSAL_LIMIT);
       assert.include(refused, OPUS);
-      assert.include(refused, "more (all in Settings → Fork → Models agents may use)");
+      assert.include(
+        refused,
+        "more (all in Settings → How agents work → Agent limits, model rules, waits & handoffs → Models agents may use)",
+      );
       assert.isTrue(refused.endsWith("and a model from the rows instead)."), refused);
     }),
   );

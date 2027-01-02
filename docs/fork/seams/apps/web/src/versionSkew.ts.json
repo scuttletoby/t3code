@@ -1,7 +1,7 @@
 {
-  "why": "A machine that already runs the newest build there is for its system is not offered an update (fork issue 2828): one import and one early return in resolveServerConfigVersionMismatch, the one check the composer banners, Settings -> Connections and the machine rows share. They are all upstream files and call it directly, so no fork file sits in between.",
+  "why": "Composer banners, Settings and machine rows share this config check. Skip a machine with no newer desktop build (#2828) or the exact web-only release already live (#3042).",
   "added": [
     "import { runsNewestBuild } from \"@t3tools/contracts\"; // Fork: a machine with nothing newer",
-    "if (runsNewestBuild(serverConfig)) return null; // Fork: there is nothing newer to offer"
+    "if (runsNewestBuild(serverConfig, APP_VERSION)) return null; // Fork: no update for this target"
   ]
 }

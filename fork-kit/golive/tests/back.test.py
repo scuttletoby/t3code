@@ -3,13 +3,14 @@ manager is faked, the T3 home is a temp folder, a stub t3 acts as the fork build
 nightly. Nothing here stops, starts, reads or calls a real T3 or its port.
 python3 -I -B fork-kit/golive/tests/back.test.py
 """
-import errno, hashlib, io, json, os, re, shutil, socket, subprocess, sys, unittest
+import errno, hashlib, io, json, os, re, shlex, shutil, socket, subprocess, sys, unittest
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import golive_fixture as fx  # noqa: E402
 import back_fixture as bx  # noqa: E402
-from golive import back, check, coldcopy, config, journal, keptruntime, launchers, live  # noqa: E402
+from golive import back, check, coldcopy, config, journal, keptruntime, launchers, live, space  # noqa: E402
 
 # A back run in its own process, SIGKILLed where `setup` says.
 KILLED = '''import os, sys
@@ -557,11 +558,116 @@ class W1(BackBase):
         self.assertTrue(any('threads: 40 at the copy, 43 now' in line for line in self.said), self.said)
         self.assertEqual(self.last_run()['end']['result'], 'ok')
 
-    def test_a_reserve_config_of_another_job_that_cannot_be_read_falls_back_to_the_kit_s_own_floor(self):
+    def test_a_reserve_config_of_another_job_that_cannot_be_read_is_not_asked(self):
         self.m.config(diskReserveConfigs=[self.m.path('etc/backup-reserve.json')])  # not there, or half-written
         self.assertEqual(self.back('w1', lose_work_since=self.at)['version'], fx.LIVE)
         self.assertEqual(self.db(), self.copied)
-        self.assertTrue(any('backup-reserve.json' in line and 'own floor' in line for line in self.said), self.said)
+
+    def test_room_for_all_it_can_write_is_asked_before_the_stop_and_only_the_margin_after_it(self):
+        data = self.m.path('home/userdata')
+        kept = space.tree_bytes(os.path.join(keptruntime.kept_dir(config.load(), fx.LIVE), 'runtime'))
+        self.assertGreater(kept, 0)
+        files, want = coldcopy.plan_restore(self.copy, self.m.home, from_home=self.m.home, version=fx.LIVE)
+        plain = (sum(files[n]['bytes'] for n in want) + space.RUNNING_MARGIN
+                 + sum(os.path.getsize(os.path.join(data, n)) for n in coldcopy._replaced(data, coldcopy.DEFAULT_RESTORE)))
+        room = {}
+        left = [self.m.write(f'home/userdata/{n}', b'left') for n in (
+            f'settings.json{coldcopy.ASIDE}20250101T000000Z', f'.settings.json{coldcopy.RESTORE_TEMP}20250101T000000Z')]
+
+        def free(_path):
+            calls = self.calls()[before:]
+            return room['stopped' if 'disable' in calls else 'paused' if 'pre' in calls else 'first']
+        self.m.write('bin/pre', f'#!/bin/sh\necho \'["pre"]\' >> {self.m.path("fake-adapter-calls.jsonl")}\n', mode=0o755)
+        self.m.config(preHooks=[self.m.path('bin/pre')])
+        with mock.patch.object(coldcopy, '_free_bytes', free), \
+                mock.patch.object(coldcopy, 'supports_reflink', return_value=False):
+            for name, short, steps in (('the runtime is still to come', 'first', []),
+                                       ('it is back, and the pre hooks took the room', 'paused',
+                                        ['plan', 'runtime', 'pre-hooks', 'post-hooks'])):
+                with self.subTest(name):
+                    before = len(self.calls())
+                    room = {'first': plain + kept, 'paused': plain, 'stopped': 0}
+                    room[short] -= 1
+                    with self.assertRaisesRegex(journal.Refused, 'way back') as e:
+                        self.back('w1', lose_work_since=self.at)
+                    self.assertIn(f'mv -n -- {shlex.join(left)} <', str(e.exception))
+                    self.assertIn(f'at once run `t3-golive back --way w1 --lose-work-since {self.at}`',
+                                  str(e.exception))
+                    self.assertEqual(self.started(), steps)
+                    self.assertFalse({'stop', 'disable'} & set(self.calls()[before:]))
+                    self.assertEqual(self.live_version(), fx.TARGET)
+                    shutil.rmtree(self.m.path(f'home/runtime/versions/{fx.LIVE}'), ignore_errors=True)
+            before = len(self.calls())
+            # what is written between the last look and the restore does not keep T3 down
+            step = space.RUNNING_MARGIN - space.STOPPED_MARGIN
+            room = {'first': plain + kept, 'paused': plain, 'stopped': plain - step}
+            with self.assertRaisesRegex(Exception, 'full'), \
+                    mock.patch.object(coldcopy, '_write_mark', side_effect=OSError('full')):
+                self.back('w1', lose_work_since=self.at)
+            # T3 is down now. The leftovers are no reason to refuse: restore() removes them, then looks.
+            self.assertTrue(coldcopy._leftover_temps(data))
+            room = dict.fromkeys(room, plain - step)
+            self.assertEqual(self.back('w1', lose_work_since=self.at)['version'], fx.LIVE)
+        self.assertEqual(self.db(), self.copied)
+
+    def test_with_t3_down_a_missing_runtime_is_counted_before_it_is_put_back(self):
+        data, versions = self.m.path('home/userdata'), self.m.path('home/runtime/versions')
+        files, want = coldcopy.plan_restore(self.copy, self.m.home, from_home=self.m.home, version=fx.LIVE)
+        self.adapter.stop()
+        os.unlink(self.m.path('home/userdata/server-runtime.json'))
+
+        def used():
+            return space.tree_bytes(versions) + sum(p.stat().st_size for p in Path(data).iterdir()
+                                                    if p.is_file() and not p.name.startswith(coldcopy.OWNER_LOCK))
+        size = (used() + space.tree_bytes(os.path.join(keptruntime.kept_dir(config.load(), fx.LIVE), 'runtime'))
+                + space.STOPPED_MARGIN + sum(files[n]['bytes'] for n in want)
+                + sum(os.path.getsize(os.path.join(data, n))
+                      for n in coldcopy._replaced(data, coldcopy.DEFAULT_RESTORE)))
+        # what a restore stopped earlier left: here the last good copy of the database, should the copy be damaged
+        source, mark = Path(self.copy, 'userdata', live.DATABASE), Path(data, coldcopy.RESTORE_MARK)
+        good, temp = source.read_bytes(), Path(data, f'.{live.DATABASE}{coldcopy.RESTORE_TEMP}20250101T000000Z')
+        temp.write_bytes(good)
+        size += len(good)
+
+        def shorter():
+            nonlocal size
+            size -= 1
+        with mock.patch.object(coldcopy, '_free_bytes', lambda _: size - used()), \
+                mock.patch.object(coldcopy, 'supports_reflink', return_value=False):
+            for name, spoil, why in (
+                    ('a damaged copy', lambda: source.write_bytes(good[:-1] + b'?'), 'does not match its manifest'),
+                    ('a record that cannot be read', lambda: mark.write_text('{'), coldcopy.RESTORE_MARK),
+                    ('a server the kit cannot stop', lambda: server.start(), 'a foreign server'),
+                    ('one byte short', shorter, 'not enough free disk')):
+                server = mock.patch.multiple(back.handoff, foreign=lambda *_: {'pid': 1}, said=lambda *_: 'a foreign server')
+                temp.write_bytes(good)
+                room = size
+                spoil()
+                with self.subTest(name):
+                    with self.assertRaisesRegex(journal.Refused, why) as e:
+                        self.back('w1', lose_work_since=self.at)
+                    self.assertEqual(self.started(), [])
+                    self.assertFalse(os.path.exists(os.path.join(versions, fx.LIVE)))
+                    self.assertEqual(temp.read_bytes(), good)
+                    self.assertEqual(f'mv -n -- {temp} <' in str(e.exception), name == 'one byte short')
+                size = room
+                source.write_bytes(good)
+                mark.unlink(missing_ok=True)
+                server.stop()
+            temp.write_bytes(good)
+            # a put-back stopped after its copy: what it left goes before the next one, so it is no reason to refuse
+            copy_tree = keptruntime._copy_tree
+
+            def stop(*args, **kw):
+                copy_tree(*args, **kw)
+                raise OSError('stopped here')
+            with mock.patch.object(keptruntime, '_copy_tree', stop), self.assertRaisesRegex(OSError, 'stopped here'):
+                self.back('w1', lose_work_since=self.at)
+            self.assertTrue(os.path.isdir(os.path.join(versions, f'{keptruntime._PUT_BACK}{fx.LIVE}')))
+            self.assertTrue(temp.exists())
+            self.assertEqual(self.back('w1', lose_work_since=self.at)['version'], fx.LIVE)
+        self.assertEqual(self.db(), self.copied)
+        self.assertEqual(coldcopy._leftover_temps(data), [])
 
     def test_the_user_s_script_launcher_goes_back_to_the_old_build(self):
         """Upstream's script launcher, moved to the fork build by the switch: W1 points it at the build it verified."""

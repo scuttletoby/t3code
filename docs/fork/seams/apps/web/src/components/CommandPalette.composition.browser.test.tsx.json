@@ -1,0 +1,16 @@
+{
+  "added": [
+    "projectIcon: { kind: \"emoji\", emoji: \"📁\" },",
+    "await act(() => openCommandPalette({ open: \"new-thread-in\" }));",
+    "await expect.element(page.getByText(\"New project\", { exact: true })).toBeVisible();",
+    "await expect.element(page.getByText(\"Local folder\", { exact: true })).toBeVisible();",
+    "await expect.element(page.getByText(\"Git URL\", { exact: true })).toBeVisible();",
+    "await expect.element(page.getByText(\"GitHub repository\", { exact: true })).toBeVisible();",
+    "expect(scopes.openDraft).toHaveBeenCalledTimes(0);",
+    "await page.getByText(\"demo\", { exact: true }).click();",
+    "const demoRef = scopeProjectRef(environmentId, ProjectId.make(\"demo\"));",
+    "await vi.waitFor(() => expect(scopes.openDraft).toHaveBeenCalledWith(demoRef));",
+    "scopes.openDraft.mockClear(); // The invalid folder below must not open another draft."
+  ],
+  "why": "Covers the global project picker and project-local quick creation."
+}

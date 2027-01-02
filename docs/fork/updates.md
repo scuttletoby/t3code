@@ -7,12 +7,12 @@ anything, how a test keeps it that way, and the steps for the upstream sync that
 
 Every fork setting, its default, the reason and where it was decided are listed in one place:
 [`packages/contracts/src/forkDefaults.ts`](../../packages/contracts/src/forkDefaults.ts). New installs use the
-[safer starting settings](README.md#first-start) from [#2955](https://github.com/scuttletoby/t3code/issues/2955).
-Upgrades keep the earlier defaults from [#1556](https://github.com/scuttletoby/t3code/issues/1556).
-Personal and machine-specific settings stay unset. In particular, `automaticUpdates` stays
-`false` unless its owner turned it on (owner decision [#41](https://github.com/scuttletoby/t3code/issues/41);
-upstream's pending updater uses the same setting name with default `true`, and changing it requires a
-separate seam announcement on `packages/contracts/src/settings.ts`).
+chosen defaults from [#3249](https://github.com/scuttletoby/t3code/issues/3249) on top of the
+[safer starting settings](README.md#first-start) from [#2955](https://github.com/scuttletoby/t3code/issues/2955) and [#3231](https://github.com/scuttletoby/t3code/issues/3231).
+Upgrades preserve every earlier default (through `settings.json.defaults-thread-start`, `settings.json.defaults-3249`, `client-settings.json.defaults-3249`, and `t3code:fork:client-defaults-3249:v1`).
+Personal and machine-specific settings stay unset. `automaticUpdates` defaults to `true` on new
+installs, runs only when no agent or terminal command is busy, and never runs when `updateCommand`
+is set.
 
 ### What guards it
 
@@ -129,7 +129,9 @@ separate seam announcement on `packages/contracts/src/settings.ts`).
   rebase, not a fork pull request: the refusal tells the operator to rebase by hand and raise it
   in the rebased series, or to push it and raise it with a list-only pull request to main
   (fork-follow lowers a count after a rebase, but never raises one). A pull request may drop a seam
-  file's listed seam lines (no more copies than listed) but lose no other line, and may not move a
+  file's listed seam lines (no more copies than listed) but lose no other line (except in the one exact edit of a
+  migration that [`fork-schema-approvals.json`](../../.github/fork-schema-approvals.json) on main approves; the
+  edit's own pull request then adds the file's entry and its `lost` counts), and may not move a
   seam line: a moved copy of `}` looks the same as upstream's (move one with two pull requests).
   A seam file with a `lost` entry may get upstream's lines back (#968): a pull request that lowers
   that entry in its own list (neither count raised) may add one line per `gone` it lowers, and lose
@@ -189,13 +191,10 @@ separate seam announcement on `packages/contracts/src/settings.ts`).
   seam line upstream also has (`}`, `/**`) cannot be added by a pull request, only checked by
   fork-follow, so keep seam lines specific. A listed copy main's tip already has is spent too, not
   only one the branch's merge-base has: two branches from one main that each add the one listed
-  copy are each green, and once one merges the other is refused ("update the branch from its
-  base"). Neither seam check runs on `merge_group`. Two changes that are fine apart but not together
-  (a seam line in both, or a pending file each shrinks) are judged together because a pull request
-  that is behind main is updated from main once, right before it merges, and merges only after
-  that update's CI ([agent rules](agent-rules.md), #444): the later one's update runs both checks
-  again. Main's ruleset leaves "require up to date" (strict) off on purpose: the single update
-  before the merge gives the same check without an update on every move of main. A branch made before fork-follow last
+  copy can both pass. Once one merges, a fresh check of the other refuses it ("update the branch
+  from its base"). Neither seam check runs on `merge_group`, and main does not require branches
+  to be up to date. A green check can therefore predate the other merge. Follow the
+  [agent rules](agent-rules.md) if the changes conflict. A branch made before fork-follow last
   rebased main is refused with one "update the branch" error. Only `--from-upstream` (which fork-follow passes)
   runs it from an upstream commit and reads the head's list; without it a base with no list is
   refused, and an upstream that is itself a fork with a list is still judged by this fork's list.
@@ -216,13 +215,12 @@ the old main.
 
 For other pull requests, the base's list applies. Make two pull requests in order.
 
-1. **Announce** (list only, reviewed by the code lens: the list falls to the
-   `code` rule of [`.github/fork-pr-queue.json`](../../.github/fork-pr-queue.json), as the review
-   policy has it for a list-only change; a change that also touches a `gate` path needs the
-   merge-path and state lenses too): add the lines under `announced` in the file's entry,
+1. **Announce** (list only). For reviews, the [queue config](../../.github/fork-pr-queue.json)
+   assigns the code lens to the list and adds the merge-path and state lenses for changes that
+   also touch a `gate` path. Add the lines under `announced` in the file's entry,
    `docs/fork/seams/<upstream path>.json` ([seams/](seams/README.md)), with the day:
    `{"since": "YYYY-MM-DD", "added": [lines]}`. Set `since` to the day this pull request merges
-   (refresh it if the reviews took days): its run warns when the announcement it adds would be
+   (refresh it if the merge takes days): its run warns when the announcement it adds would be
    refused within 3 days. A file with no entry yet gets a new entry file with `"added": []`. The
    seam check allows an announced line like an `added` one. The seam-check tests (on the pull
    request's tree) refuse an announced line that is already in its file: a line
@@ -366,12 +364,21 @@ in the database, including imported, archived and deleted records. Any of these 
 An empty folder or database alone counts as new. A first start can create the database and stop
 before it saves anything.
 
-On upgrade the server fills only missing choices with Full access, activity on, recommended reviews
+Installations with the earlier `settings.json.defaults-2955` marker keep their Supervised-era
+choices, even if they have no settings file. On older installations only, the server fills
+missing choices with Full access, activity on, recommended reviews
 and role handoffs with an agent writer. A saved handoff block without a writer keeps **No one**.
+Both groups keep their prior settings for delegation, the Assistant, agent waits and resuming
+threads after an update. A saved off switch stays off, even in a block with other settings.
 Policy defaults and locks still apply. The server writes the settings atomically, then records
-`settings.json.defaults-2955` beside them. A new install writes the marker before ordinary saves
+`settings.json.defaults-3231` beside them. A new install writes the marker before ordinary saves
 or thread creation. Keep that file with the data folder. A stop before the marker leaves the
 decision repeatable. Once it exists, changing a setting back to the new default sticks.
+
+The next upgrade records `settings.json.defaults-thread-start` after preserving ordinary handoff,
+delegation and agent waits. Older saves could omit switches that were off. The server keeps
+those choices and any existing per-thread limits. New installs and resets enable all three
+without enabling a paid handoff writer or review rules.
 
 An empty, truncated or invalid settings file stays untouched. The server uses its safe fallback
 and retries the upgrade after repair. Restore the file from a backup or use `{}` to accept the
@@ -390,6 +397,29 @@ previous defaults on an unmarked installation.
 
 An admin policy with `limits.updates.mode: "off"` (upstream's) refuses updates on a machine whatever
 its settings say; that is the hard "never update this machine" switch.
+
+### The Windows installer: again, half-way, over stock
+
+The fork and stock T3 Code share an app id, an install folder, a data folder (`~/.t3`, or `T3CODE_HOME`)
+and a desktop profile. [`forkInstaller.nsh`](../../apps/desktop/resources/forkInstaller.nsh) decides by
+the `app-update.yml` of the installed app, before anything is closed, removed or written:
+
+- **A fork build is installed** (any version, app open or closed), or the app updates itself: no
+  question. Threads and settings stay. An app that was open opens again.
+- **Stock T3 Code is installed:** it names the version and the data folder and asks. Cancel is the
+  default. A silent install (`/S`) stops with exit code 3.
+- **No app, but data is there** (after an uninstall, or an install that was killed half-way): it says the
+  fork will use that data and asks. A silent install goes on.
+- **No app and no data:** no question.
+
+The fork upgrades the database of an older stock version at its first start, and that stock version
+cannot open it afterwards. It refuses the database of a stock version newer than its upstream base and
+leaves it unchanged; that stock version still opens it. An installer killed half-way leaves no app but does
+not touch the data, and installing again repairs it.
+
+[`fork-windows-install.yml`](../../.github/workflows/fork-windows-install.yml) checks this with the published
+files after each release. Hosted runners are Windows Server with an administrator account, so SmartScreen,
+Windows 10 and 11 and a standard account are not covered.
 
 ## Nightly sync runbook
 
@@ -419,11 +449,13 @@ ones of the first patch that stopped. Then:
    `vp test run packages/contracts/src/forkDefaults.test.ts packages/contracts/src/forkSettings.test.ts packages/shared/src/forkSettingsPatch.test.ts apps/server/src/serverSettings.forkDefaults.test.ts apps/server/src/serverSettings.forkSettings.test.ts apps/server/src/serverSettings.forkIntervals.test.ts apps/server/src/cloud/autoUpdateSettings.test.ts apps/server/src/cloud/autoUpdate.test.ts apps/web/src/forkRouteTree.test.ts`.
 5. Push the rebased series as a branch of its own and get its head approved: a pull request adds the
    line `<branch head> <main commit the branch is up to date with> <note>` to
-   `.github/fork-follow-approved.txt` and goes through review like any other (that pull request shows
-   one line: the review reads the branch itself, at that head). Only a merged pull request changes the
-   file; that is the fork's rule, kept by the merge queue, not one main's ruleset enforces. Once it
-   merged, hold the merge queue (each merge to main during the run makes the move refuse, after the
-   release published) and start fork-follow with it:
+   `.github/fork-follow-approved.txt`. The pull request shows only one line, so the approval
+   review covers the branch itself at that head. Only a merged pull request changes the
+   file; that is the fork's rule, kept by the merge queue, not one main's ruleset enforces. Merging a
+   new approval starts fork-follow with the reviewed head. Hold the merge queue as it merges because
+   a later merge can stop the move after publication. The run takes the branch from a `branch=<branch>`
+   note or finds the only branch at that head. If the choice is ambiguous (several new approvals in one
+   push or no unique branch), or to retry, start the landing by hand with
    `gh workflow run fork-follow.yml -f series_ref=<branch> -f series_sha=<branch head>`. Never push it
    to main: the run does that. A branch head other than series_sha, or one the file on main does not
    approve, stops the run with nothing moved. Start the note with `branch=<branch>` to approve the
@@ -588,7 +620,7 @@ Still runs:
   names the real worktrees, so the script runs there;
 - storage cleanup, on the real paths too: the worktree cleanup rules that are on, checkpoint refs of
   deleted threads, and git metadata an earlier cleanup could not delete;
-- the assistant's keeper (`assistant.enabled`, on by default), which makes its project and thread in
+- the assistant's keeper (`assistant.enabled`, off on new installs), which makes its project and thread in
   the copy, and a role thread's handoff, whose `command` source runs in the project folder.
   The go-live kit's rehearsal switches settle scripts, the worktree cleanup rules, the keeper and
   handoff off in its clone first (`fork-kit/golive/README.md`, "Features off"). Do the same in a

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { forkDesktopLaunch, requestForkSignIn } from "./forkConnect";
 import { hasCloudPublicConfig, resolveCloudPublicConfig } from "./publicConfig.ts";
 
 afterEach(() => {
@@ -8,6 +9,23 @@ afterEach(() => {
 });
 
 describe("hasCloudPublicConfig", () => {
+  it("leaves Clerk off on a signed-out desktop, including after a cancelled prompt", () => {
+    const session = new Map<string, string>();
+    vi.stubGlobal("window", {
+      sessionStorage: {
+        getItem: (key: string) => session.get(key) ?? null,
+        setItem: (key: string, value: string) => session.set(key, value),
+        removeItem: (key: string) => session.delete(key),
+      }, // Fork prompt lasts one reload.
+      localStorage: { getItem: () => null },
+      location: { reload: vi.fn() },
+    }); // Fork desktop storage
+    expect(forkDesktopLaunch()).toBe("off");
+    requestForkSignIn();
+    expect(forkDesktopLaunch()).toBe("prompt");
+    expect(forkDesktopLaunch()).toBe("off");
+  }); // Fork sign-in
+
   it("uses desktop defaults only when the frontend has no Connect deployment", () => {
     const connectConfig = {
       clerkPublishableKey: `pk_live_${btoa("clerk.example.com$")}`,

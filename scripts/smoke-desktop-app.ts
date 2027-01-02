@@ -10,6 +10,8 @@ import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
 import { chromium, type Browser } from "playwright-core";
 
+import { waitUntilRowIsStill } from "./fork-row-still.ts"; // Fork
+
 // A snapshot from an older build on purpose: the packaged server must migrate it forward, as it
 // does for every upgrading user. It holds one project and two threads, nothing else.
 const FIXTURE_DB = NodePath.join(import.meta.dirname, "fixtures/desktop-launch/statev2.sqlite");
@@ -91,6 +93,7 @@ try {
         XDG_CONFIG_HOME: NodePath.join(home, ".config"),
         XDG_DATA_HOME: NodePath.join(home, ".local/share"),
         T3CODE_HOME: t3Home,
+        T3CODE_PORT: undefined, // Fork: set inside T3 Code, whose own server holds that port.
         T3CODE_TELEMETRY_ENABLED: "false",
         T3CODE_DISABLE_AUTO_UPDATE: "true",
       },
@@ -109,6 +112,8 @@ try {
     step = `finding "${THREAD_TITLE}" in the sidebar`;
     const thread = page.locator("li[data-thread-item]", { hasText: THREAD_TITLE });
     await thread.waitFor({ timeout: STEP_TIMEOUT_MS });
+    step = `waiting for "${THREAD_TITLE}" to keep its place in the sidebar`; // Fork
+    await waitUntilRowIsStill(thread, STEP_TIMEOUT_MS); // Fork: a row that just moved drops clicks.
     step = "opening the thread";
     await thread.click();
     await page.getByText(THREAD_MESSAGE).waitFor({ timeout: STEP_TIMEOUT_MS });

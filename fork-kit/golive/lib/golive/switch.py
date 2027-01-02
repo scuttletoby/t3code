@@ -307,40 +307,36 @@ def _copy_extras(cfg, unit_path, dest, deadline):
     return entries
 
 
-def _tree_bytes(path):
-    return sum(os.lstat(os.path.join(d, n)).st_size for d, _, names in os.walk(path) for n in names)
-
-
-def _disk(cfg, copy_bytes, keep_bytes, install_bytes, *, has_migrations=True, reflink=None, rehearsal=None):
-    """Refused unless each disk keeps the effective floor/reserve free after what lands on it: the copy (or its
-    reflink overhead), the kept old runtime (stateDir), the installed target (the home), and with reflinks what the
-    way back W1 takes and, when migrations will run, what they write (space.measured on the passed `rehearsal`)."""
+def _disk(cfg, copy_bytes, keep_bytes, install_bytes, *, has_migrations=True, reflink=None, rehearsal=None,
+          runtime_bytes=0, floors=None, copied=False):
+    """Refused unless each disk has room (space.short) for what lands on it and then for the way back W1: the copy (or
+    its reflink overhead; nothing once `copied`), the kept old runtime (stateDir), the installed target (the home) and,
+    when migrations will run, what they write (space.measured on the passed `rehearsal`). runtime_bytes: the old
+    runtime, which the update prunes and W1 puts back."""
     if reflink is None:
-        reflink = coldcopy.supports_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir)
-    backup_need = coldcopy.reflink_overhead(copy_bytes) if reflink else copy_bytes
+        reflink = coldcopy.restores_by_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir)
+    backup_need = 0 if copied else coldcopy.reflink_overhead(copy_bytes) if reflink else copy_bytes
     backup_label = (f'reflink overhead {backup_need // MB} MB for {copy_bytes // MB} MB copy'
                     if reflink else f'{os.path.basename(cfg.backup_dir)} {backup_need // MB} MB')
-    items = [(cfg.backup_dir, backup_need, backup_label),
-             (cfg.state_dir, keep_bytes, f'{os.path.basename(cfg.state_dir)} {keep_bytes // MB} MB'),
-             (cfg.home, install_bytes, f'{os.path.basename(cfg.home)} {install_bytes // MB} MB')]
-    if reflink:
-        items.append((cfg.home, space.way_back(copy_bytes), f'way back {space.way_back(copy_bytes) // MB} MB'))
-    if reflink and has_migrations:
-        items.append((cfg.home, *space.measured(rehearsal, live.database_bytes(cfg.home) or 0)))
-    need = {}
-    for folder, size, label in items:
-        path = coldcopy._existing(folder)
-        dev = coldcopy._device(path)
-        if dev not in need:
-            fl, fl_why = coldcopy.floor_bytes(cfg, path)
-            need[dev] = [path, fl, fl_why, []]
-        need[dev][1] += size
-        need[dev][3].append(label)
-    for path, want, fl_why, what in need.values():
-        free = coldcopy._free_bytes(path)
-        if free < want:
-            raise journal.Refused(f'{path}: {free // MB} MB free, needs {want // MB} MB ({", ".join(what)}, '
-                                  f'{fl_why}); nothing was changed')
+    writes = space.measured(rehearsal, live.database_bytes(cfg.home) or 0) if has_migrations else (0, 'no migrations')
+    work = [(cfg.backup_dir, backup_need, backup_label),
+            (cfg.state_dir, keep_bytes, f'{os.path.basename(cfg.state_dir)} {keep_bytes // MB} MB'),
+            (os.path.join(cfg.home, 'runtime'), install_bytes,
+             f'{os.path.basename(cfg.home)} {install_bytes // MB} MB'),
+            (os.path.join(cfg.home, 'userdata'), *writes)]
+    back = space.rollback(cfg, copy_bytes, runtime_bytes, writes[0]) + space.final_pass(cfg, copy_bytes, reflink)
+    why = space.short(cfg, work, back, reflink, {} if floors is None else floors)
+    if why is not None:
+        raise journal.Refused(f'{why}; nothing was changed')
+
+
+def _room_gone(cfg, p):
+    """Why there is no room any more for what is left to do and for the way back, or None: the copy and the pause took
+    time. Just before the stop, so it only looks at file sizes and free space."""
+    try:
+        return p['room'](0, copied=True)
+    except (journal.Refused, OSError) as e:
+        return str(e).removesuffix('; nothing was changed')
 
 
 def _install_target(run, cfg, archive, sha):
@@ -553,15 +549,18 @@ def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
         keep_bytes = keptruntime.plan_keep(cfg, server['version'], coldcopy.floor_bytes(cfg, cfg.state_dir)[0])
     except ValueError as e:
         raise journal.Refused(f'{e}; nothing was changed') from None
-    install_bytes = _tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
-    has_migs = bool(rehearsal['migrations'])
-    _disk(cfg, coldcopy._plan_total(cfg), keep_bytes, install_bytes, has_migrations=has_migs, rehearsal=rehearsal)
+    install_bytes = space.tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
+    known = {'has_migrations': bool(rehearsal['migrations']), 'rehearsal': rehearsal, 'floors': {},
+             'reflink': coldcopy.restores_by_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir),
+             'runtime_bytes': space.old_runtime(cfg, server['version'])}
+
+    def room(keep, copied=False):
+        _disk(cfg, coldcopy._plan_total(cfg), keep, install_bytes, copied=copied, **known)
+    room(keep_bytes)
     with_barrier = barrier.usable(cfg, server, owner_says_go, say)
-    if cfg.quiet_command is None and not owner_says_go and not with_barrier:
-        raise journal.Refused(barrier.NO_QUIET)
-    if not owner_says_go and not with_barrier:
+    if barrier.needs_quiet(cfg, with_barrier, owner_says_go):
         coldcopy.wait_quiet(cfg, server['version'], say)
-        _disk(cfg, coldcopy._plan_total(cfg), keep_bytes, install_bytes, has_migrations=has_migs, rehearsal=rehearsal)
+        room(keep_bytes)
     # the wait may have taken hours: again
     why = check_mod.server_changed(cfg, adapter, server) or _blind(cfg, adapter, server)
     if why is not None:
@@ -570,7 +569,7 @@ def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
     if os.path.lexists(dest):
         raise journal.Refused(f'{dest} already exists; a copy never goes over another: try again in a second')
     return {'server': server, 'binary': binary, 'archive': archive, 'sha': sha, 'rehearsal': rehearsal, 'dest': dest,
-            'features': result['features'], 'sshClientsOk': ssh_clients_ok, 'barrier': with_barrier}
+            'features': result['features'], 'sshClientsOk': ssh_clients_ok, 'barrier': with_barrier, 'room': room}
 
 
 def features_changed(cfg, binary, server, features):
@@ -686,7 +685,7 @@ def _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
         # a refusal or error before the stop began removes this run's pre-copy; from then it is kept
         with coldcopy.dropped_if_unused(run, cfg.backup_dir, dest, lambda: p.get('stopping', False)) as made:
             with run.step('pre-copy', dest=dest, throwaway=True) as facts:
-                p['held'] = coldcopy.precopy(run, cfg.home, dest, made)
+                p['held'] = coldcopy.precopy(run, cfg.home, dest, made, facts=facts)
                 facts['files'] = sum(h[0] == 'file' for h in p['held'].values())
             server, rehearsal = p['server'], p['rehearsal']
             old = server['version']
@@ -723,37 +722,37 @@ def _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
                 return _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops)
 
 
-def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
-    """run_switch from the guard step on: a noted signal (stops) refuses before the stop, or stops the run at its
-    next step and puts T3 back."""
-    server, dest, rehearsal, limit = p['server'], p['dest'], p['rehearsal'], rec['limit']
-    old, build = server['version'], (p['archive'], p['sha'])
-    busy = (barrier.hold(run, cfg, server, owner_says_go, say, stopped=lambda: bool(stops.got)) if p['barrier']
-            else None)
-    if busy is not None:  # no pre hook ran, so no post hook does
-        raise barrier.refusal(run, cfg, adapter, busy, say)
-    failed = coldcopy._hooks(run, 'pre-hooks', cfg.pre_hooks, cfg.home)
-    if failed is None and not owner_says_go:
-        failed = barrier.changed(run, cfg, server, p['barrier'], lambda: coldcopy.quiet_now(cfg, old))
-    failed = failed or check_mod.server_changed(cfg, adapter, server)
+def _last_check(cfg, adapter, p):
+    server = p['server']
+    failed = check_mod.server_changed(cfg, adapter, server)
     # Read beside the running T3 only, as check's (fork #180): the server is checked again after the read.
-    failed = (failed or features_changed(cfg, p['binary'], server, p['features'])
+    failed = (failed or _room_gone(cfg, p) or features_changed(cfg, p['binary'], server, p['features'])
               or check_mod.server_changed(cfg, adapter, server) or coldcopy._home_problem(cfg)
               or check_mod.clients_problem(cfg, server, p.get('sshClientsOk'), lambda *_: True))
     if failed is None:  # check asked too, but the wait for quiet may have been long (a VPN address can go)
         ok, http = live.http_answers(server)
         failed = None if ok else f'no HTTP answer, so the new build could not be verified: {http}'
-    if failed is None and not coldcopy._guard_alive(adapter, unit):
-        failed = f'the guard {unit} is not running any more'
-    if failed is None and stops.got:
-        failed = f'stopped by {stops.names()}'
-    failed = failed or _blind(cfg, adapter, server) or coldcopy.open_gap(cfg.home)
-    if failed is not None:
-        again = coldcopy._hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
-        if again:
-            raise RuntimeError(f'{failed}; T3 was not stopped; then a post hook failed: {again}')
-        raise barrier.refusal(run, cfg, adapter, failed, say)
-    say(f'stopping {osadapter.UNIT} (t3 {old}) to switch to {cfg.target_version}')
+    return failed or _blind(cfg, adapter, server)
+
+
+def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
+    """run_switch from the guard step on: a noted signal (stops) refuses before the stop, or stops the run at its
+    next step and puts T3 back."""
+    server, dest, rehearsal, limit = p['server'], p['dest'], p['rehearsal'], rec['limit']
+    old, build = server['version'], (p['archive'], p['sha'])
+    coldcopy.before_stop(
+        run,
+        cfg,
+        adapter,
+        server,
+        p['barrier'],
+        owner_says_go,
+        say,
+        lambda: _last_check(cfg, adapter, p),
+        unit,
+        f'stopping {osadapter.UNIT} (t3 {server["version"]}) to switch to {cfg.target_version}',
+        stopped=lambda: f'stopped by {stops.names()}' if stops.got else None,
+    )
     error, lock, noted, watch = None, None, 0, None
 
     def checkpoint(copied=False):  # between two steps: a noted signal, then the strays the watch met (strays.py)
@@ -763,8 +762,8 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
         # From before the stop until the verify (and any way back) ends: a server a desktop app's SSH launch starts
         # on the home is stopped (strays.py), never left to take the home.
         watch = strays.Watch(cfg.home, adapter.own_unit())
-        p['stopping'] = True  # from here the copy folder is kept, whatever happens (dropped_if_unused)
         with run.step('stopping', **rec, marker=handoff.marker_path(cfg.home)) as facts:
+            p['stopping'] = True  # from the stop attempt on, keep the copy and put T3 back on failure
             adapter.stop()
             coldcopy._wait_stopped(adapter, server['pid'])
             # by the holder: a switch killed before its guard puts T3 back leaves the home owned (#530)
@@ -830,7 +829,11 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
                 facts.update(found)
                 raise RuntimeError(f'verify failed: {"; ".join(found["problems"])}')
             facts.update(found, sha256=p['sha'], result=FINAL['verify'], **handoff.served(cfg.home))
-    except Exception as e:
+    except BaseException as e:
+        if not p.get('stopping'):
+            raise coldcopy.stop_refusal(run, cfg, adapter, e, say, watch)
+        if not isinstance(e, Exception):
+            raise  # the guard puts T3 back
         error, noted = e, len(stops.got)
     finally:
         if lock is not None:
@@ -915,7 +918,8 @@ def _needs_consent(cfg, run, lose_work_since):
 def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
     """The switch's guard (`t3-golive switch-guard`). Both the waiter and timer wait for the kit lock before
     recovery (including for a running back), then act only on the switch run `run_id` if it is the last run
-    and was killed (no end line; a run that ended put T3 back itself, or said loudly why not): it puts T3 back as
+    and was killed (no end line). An ended run may still need its barrier lifted or its unused pause marker
+    removed, never another rollback. For a killed run it puts T3 back as
     _put_back says (W1 at most once: never after a W1 stopped T3; on another boot only with lose_work_since), runs
     the post hooks if the run paused the jobs and no W1 holds them, and ends the run "failed". A W1 it may not run
     without consent leaves everything as it is (no end line). A journal it cannot read fails open: T3 is started if
@@ -928,7 +932,7 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
     did = []
     try:
         ended = journal.ended_run(cfg.state_dir, run_id)
-        if ended and not _left_up(ended):
+        if ended and not _left_up(ended) and not _marker_left(ended):
             return _guard_done(cfg, run_id, [f'nothing to do: run {run_id} ended'], say)
         with journal.lock(cfg.state_dir, 'switch-guard', exclusive=True, wait=True):
             try:
@@ -946,16 +950,21 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                     finally:
                         handoff.close(cfg.home)
                     did.append(f'started {osadapter.UNIT}')
-                did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id))) else []
+                did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id, command='switch'))) else []
                 did += pause.run_post_hooks(cfg.state_dir, cfg.post_hooks,
                                             lambda p: coldcopy._run_command(p, cfg.home, coldcopy.HOOK_TIMEOUT))
-            mine = runs[-1] if runs and runs[-1]['id'] == run_id else None
+            mine = runs[-1] if runs and runs[-1]['id'] == run_id and runs[-1]['command'] == 'switch' else None
             if mine is not None:
                 cfg = _installed_by(cfg, mine['steps'])
             if runs is not None and (mine is None or mine['end'] is not None or mine['settled']):
                 did.append(f'nothing to do: run {run_id} ended, was settled or is not the last run')
-                if any(r['id'] == run_id and _left_up(r) for r in runs):
-                    did.append(barrier.told(barrier.release(cfg, adapter, run_id)) or 'no update barrier was up')
+                if any(r['id'] == run_id and r['command'] == 'switch' and _left_up(r) for r in runs):
+                    got = barrier.release(cfg, adapter, run_id, command='switch')
+                    did.append(barrier.told(got) or 'no update barrier was up')
+                if mine and _marker_left(mine):
+                    with pause.hooks_lock(cfg.state_dir):
+                        if detail := pause.clear_failed_marker(cfg.state_dir, mine):
+                            did.append(detail)
             elif mine is not None and _needs_consent(cfg, mine, lose_work_since):
                 did.append(_needs_consent(cfg, mine, lose_work_since))
             elif mine is not None:
@@ -986,14 +995,22 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                 if w1_holds(steps):
                     did.append(f'no post hook ran: {W1_HOLDS}')
                 elif barrier.needs_lift(mine):
-                    did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id))) else []
+                    got = barrier.release(cfg, adapter, run_id, command='switch')
+                    did += [line] if (line := barrier.told(got)) else []
                 if not w1_holds(steps) and not _resumed(mine):
-                    did.append(coldcopy._hooks(r, 'post-hooks', cfg.post_hooks, cfg.home) or pause.kept(cfg.state_dir)
-                               or 'post hooks ran')
+                    did.append(
+                        coldcopy._hooks(r, 'post-hooks', cfg.post_hooks, cfg.home, coldcopy.pending_cleanup(mine))
+                        or pause.kept(cfg.state_dir)
+                        or 'post hooks ran'
+                    )
                 r._append('end', result='failed', detail=f'stopped half-way; the guard: {"; ".join(did)}'[:500])
     except journal.Busy as e:
         did.append(f'nothing done: {e}')
     return _guard_done(cfg, run_id, did, say)
+
+
+def _marker_left(run):
+    return run['command'] == 'switch' and not w1_holds(run['steps']) and pause.marker_only_failure(run)
 
 
 def _left_up(run):
@@ -1024,7 +1041,7 @@ def _installed_by(cfg, steps):
 
 def _resumed(run):
     steps = {(s['step'], s['phase']) for s in run['steps']}
-    return ('pre-hooks', 'started') not in steps or ('post-hooks', 'done') in steps
+    return not pause.hooks_pending(steps)
 
 
 def _said_to(out):
@@ -1363,8 +1380,8 @@ def _rollout_precheck(cfg, adapter, asked, manual):
 def _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=None, has_migrations=False, reflink=None,
                          rehearsal=None):
     """Upfront free-space check for the whole rollout BEFORE any pre-copy or T3 stop. Accounts for copy, rehearsal
-    (if needed), and switch (copy + runtimes + way back + live migration writes if any), respecting the effective
-    floor/disk reserve on each filesystem. With reflinks a disk needs the larger of the two, never their sum:
+    (if needed), and switch (copy + runtimes + live migration writes if any, then the way back: space.short),
+    respecting the effective floor/disk reserve on each filesystem. A disk needs the larger of the two, never their sum:
     run_rollout removes the rehearsal's folder before the switch's first step, and where that failed, or a killed run
     left one, the switch's own _disk counts the space really free then, before T3 stops. Migration writes: from
     `rehearsal` (the passed one's record), or the starting reserve while one is still to come; _disk asks for its
@@ -1372,63 +1389,39 @@ def _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=None, 
     copy_bytes = coldcopy._plan_total(cfg)
     db_bytes = live.database_bytes(cfg.home) or copy_bytes
     if reflink is None:
-        reflink = coldcopy.supports_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir)
+        reflink = coldcopy.restores_by_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir, existing_copy)
     try:
         keep_bytes = keptruntime.plan_keep(cfg, live_version, coldcopy.floor_bytes(cfg, cfg.state_dir)[0])
     except ValueError as e:
         raise journal.Refused(f'{e}; nothing was changed') from None
-    install_bytes = _tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
+    install_bytes = space.tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
     overhead = coldcopy.reflink_overhead(copy_bytes)
 
-    # Peak 1: during rehearsal (if needed) — optional new rehearsal copy + rehearsal clone/migration/restore.
-    # Peak 2: during switch (after rehearsal scratch is removed) — optional rehearsal copy still on disk + switch copy
-    #         + kept runtime + installed target + live migration writes (if pending migrations).
+    # Peak 1, the rehearsal (if needed): an optional new copy for it, its clone, migration and restore.
+    # Peak 2, the switch (the rehearsal's scratch is gone): that copy still on disk, the switch's copy, the kept
+    # runtime, the installed target, the live migration writes, then the way back.
     copy_cost = overhead if reflink else copy_bytes
     reh_copy_cost = copy_cost if (need_rehearsal and existing_copy is None) else 0
+    writes = (0, 'no migrations')
+    if has_migrations:
+        writes = space.start(db_bytes) if need_rehearsal else space.measured(rehearsal, db_bytes)
+    copies = reh_copy_cost + copy_cost
+    peaks = [([(cfg.backup_dir, copies, f'{"reflink overhead" if reflink else "copies"} {copies // MB} MB'),
+               (cfg.state_dir, keep_bytes, f'kept old runtime {keep_bytes // MB} MB'),
+               (os.path.join(cfg.home, 'runtime'), install_bytes, f'target runtime {install_bytes // MB} MB'),
+               (os.path.join(cfg.home, 'userdata'), *writes)],
+              space.rollback(cfg, copy_bytes, space.old_runtime(cfg, live_version), writes[0])
+              + space.final_pass(cfg, copy_bytes, reflink))]
     if need_rehearsal:
-        reh_work = copy_bytes + 2 * db_bytes
-        backup_peak = max(reh_copy_cost + reh_work, reh_copy_cost + copy_cost)
-        backup_why = f'rehearsal copy + clone + restore {backup_peak // MB} MB'
-    else:
-        backup_peak = copy_cost
-        backup_why = f'switch rollback copy {backup_peak // MB} MB'
-
-    items = [
-        (cfg.backup_dir, backup_peak, backup_why),
-        (cfg.state_dir, keep_bytes, f'kept old runtime {keep_bytes // MB} MB'),
-        (cfg.home, install_bytes, f'target runtime {install_bytes // MB} MB'),
-    ]
-    peaks = [items]
-    if reflink:
-        back = space.way_back(copy_bytes)
-        copies = reh_copy_cost + copy_cost
-        items[0] = (cfg.backup_dir, copies, f'reflink overhead {copies // MB} MB')
-        items.append((cfg.home, back, f'way back {back // MB} MB'))
-        if has_migrations:
-            writes = space.start(db_bytes) if need_rehearsal else space.measured(rehearsal, db_bytes)
-            items.append((cfg.home, *writes))
-        if need_rehearsal:
-            writes, why = space.start(db_bytes)
-            peaks.append([(cfg.backup_dir, reh_copy_cost + overhead + writes, f'rehearsal: {why}')])
-    need = {}
-    for peak in peaks:
-        disks = {}
-        for folder, size, label in peak:
-            path = coldcopy._existing(folder)
-            dev = coldcopy._device(path)
-            if dev not in disks:
-                fl, fl_why = coldcopy.floor_bytes(cfg, path)
-                disks[dev] = [path, fl, fl_why, []]
-            disks[dev][1] += size
-            disks[dev][3].append(label)
-        for dev, disk in disks.items():
-            need[dev] = max(need.get(dev, disk), disk, key=lambda d: d[1])
-    for path, want, fl_why, what in need.values():
-        free = coldcopy._free_bytes(path)
-        if free < want:
-            raise journal.Refused(
-                f'{path}: {free // MB} MB free, needs {want // MB} MB for rollout '
-                f'({", ".join(what)}, {fl_why}); nothing was changed')
+        grow, why = space.start(db_bytes)
+        back = 0 if reflink else space.rollback_bytes(copy_bytes, copy_bytes + grow)
+        peaks.append(([(cfg.backup_dir, copies + grow, f'rehearsal: {why}')],
+                      [(cfg.backup_dir, back, f'its restore {back // MB} MB')]))
+    floors = {}
+    for work, back in peaks:
+        why = space.short(cfg, work, back, reflink, floors)
+        if why is not None:
+            raise journal.Refused(f'for the rollout, {why}; nothing was changed')
 
 
 def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=False, automatic=False):
@@ -1439,11 +1432,20 @@ def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=Fal
     stops before the switch verifies. Holds `<stateDir>/rollout.lock` across all phases."""
     cfg = cfg.with_automatic(automatic)
     with rollout_lock(cfg.state_dir, owner_label=f'rollout {cfg.target_version}'):
+        if cfg.release_base_url and not cfg.target_asked:
+            try:
+                server = live.live_server(cfg.home, adapter.service()['mainPid'])
+            except (osadapter.AdapterError, live.NotLive) as e:
+                raise journal.Refused(str(e)) from e
+            if why := cfg.names_no_move(server['version']):
+                raise journal.Refused(f'{why}; nothing was changed')
         prune.run_prune(cfg, say=say)
         binary, sha, _ = stage_mod.ensure_staged(cfg, cfg.target_version, say=say)
         if web := webfiles.go_live(cfg, adapter, say):
             return {'webFiles': web}
         code, result = check_mod.run_check(cfg, adapter, ssh_clients_ok=ssh_clients_ok)
+        if code == 0 and result.get('moveNeedsTarget'):
+            raise journal.Refused(result['moveNeedsTarget'])
         if code == 0 and result.get('nothing') == 'already-on-target':
             return run_switch(cfg, adapter, owner_says_go=owner_says_go, say=say, ssh_clients_ok=ssh_clients_ok)
         if code != 0 or result.get('nothing'):
@@ -1504,8 +1506,10 @@ def main_rollout(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stde
     if not here:
         unit = f't3-golive-rollout-{coldcopy._stamp().lower()}'
         try:
-            adapter.run_detached(unit, [coldcopy.KIT_BIN, 'rollout', '--here', '--target', cfg.target_version]
+            adapter.run_detached(unit, [coldcopy.KIT_BIN, 'rollout', '--here']
+                                 + (['--target', target] if target is not None else [])
                                  + (['--owner-says-go'] if owner_says_go else [])
+                                 + (['--manual-update'] if cfg.manual_update else [])
                                  + (['--ssh-clients-ok'] if ssh_clients_ok else [])
                                  + (['--automatic'] if automatic else []),
                                  properties=(f'TimeoutStopSec={stop_grace(cfg)}', 'KillMode=mixed'))
@@ -1543,8 +1547,8 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
     """`t3-golive update-request`, which bin/t3-golive-update runs for the fork setting updateCommand (#1656): T3
     hands every in-app update to it (the button, a client's request, automatic updates), so a golive-managed home has
     one install path, the switch. env (what T3 sets): T3CODE_UPDATE_TARGET_VERSION, the build asked for, and
-    T3CODE_UPDATE_ORIGIN, 'manual' (a person: goes now, SSH clients included, as --owner-says-go --ssh-clients-ok)
-    or 'automatic' (waits for golive.quietCommand's quiet point).
+    T3CODE_UPDATE_ORIGIN, 'manual' (SSH clients included) or 'automatic'. Both wait for the barrier. Only on
+    a confirmed older build does manual go now and automatic wait for golive.quietCommand's quiet point.
 
     When golive.releaseBaseUrl is set, any newer exact version T3 asks for is accepted: if already staged and
     rehearsed, it starts `t3-golive switch` detached; otherwise it starts `t3-golive rollout` detached (which stages
@@ -1568,11 +1572,16 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
         return refuse(f'T3CODE_UPDATE_TARGET_VERSION is {asked!r}, not an exact version')
     target_cfg = cfg.with_target(asked)
     manual = origin == 'manual'
-    with_barrier = _has_barrier(target_cfg, adapter)
+    try:
+        server = live.live_server(cfg.home, adapter.service()['mainPid'])
+        with_barrier = barrier.there(target_cfg, server)
+    except (journal.Refused, osadapter.AdapterError, live.NotLive) as e:
+        return refuse(str(e))
     if not manual and target_cfg.quiet_command is None and not with_barrier:
         return refuse('automatic updates wait for a quiet point, and the machine file has no golive.quietCommand')
-    # The barrier pauses every run within minutes, so a press needs no going over busy ones; an older T3 has none.
-    go = manual and not with_barrier
+    # The worker may find a different build under its lock. Forward the origin, never an operator override.
+    target_cfg.manual_update = manual
+    go = False
     locks = _active_locks(target_cfg.state_dir)
     if locks is not None:
         if manual:
@@ -1588,11 +1597,7 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
             gone_back = None
         if gone_back is not None:
             return refuse(gone_back)
-    try:
-        server = live.live_server(cfg.home, adapter.service()['mainPid'])
-    except (osadapter.AdapterError, live.NotLive):  # the checks below say why
-        server = None
-    web = webfiles.already_live(cfg.home, server, asked) if server is not None else None
+    web = webfiles.already_live(cfg.home, server, asked)
     if web is not None:
         return refuse(f'the web files of t3 {web} are live here already: web files only, no restart')
     # Fast path: if already staged and either rehearsed or migrations are identical, launch switch directly.
@@ -1600,9 +1605,8 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
         binary, sha = live.staged_build(target_cfg.stage_dir, asked)
     except live.NotLive:
         binary, sha = None, None
-    if sha is not None and webfiles.fits(target_cfg, adapter, asked) is not None:
-        print(f'golive: t3 {asked}: web files only, no restart', file=out)  # the rollout below does it
-    elif sha is not None:
+    web_only = sha is not None and webfiles.fits(target_cfg, adapter, asked) is not None
+    if sha is not None and not web_only:
         code, result = check_mod.run_check(target_cfg, adapter, ssh_clients_ok=manual)
         if result.get('nothing') == 'already-on-target':
             return refuse(f't3 {asked} already runs here')
@@ -1624,7 +1628,7 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
         if can_switch:
             return main_switch(target_cfg, adapter, False, go, out, err, ssh_clients_ok=manual,
                                target=(asked if asked != cfg.target_version else None), automatic=not manual)
-    elif not target_cfg.release_base_url:
+    elif sha is None and not target_cfg.release_base_url:
         code, result = check_mod.run_check(target_cfg, adapter, ssh_clients_ok=manual)
         if result.get('nothing') == 'already-on-target':
             return refuse(f't3 {asked} already runs here')
@@ -1633,16 +1637,11 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
     _, why = _rollout_precheck(target_cfg, adapter, asked, manual)
     if why is not None:
         return refuse(why)
-    return main_rollout(target_cfg, adapter, False, go, out, err, ssh_clients_ok=manual, target=asked,
+    code = main_rollout(target_cfg, adapter, False, go, out, out, ssh_clients_ok=manual, target=asked,
                         automatic=not manual)
-
-
-def _has_barrier(cfg, adapter):
-    """Whether the live T3 has the update barrier; False when that cannot be told (the run then says why)."""
-    try:
-        return barrier.there(cfg, live.live_server(cfg.home, adapter.service()['mainPid']))
-    except (journal.Refused, osadapter.AdapterError, live.NotLive):
-        return False
+    if code == 0 and web_only:
+        print(f'golive: t3 {asked}: web files only, no restart', file=out)
+    return code
 
 
 FOLLOW_LATER = 75  # EX_TEMPFAIL: a run is going or was just started; ask again on the next wake
@@ -1663,16 +1662,11 @@ def _went_back(runs, version):
 RUNTIME_STAMP = webfiles.RUNTIME_STAMP  # written into every release by .github/scripts/fork-contracts-stamp.cjs
 
 
-def _runs_the_same(cfg, running, version):
-    """Whether release `version` runs the same code as what is live: the stamp file in the web folder in use (the
-    running build's own, or that of a web-only release, which has the running build's server) is the file the
-    release's SHA256SUMS lists. False for no stamp, an unreadable one or any doubt."""
-    path = os.path.join(webfiles.client(cfg.home, running), RUNTIME_STAMP)
+def _runs_the_same(cfg, stamp, version):
+    """Whether the live client's runtime stamp matches the file listed in the release's SHA256SUMS."""
+    if not stamp or not re.fullmatch(rb'[0-9a-f]{64}\n', stamp):
+        return False
     try:
-        with open(path, 'rb') as f:
-            stamp = f.read(1024)
-        if not re.fullmatch(rb'[0-9a-f]{64}\n', stamp):
-            return False
         sums = stage_mod._download_bytes(stage_mod.asset_url(cfg.release_base_url, version, 'SHA256SUMS'),
                                          stage_mod.MAX_SUMS_BYTES)
         listed = stage_mod._parse_sums(sums.decode('utf-8'))
@@ -1716,14 +1710,14 @@ def follow(cfg, adapter, tag, out=sys.stdout, err=sys.stderr):
         running = None
     if running is not None and live.compare_versions(running['version'], version) >= 0:
         return say(0, f't3 {running["version"]} runs here: {version} or newer is live')
-    web = webfiles.already_live(cfg.home, running, version) if running is not None else None
-    if web is not None:
+    web, stamp = webfiles.verified_client(cfg.home, running) if running is not None else (None, None)
+    if web is not None and live.compare_versions(web, version) >= 0:
         return say(0, f'the web files of t3 {web} are live beside the server t3 {running["version"]}: web files only, '
                       'no restart')
     gone_back = _went_back(runs, version)
     if gone_back is not None:
         return say(1, gone_back)
-    if running is not None and _runs_the_same(cfg, running, version):
+    if running is not None and _runs_the_same(cfg, stamp, version):
         return say(0, f't3 {version} runs the same code as t3 {running["version"]}, which runs here: skipped, no restart')
     asked = {'T3CODE_UPDATE_TARGET_VERSION': version, 'T3CODE_UPDATE_ORIGIN': 'automatic'}
     if update_request(cfg, adapter, asked, out, err) != 0:
@@ -1745,6 +1739,7 @@ def main_switch(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stder
             adapter.run_detached(unit, [coldcopy.KIT_BIN, 'switch', '--here']
                                  + (['--target', target] if target is not None else [])
                                  + (['--owner-says-go'] if owner_says_go else [])
+                                 + (['--manual-update'] if cfg.manual_update else [])
                                  + (['--ssh-clients-ok'] if ssh_clients_ok else [])
                                  + (['--automatic'] if automatic else []),
                                  properties=(f'TimeoutStopSec={stop_grace(cfg)}', 'KillMode=mixed'))

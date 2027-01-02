@@ -17,6 +17,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -29,6 +30,7 @@ import * as ThreadManagement from "../../orchestration-v2/ThreadManagementServic
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as ProcessRunner from "../../processRunner.ts";
 import * as PullRequestService from "../../pullRequest/PullRequestService.ts";
+import * as SlotGate from "../../slots/SlotGate.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { WAIT_STORE_FILE } from "../../waits/WaitStore.ts";
 import * as HeadLedger from "../budgets/headLedger.ts";
@@ -54,7 +56,16 @@ interface Comment {
 
 /** What the threads were sent, and which are archived; a test changes it between ticks. */
 interface Threads {
-  readonly sent: Array<{ readonly threadId: string; readonly messageId: string }>;
+  readonly sent: Array<{
+    readonly threadId: string;
+    readonly messageId: string;
+    readonly text: string;
+  }>;
+  /** Child `c` runs in the linked environment `mac`. */
+  linked: boolean;
+  /** No agent slot is free, and the places in the slot gate's line. */
+  slotsFull: boolean;
+  line: ReadonlyArray<string>;
   readonly archived: Set<string>;
   /** The task's result was taken: the judge gives nothing more. */
   delivered: boolean;
@@ -84,9 +95,14 @@ interface Threads {
   }>;
   /** Override run status per thread (`running` exercises ended-only selection). */
   readonly runStatus: Map<string, string>;
+  /** Runs of `runs` that were cancelled while queued: they never started. */
+  readonly neverStarted: Set<string>;
 }
 const threadsState = (): Threads => ({
   sent: [],
+  linked: false,
+  slotsFull: false,
+  line: [],
   archived: new Set(),
   delivered: false,
   runs: new Map(),
@@ -100,6 +116,7 @@ const threadsState = (): Threads => ({
   liveSessions: new Map(),
   extraTasks: [],
   runStatus: new Map(),
+  neverStarted: new Set(),
 });
 
 /**
@@ -118,12 +135,18 @@ const world = (
           {
             id: "t",
             parent: P,
-            child: C,
+            child: state.linked ? null : C,
+            ...(state.linked
+              ? {
+                  remote: { environmentId: "mac", threadId: C, runId: "c-r1" },
+                  endedAt: Date.parse("2026-12-22T01:00:00.000Z"),
+                }
+              : {}),
             status: "completed",
             get delivery() {
               return state.delivered ? "delivered" : "pending";
             },
-            result: false,
+            result: state.linked,
             prompt: null,
           },
           ...state.extraTasks.map((entry) => ({
@@ -162,9 +185,10 @@ const world = (
               .map((entry) => [entry.messageId, entry]),
           ),
         )) as never,
-      sendToThread: ((input: { threadId: ThreadId; messageId: string }) =>
+      sendToThread: ((input: { threadId: ThreadId; messageId: string; text: string }) =>
         Effect.sync(() => {
-          state.sent.push({ threadId: input.threadId, messageId: input.messageId });
+          const { threadId, messageId, text } = input;
+          state.sent.push({ threadId, messageId, text });
           return {};
         })) as never,
       getThreadRecords: ((threadId: ThreadId, fields: ReadonlyArray<string>) =>
@@ -172,12 +196,36 @@ const world = (
           if (fields.includes("providerThreads") && !fields.includes("providerSessions")) {
             state.providerThreadReads.push(threadId);
           }
+          // The parent's tasks whose result is still out.
+          if (fields.includes("subagents")) {
+            const task = (id: string, child: ThreadId, linked: boolean, delivery: string) => ({
+              id,
+              origin: "app_owned",
+              status: "completed",
+              childThreadId: linked ? null : child,
+              ...(linked ? { remoteChild: { environmentId: "mac", threadId: child } } : {}),
+              completedAt: DateTime.makeUnsafe("2026-12-22T01:00:00.000Z"),
+              completionDelivery: { state: delivery },
+            });
+            return {
+              subagents: [
+                ...(state.delivered ? [] : [task("t", C, state.linked, "pending")]),
+                ...state.extraTasks
+                  .filter((entry) => entry.delivery === "pending")
+                  .map((entry) => task(entry.id, entry.child, false, entry.delivery)),
+              ],
+            };
+          }
           return fields.includes("messages")
             ? { messages: [{ text: state.report }] }
             : fields.includes("providerThreads")
               ? {
                   providerThreads: state.providerThreads.get(threadId) ?? [],
-                  ...(fields.includes("providerSessions") ? { providerSessions: [] } : {}),
+                  ...(fields.includes("providerSessions")
+                    ? {
+                        providerSessions: [...state.liveSessions.keys()].map((id) => ({ id })),
+                      }
+                    : {}),
                 }
               : fields.includes("turnItems")
                 ? {
@@ -199,13 +247,16 @@ const world = (
                     runs: [`${threadId}-r1`, ...(state.runs.get(threadId) ?? [])].map(
                       (id, idx, all) => ({
                         id,
-                        status:
-                          idx === all.length - 1
+                        status: state.neverStarted.has(id)
+                          ? "cancelled"
+                          : idx === all.findLastIndex((other) => !state.neverStarted.has(other))
                             ? (state.runStatus.get(threadId) ?? "completed")
                             : "completed",
-                        startedAt: DateTime.makeUnsafe("2026-12-22T00:30:00.000Z"),
+                        startedAt: state.neverStarted.has(id)
+                          ? null
+                          : DateTime.makeUnsafe("2026-12-22T00:30:00.000Z"),
                         completedAt:
-                          idx === all.length - 1 && state.runStatus.get(threadId) === "running"
+                          !state.neverStarted.has(id) && state.runStatus.get(threadId) === "running"
                             ? null
                             : DateTime.makeUnsafe("2026-12-22T01:00:00.000Z"),
                         delegatedTaskId: threadId === C ? "t" : null,
@@ -303,7 +354,23 @@ const world = (
           : Effect.succeed(value === true);
       },
     }),
-    Layer.mock(PeerLinks.PeerLinks)({}),
+    Layer.mock(PeerLinks.PeerLinks)({
+      list: Effect.succeed([
+        { environmentId: "mac", label: "Mac", status: "reachable", lastReachedAt: null },
+      ]) as never,
+    }),
+    Layer.mock(SlotGate.SlotGate)({
+      acquire: () =>
+        Effect.sync((): SlotGate.SlotAcquire =>
+          state.slotsFull
+            ? { type: "refuse", message: "full", refusal: { type: "unread", problem: "timeout" } }
+            : { type: "allow", token: null },
+        ),
+      started: () => Effect.void,
+      release: () => Effect.void,
+      leave: () => Effect.void,
+      line: Effect.sync(() => state.line),
+    }),
     Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({
       getByCommandId: () => Effect.succeedNone,
     }),
@@ -323,6 +390,7 @@ const files = Effect.gen(function* () {
     waits: path.join(stateDir, WAIT_STORE_FILE),
     ledger: path.join(stateDir, Supervisor.LEDGER_FILE),
     alerts: path.join(stateDir, Supervisor.ALERTS_FILE),
+    heartbeat: path.join(stateDir, Supervisor.HEARTBEAT_FILE),
     steps: path.join(stateDir, NEEDS_YOU_STEPS_FILE),
     reportCheck: path.join(stateDir, Supervisor.REPORT_CHECK_FILE),
     read: readDryRun(dryRun).pipe(Effect.map((run) => run!)),
@@ -357,6 +425,46 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
       assert.deepStrictEqual((yield* read).silence, silence);
       assert.deepStrictEqual(rows(yield* read), [{ key: REPORT, ticks: 2, wouldSend: true }]);
     }).pipe(Effect.provide(world(new Set()))),
+  );
+
+  it.effect("leaves an unchanged file alone, but not a missing, changed or earlier one", () =>
+    Effect.gen(function* () {
+      const { fs, dryRun, ledger, alerts, heartbeat } = yield* files;
+      const inodes = Effect.forEach([ledger, alerts, dryRun, heartbeat], (file) =>
+        fs.stat(file).pipe(Effect.map((info) => Option.getOrThrow(info.ino))),
+      );
+      const supervisor = yield* Supervisor.make();
+      yield* supervisor.tick();
+      const first = yield* inodes;
+      const texts = yield* Effect.forEach([ledger, alerts], (file) => fs.readFileString(file));
+      yield* TestClock.adjust("1 minute");
+      yield* supervisor.tick();
+      const second = yield* inodes;
+      assert.deepStrictEqual(second.slice(0, 2), first.slice(0, 2));
+      // The two files whose time says the supervisor lives are written at every tick.
+      assert.notStrictEqual(second[2], first[2]);
+      assert.notStrictEqual(second[3], first[3]);
+      assert.include(yield* fs.readFileString(heartbeat), "1970-01-01T00:01:00.000Z");
+
+      // The log archive's alarm reaches the owner from the server, without a collector.
+      const queue = `${(yield* ServerConfig).logsDir}/.archive-v1`;
+      yield* fs.makeDirectory(queue, { recursive: true });
+      yield* fs.writeFileString(`${queue}/trace.uncollected`, "");
+      yield* supervisor.tick();
+      assert.include(yield* fs.readFileString(alerts), "log_archive:trace:uncollected:");
+      yield* fs.remove(queue, { recursive: true });
+
+      yield* fs.remove(alerts);
+      yield* fs.writeFileString(ledger, "");
+      yield* supervisor.tick();
+      assert.deepStrictEqual(
+        yield* Effect.forEach([ledger, alerts], (file) => fs.readFileString(file)),
+        texts,
+      );
+      const third = yield* inodes;
+      yield* (yield* Supervisor.make()).tick();
+      assert.notStrictEqual((yield* inodes)[1], third[1]);
+    }).pipe(Effect.provide(world(new Set(), undefined, { ...threadsState(), delivered: true }))),
   );
 
   it.effect("names what it cannot read, and gives no row from it", () => {
@@ -554,6 +662,7 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
             threadId: C,
             step: "Supervisor: Run c-r1 completed with a stored final message.",
             why: "report_undelivered thread:c; told p, and it is still so.",
+            ask: null,
             now: 0,
             newId: "step_old",
           });
@@ -589,6 +698,146 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
     },
   );
 
+  const children = [
+    { where: "a child here", linked: false },
+    { where: "a linked child", linked: true },
+  ];
+
+  it.effect.each(children)(
+    "$where: a result in line for an agent slot is on its way, not lost",
+    ({ linked }) => {
+      const state = threadsState();
+      state.linked = linked;
+      state.slotsFull = true;
+      state.line = ["continuation:result:p:cmd-1"];
+      return Effect.gen(function* () {
+        const { read, ledger, fs } = yield* files;
+        const supervisor = yield* Supervisor.make();
+        for (let i = 0; i < 3; i += 1) yield* supervisor.tick();
+        const waits = (yield* read).rows.map(({ key, wouldSend, held }) => ({
+          key,
+          wouldSend,
+          held,
+        }));
+        assert.deepStrictEqual(waits, [
+          { key: REPORT, wouldSend: false, held: "p gets its results once an agent slot is free" },
+        ]);
+        assert.deepStrictEqual(JSON.parse(yield* fs.readFileString(ledger)).entries, []);
+        // Another thread's result in line says nothing about this one: it left the line undelivered.
+        state.line = ["continuation:result:p2:cmd-1"];
+        state.slotsFull = false;
+        yield* supervisor.tick();
+        assert.strictEqual(state.sent.length, 1);
+        // Lost: told once, also after a restart.
+        yield* supervisor.tick();
+        const again = yield* Supervisor.make();
+        yield* again.tick();
+        yield* again.tick();
+        assert.strictEqual(state.sent.length, 1);
+        assert.strictEqual(state.sent[0]!.text.includes("environmentId mac"), linked);
+      }).pipe(Effect.provide(world(new Set(), undefined, state)));
+    },
+  );
+
+  it.effect.each(children)(
+    "$where: an alarm that waited for a slot never goes into the turn that reads the result",
+    ({ linked }) => {
+      const state = threadsState();
+      state.linked = linked;
+      state.slotsFull = true;
+      return Effect.gen(function* () {
+        const { read, ledger, fs } = yield* files;
+        const supervisor = yield* Supervisor.make();
+        const states = Effect.map(fs.readFileString(ledger), (text) =>
+          JSON.parse(text).entries.map((entry: { state: string }) => entry.state),
+        );
+        yield* supervisor.tick();
+        yield* supervisor.tick();
+        assert.deepStrictEqual(yield* states, ["sending"]);
+        // The result's own message starts the parent's turn. A running thread needs no slot.
+        state.slotsFull = false;
+        state.runs.set(P, ["p-r2"]);
+        state.runStatus.set(P, "running");
+        yield* supervisor.tick();
+        assert.deepStrictEqual(state.sent, []);
+        state.delivered = true;
+        state.runStatus.delete(P);
+        yield* supervisor.tick();
+        assert.deepStrictEqual(rows(yield* read), []);
+        assert.deepStrictEqual(state.sent, []);
+        // That turn dropped it unread: nobody was told before, so now it is, once.
+        state.delivered = false;
+        for (let i = 0; i < 3; i += 1) yield* supervisor.tick();
+        assert.strictEqual(state.sent.length, 1);
+      }).pipe(Effect.provide(world(new Set(), undefined, state)));
+    },
+  );
+
+  it.effect.each(children)(
+    "$where: an alarm in the queue is over once its result was taken",
+    ({ linked }) => {
+      const state = threadsState();
+      state.linked = linked;
+      return Effect.gen(function* () {
+        const supervisor = yield* Supervisor.make();
+        yield* supervisor.tick();
+        yield* supervisor.tick();
+        const id = state.sent[0]!.messageId;
+        assert.isFalse(yield* supervisor.queuedOver(P, id));
+        assert.isFalse(yield* supervisor.queuedOver(P, "someone-else"));
+        // The parent read the child, and no tick has seen it yet; also right after a restart.
+        state.readByParent = true;
+        assert.isTrue(yield* supervisor.queuedOver(P, id));
+        assert.isTrue(yield* (yield* Supervisor.make()).queuedOver(P, id));
+        state.readByParent = false;
+        assert.isFalse(yield* supervisor.queuedOver(P, id));
+        state.delivered = true;
+        assert.isTrue(yield* supervisor.queuedOver(P, id));
+      }).pipe(Effect.provide(world(new Set(), undefined, state)));
+    },
+  );
+
+  it.effect(
+    "alarms due for one thread at once are one message, found again after a restart",
+    () => {
+      const state = threadsState();
+      const other = ThreadId.make("c2");
+      state.extraTasks.push({
+        id: "t2",
+        parent: P,
+        child: other,
+        status: "completed",
+        delivery: "pending",
+      });
+      return Effect.gen(function* () {
+        const { fs, ledger } = yield* files;
+        const supervisor = yield* Supervisor.make();
+        yield* supervisor.tick();
+        yield* supervisor.tick();
+        assert.strictEqual(state.sent.length, 1);
+        const [{ messageId, text }] = state.sent as [(typeof state.sent)[number]];
+        assert.include(text, "thread:c)");
+        assert.include(text, "thread:c2)");
+        // Stopped between the send and the ledger's next write: the same message, not two more.
+        const stored = JSON.parse(yield* fs.readFileString(ledger));
+        for (const entry of stored.entries) {
+          entry.state = "sending";
+          delete entry.seenRun;
+        }
+        yield* fs.writeFileString(ledger, JSON.stringify(stored));
+        const again = yield* Supervisor.make();
+        yield* again.tick();
+        yield* again.tick();
+        assert.strictEqual(state.sent.length, 1);
+        // One of the two was taken: the message still tells the other.
+        state.extraTasks.length = 0;
+        assert.isFalse(yield* again.queuedOver(P, messageId));
+        state.delivered = true;
+        assert.isTrue(yield* again.queuedOver(P, messageId));
+      }).pipe(Effect.provide(world(new Set(), undefined, state)));
+    },
+  );
+
   it.effect(
     "a parent that read the child's result with t3_thread_read holds its receipt: the alarm goes",
     () => {
@@ -613,6 +862,7 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
     () => {
       const state = threadsState();
       const reading = Layer.succeed(PromptIndex.PromptIndexService, {
+        localPage: Effect.die("not read"),
         reader: {
           here: "here" as never,
           read: Effect.die("not read"),
@@ -659,6 +909,7 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
         ],
       };
       const reading = Layer.succeed(PromptIndex.PromptIndexService, {
+        localPage: Effect.die("not read"),
         reader: {
           here: "here" as never,
           read: Effect.die("not read"),
@@ -800,6 +1051,38 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
         assert.isDefined(unreadable);
         assert.include(unreadable!.evidence, "Not confirmed:");
       }).pipe(Effect.provide(holdWorld));
+    },
+  );
+
+  it.effect(
+    "reads the session of the run that works when a newer queued run was cancelled (#3170)",
+    () => {
+      const state = threadsState();
+      state.runs.set(C, ["c-r2", "c-r3"]);
+      state.neverStarted.add("c-r3");
+      state.runStatus.set(C, "running");
+      // Switched provider: the old session is gone, the run works on the new one.
+      state.providerThreads.set(C, [
+        { appThreadId: C, providerSessionId: "sess-old" },
+        { appThreadId: C, providerSessionId: "sess-new" },
+      ]);
+      state.liveSessions.set("sess-old", false);
+      state.liveSessions.set("sess-new", true);
+      return Effect.gen(function* () {
+        const { read } = yield* files;
+        const supervisor = yield* Supervisor.make();
+        const dead = read.pipe(
+          Effect.map((run) =>
+            run.rows.filter((row) => row.kind === "child_dead").map((row) => row.evidence),
+          ),
+        );
+        yield* supervisor.tick();
+        assert.deepStrictEqual(yield* dead, []);
+
+        state.liveSessions.set("sess-new", false);
+        yield* supervisor.tick();
+        assert.deepStrictEqual(yield* dead, ["Run c-r2 is open but has no provider session."]);
+      }).pipe(Effect.provide(world(new Set(), undefined, state)));
     },
   );
 

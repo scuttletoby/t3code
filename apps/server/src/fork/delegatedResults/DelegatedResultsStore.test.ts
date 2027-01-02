@@ -284,6 +284,7 @@ it.layer(layer)("DelegatedResultsStore", (it) => {
           status: "completed",
           delivery: "delivered",
           result: true,
+          endedAt: Date.parse(RECENT),
           prompt: null,
         },
       );

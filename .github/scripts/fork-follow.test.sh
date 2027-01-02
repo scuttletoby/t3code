@@ -68,6 +68,10 @@ case "$method $path" in
   "GET repos/me/t3code/actions/runs/"*"/attempts/"*"/jobs?"*)
     [[ "$path" == *"/runs/77/attempts/2/jobs?"* ]] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
     body="$(cat "$api/jobs.json")" ;;
+  "GET repos/me/t3code/contents/apps/web/src/components/settings/settingsSearch.ts?ref="*)
+    body="$(jq -n --arg text '{id: "new-choice", to: "/settings/general"}, {id: "known", to: "/settings/general"}' '{content: ($text | @base64)}')" ;;
+  "GET repos/me/t3code/contents/apps/web/src/components/settings/fork/subjects/rows.json?ref="*)
+    body="$(jq -n --arg text '{"general":{"look":["known"]}}' '{content: ($text | @base64)}')" ;;
   "GET repos/me/t3code/contents/.github/workflows?ref="*) body="$(cat "$api/files.json")" ;;
   "GET repos/me/t3code/environments/fork-push")
     [[ -f "$api/environment.json" ]] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
@@ -223,8 +227,8 @@ new_fork v0.1.9
 plan
 check "plan: a conflict names the stopped patch and its file and aborts the rebase" \
   eval 'has "fork: edit u3" "$root/report.md" && has "u3.txt" "$root/report.md" && [[ ! -d "$root/work/.git/rebase-merge" ]]'
-check "plan: the conflict advice says to start the follow workflow once after the manual push" \
-  has "gh workflow run fork-follow.yml" "$root/report.md"
+check "plan: the conflict advice explains the automatic start and manual retry" \
+  eval 'has "the merge starts the landing" "$root/report.md" && has "gh workflow run fork-follow.yml" "$root/report.md"'
 check "plan: a conflict report quotes git's own words" \
   eval 'has "What git said:" "$root/report.md" && has "CONFLICT (" "$root/report.md"'
 check "plan: a conflict still names the upstream tag and commit, and leaves saying it is kept to the push" \
@@ -1495,6 +1499,36 @@ not_planned() { [[ -z "$(out action)" && "$(series)" == "$main_was" && "$(series
 note_state() { main_was="$(series)" prepared_was="$(series prepared)"; }
 subjects() { git -C "$root/work" log --reverse --format=%s "v0.1.10..$1" | paste -sd, -; }
 
+# Reproduce the guard's shallow checkout of the push, even after another approval merged.
+push_inputs() {
+  rm -rf "$root/guard"
+  : > "$root/inputs"
+  (git init -q "$root/guard" && cd "$root/guard" && git remote add origin "file://$root/gh/me/t3code.git" \
+    && git fetch -q --depth=1 origin "$2" && git checkout -q --detach FETCH_HEAD \
+    && BEFORE="$1" GITHUB_OUTPUT="$root/inputs" bash "$dir/fork-follow-approval.sh") > "$root/out" 2>&1
+}
+prepared_series
+note_state
+line="$prepared_was $main_was branch=prepared"
+gain "fork: approve" 'echo "$line first" > .github/fork-follow-approved.txt'
+first="$(series)"
+gain "fork: approve another" 'echo "$(git rev-parse v0.1.10) $first branch=other" >> .github/fork-follow-approved.txt'
+second="$(series)"
+check "push: an earlier queued push selects its own head and named branch" \
+  eval 'push_inputs "$main_was" "$first" && [[ "$(cat "$root/inputs")" == "$(printf "series_ref=prepared\nseries_sha=%s" "$prepared_was")" ]]'
+check "push: a second approval selects only the new entry" \
+  eval 'push_inputs "$first" "$second" && [[ "$(cat "$root/inputs")" == "$(printf "series_ref=other\nseries_sha=%s" "$(git -C "$root/work" rev-parse v0.1.10)")" ]]'
+check "push: two new approvals in one push require a choice" \
+  eval '! push_inputs "$main_was" "$second" && [[ ! -s "$root/inputs" ]]'
+gain "fork: edit note and withdraw the other" 'printf "# edit\n%s changed note\n" "${line% branch=*}" > .github/fork-follow-approved.txt'
+check "push: comments, edited notes and removal dispatch nothing" \
+  eval 'push_inputs "$second" "$(series)" && [[ ! -s "$root/inputs" ]]'
+check "push: an approval withdrawn while waiting dispatches nothing" \
+  eval 'push_inputs "$first" "$second" && [[ ! -s "$root/inputs" ]]'
+gain "fork: old head" 'echo "$first $main_was branch=gone" >> .github/fork-follow-approved.txt'
+check "push: an already landed head needs no branch and dispatches nothing" \
+  eval 'push_inputs "$(git -C "$root/work" rev-parse main^)" "$(series)" && [[ ! -s "$root/inputs" ]]'
+
 prepared_series
 note_state
 plan
@@ -1505,6 +1539,11 @@ land
 check "land: the prepared branch is the candidate, as it is (plus main's approval), to release before main moves to it" \
   eval 'action_is rebase && taken && [[ "$(out previous_head)" == "$main_was" && "$(out base_tag)" == v0.1.10 \
     && "$(out previous_tag)" == v0.1.9 && "$(out series_ref)" == prepared && "$(series)" == "$main_was" ]]'
+check "push: an exact-head approval finds its only branch" \
+  eval 'push_inputs "$(git -C "$root/work" rev-parse main^)" "$(series)" && grep -qx "series_ref=prepared" "$root/inputs" && grep -qx "series_sha=$prepared_was" "$root/inputs"'
+work git push -q origin prepared:refs/heads/another
+check "push: an exact-head approval with two matching branches requires a choice" \
+  eval '! push_inputs "$(git -C "$root/work" rev-parse main^)" "$(series)" && [[ ! -s "$root/inputs" ]]'
 check "land: the series is checked out again, so the steps with the token run its scripts" eval '[[ "$(work_head)" == "$main_was" ]]'
 # A run that stopped after the release: the tag alone is no proof of a test, so it never skips one.
 fork_tag v0.1.10-fork.1 "$(out candidate)"
@@ -2041,6 +2080,12 @@ for end in abandoned failure; do
   check "report: a release that published though a macOS job got no runner (result $end), and main moved -> no failure" \
     eval '! failed_run && has "moved to" "$root/summary.md" && has "v0.1.10-fork.2 \*\*published\*\*" "$root/summary.md"'
 done
+echo true > "$root/api/has_issues"
+report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=success ADVANCE_RESULT=success \
+  BASE_TAG=v0.1.10 PREVIOUS_HEAD="$prev" CANDIDATE="$cand"
+check "report: a new setting gets one follow-up issue without failing the release" \
+  eval '! failed_run && has "issue create.*Give new settings a subject" "$root/api/calls" && has "general#new-choice" "$root/summary.md" && hasnt "general#known" "$root/summary.md"'
+echo false > "$root/api/has_issues"
 report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=abandoned LANDED_RESULT=success RELEASE_PUBLISHED=false ADVANCE_RESULT=skipped \
   BASE_TAG=v0.1.10 PREVIOUS_HEAD="$prev" CANDIDATE="$(git -C "$root/work" rev-parse HEAD~1)"
 check "report: an abandoned release that published nothing fails the run" eval 'failed_run && has "none published" "$root/summary.md"'
@@ -2165,10 +2210,18 @@ advance_head="$(sed -n "/^  advance:$/,/^    steps:$/p" "$workflow")"
 attempt_check="needs.guard.outputs.attempt == github.run_attempt"
 check "workflow: the plan (the first job with the token) waits for the guard; advance waits for the guard and the plan" \
   eval 'grep -qx "    needs: \[guard\]" <<< "$plan_head" && grep -qx "    needs: \[guard, plan, landed\]" <<< "$advance_head"'
-# Round 3: the plan's only job-level condition is this attempt's guard, with the implied success():
+check "workflow: main approval pushes join scheduled and manual runs in the same queue" \
+  eval '[[ "$(sed -n "/^  push:$/,/^  schedule:$/p" "$workflow")" == "$(printf "  push:\n    branches: [main]\n    paths: [.github/fork-follow-approved.txt]\n  schedule:")" ]] && grep -qx "  workflow_dispatch:" "$workflow" && grep -qx "  group: fork-follow" "$workflow" && grep -qx "  cancel-in-progress: false" "$workflow" && grep -qx "  queue: max" "$workflow"'
+dispatch="$(sed -n '/^  dispatch:$/,/^  plan:$/p' "$workflow")"
+dispatch_if="github.event_name == 'push' && needs.guard.outputs.series_sha != '' && needs.guard.outputs.series_ref != ''"
+dispatch_run='gh workflow run fork-follow.yml --repo "$GITHUB_REPOSITORY" --ref main -f series_ref="$SERIES_REF" -f series_sha="$SERIES_SHA"'
+check "workflow: only a push with both inputs dispatches the manual landing" \
+  eval 'grep -qxF "    if: $dispatch_if" <<< "$dispatch" && grep -qxF "        run: $dispatch_run" <<< "$dispatch"'
+# Only non-push events reach the plan, after this attempt's guard with the implied success():
 # always(), !cancelled() or failure() there would let it run after the guard refused.
+plan_if="github.event_name != 'push' && $attempt_check"
 check "workflow: the plan runs only after a guard that passed in this attempt (no always/cancelled/failure)" \
-  eval '[[ "$(grep -c "^    if:" <<< "$plan_head")" == 1 ]] && grep -qxF "    if: $attempt_check" <<< "$plan_head" && ! grep -qE "always\(\)|cancelled\(\)|failure\(\)" <<< "$plan_head"'
+  eval '[[ "$(grep -c "^    if:" <<< "$plan_head")" == 1 ]] && grep -qxF "    if: $plan_if" <<< "$plan_head" && ! grep -qE "always\(\)|cancelled\(\)|failure\(\)" <<< "$plan_head"'
 check "workflow: advance needs the plan's success and this attempt's guard" \
   eval 'grep -qF "needs.plan.result == '"'"'success'"'"'" <<< "$advance_head" && grep -qF "$attempt_check" <<< "$advance_head" && ! grep -qE "always\(\)|failure\(\)" <<< "$advance_head"'
 check "workflow: the guard's attempt output is set only by a step after the guard script" \
@@ -2204,8 +2257,8 @@ check "workflow: no job uses actions/checkout; five plain-git checkouts, none wi
   eval '! grep -q "actions/checkout@" "$workflow" && [[ $(grep -c "^          git init -q$" "$workflow") == 5 ]]'
 check "workflow: every action is pinned by commit" \
   eval '[[ -z "$(grep -E "^\s*-?\s*uses: [^.][^@]*@" "$workflow" | grep -vE "@[0-9a-f]{40}( |$)")" ]]'
-check "workflow: the report runs on every run (also action none), in this repository only" \
-  eval 'grep -q "^    if: github.repository_id == .1455037189. && always()$" <<< "$(sed -n "/^  report:/,\$p" "$workflow")"'
+check "workflow: the report runs on every non-push run (also action none), in this repository only" \
+  eval 'grep -q "^    if: github.repository_id == .1455037189. && github.event_name != .push. && always()$" <<< "$(sed -n "/^  report:/,\$p" "$workflow")"'
 check "workflow: upstream workflows are swept after each push" \
   eval '[[ $(grep -c "fork-workflows.sh" "$workflow") -ge 3 ]]'
 

@@ -104,7 +104,8 @@ class Scorecard(unittest.TestCase):
         self.assertEqual([(c['runner_minutes'], c['ci_runs'], c['ci_attempts']) for c in self.changes.values()],
                          [(4 + 16 + 10, 2.5, 3.5), (10, 0.5, 0.5)])
         self.assertEqual(self.changes['1']['milestones']['green'], t(10, 3, 20), 'a cancelled run is never green')
-        self.assertEqual(doc['ci'], {'runs': 4, 'runner_minutes': 70, 'unmatched_minutes': 30})
+        self.assertEqual(doc['ci'], {'runs': 4, 'runner_minutes': 70, 'unmatched_minutes': 30,
+                                     'jobs_result_unknown': 0})
         self.assertEqual([r['run'] for r in doc['unmatched']['ci_runs']['today']], ['14'])
 
     def test_check_runs_read_in_a_batch_count_like_jobs(self):
@@ -123,6 +124,31 @@ class Scorecard(unittest.TestCase):
         self.assertEqual((self.changes['1']['runner_minutes'], self.changes['1']['ci_runs_without_jobs']), (12, 0))
         self.assertEqual(self.changes['1']['milestones']['green'], t(10, 2))
         self.assertEqual(doc['ci']['runner_minutes'], 12)
+
+    def test_a_job_github_never_finished_is_counted_and_is_no_gap(self):
+        # #3305: and when a later page (a re-run's, or REST after a batch) has its end, the job counts once.
+        self.rows('events', [ev('pushed', t(10, 1), 1, revision='a1')])
+        self.ci((11, 'a1', t(10, 1), [(1, None)], 'success'))
+        done = {'id': 1, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'success',
+                'started_at': t(10, 1), 'completed_at': t(10, 1, 12)}
+        late = {**done, 'id': 2}
+        with mock.patch.object(ci_demand, 'now', lambda: NOW):
+            api = ci_demand.Api(self.cache, 1, 1)
+            api.save(ci_demand.batch_key('acme/widgets', 11), {'total_count': 2, 'jobs': [
+                done, {**late, 'status': ci_demand.RESULT_UNKNOWN, 'conclusion': None, 'completed_at': None}]})
+        doc = self.card()
+        self.assertNotIn('runs_without_jobs', self.kinds(doc))
+        self.assertTrue(doc['final'])
+        self.assertEqual((doc['ci']['jobs_result_unknown'], doc['ci']['runner_minutes']), (1, 12))
+        self.assertIsNone(self.changes['1']['milestones']['green'], 'the end of the run is not known')
+        self.assertIn('never finished (result unknown, no minutes counted): 1', self.run_main(10)[1])
+        rest = {'runner_name': 'r', 'labels': [], 'created_at': t(10, 1)}
+        with mock.patch.object(ci_demand, 'now', lambda: NOW):
+            api.save('repos/acme/widgets/actions/runs/11/jobs?filter=all&per_page=100&page=1#attempt=1',
+                     {'total_count': 2, 'jobs': [{**done, **rest}, {**late, **rest}]})
+        doc = self.card()
+        self.assertEqual((doc['ci']['jobs_result_unknown'], doc['ci']['runner_minutes']), (0, 24))
+        self.assertEqual(self.changes['1']['milestones']['green'], t(10, 1, 12))
 
     def test_a_batched_release_delivers_its_first_list_once_it_is_verified(self):
         merged = [e for c in (1, 2, 3) for e in (ev('accepted', t(8), c), ev('merged', t(9), c, revision=f'm{c}'))]
@@ -219,6 +245,22 @@ class Scorecard(unittest.TestCase):
         self.ci(run, (12, 'a1', t(10, 2), [(1, None)], 'success'), unsaved=3)   # the jobs of 12 were not read
         self.assertLessEqual({'runs_not_listed', 'runs_without_jobs'}, self.kinds(self.card(10)))
         self.assertEqual((self.changes['1']['ci_runs'], self.changes['1']['runner_minutes']), (2, None))
+
+    def test_missing_interior_page_reopens_a_legacy_snapshot_even_with_duplicate_rows(self):
+        base = 'repos/acme/widgets/actions/runs?created=2026-11-10T00:00:00Z..2026-11-10T23:59:59Z&per_page=100&page='
+        rows = [dict(id=i, created_at=t(10), conclusion='skipped', status='completed') for i in range(201)]
+        with mock.patch.object(ci_demand, 'now', lambda: NOW):
+            api = ci_demand.Api(self.cache, 1, 1)
+            for page, data in [(1, rows[:100]), (3, rows[200:]), (2, rows[:100])]:
+                api.save(base + str(page), dict(total_count=201, workflow_runs=data))
+        doc = self.card()
+        self.assertEqual(doc['ci']['intervals']['2026-11-10']['missing'], 100)
+        del doc['final']
+        with open(doc['file'], 'w') as f:
+            json.dump(doc, f)
+        self.assertIn(dt.date(2026, 11, 10), M.open_days(self.card_config, self.state, dt.date(2026, 11, 11)))
+        api.save(base + '2', dict(total_count=201, workflow_runs=rows[100:200]))
+        self.assertTrue(self.card()['final'])
 
     def test_a_run_with_only_part_of_its_jobs_saved_is_not_complete(self):
         self.rows('events', [ev('pushed', t(10), 1, revision='a1')])

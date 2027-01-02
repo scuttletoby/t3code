@@ -1,0 +1,25 @@
+{
+  "why": "T3 starts only filters it knows in a status (#3229), so this test puts a stand-in filter program on PATH (testUtils/forkOwnGit.ts).",
+  "added": [
+    "import * as ForkOwnGit from \"../testUtils/forkOwnGit.ts\"; // Fork",
+    "ForkOwnGit.dropGuardArgs(command); // Fork",
+    "if (ForkOwnGit.readsProgramNames(args)) return makeSuccessfulHandle(\"\"); // Fork",
+    "const recordingLfs = yield* ForkOwnGit.gitLfsRecorder(yield* makeTmpDir()); // Fork",
+    "yield* git(cwd, [\"config\", \"filter.probe.clean\", recordingLfs]); // Fork",
+    "ForkOwnGit.dropOwnGitArgs(statusArgs.at(-1)!); // Fork",
+    "ForkOwnGit.dropGuardArgs(command); // Fork",
+    "ForkOwnGit.dropGuardArgs(command); // Fork",
+    "ForkOwnGit.dropGuardArgs(command); // Fork",
+    "ForkOwnGit.dropGuardArgs(command); // Fork",
+    "ForkOwnGit.withPlainSpawns, // Fork",
+    "ForkOwnGit.gitSubcommand(command) === \"branch\" || // Fork",
+    "// Fork: only a known filter runs in a diff.",
+    "const scripts = [filterScriptsDir, cleanScriptPath, processScriptPath] as const; // Fork",
+    "const lfs = ForkOwnGit.gitLfsStandIn(...scripts); // Fork",
+    "yield* git(cwd, [\"config\", \"filter.custom.clean\", yield* lfs]); // Fork",
+    "yield* git(cwd, [\"config\", \"filter.custom.process\", \"git-lfs filter-process\"]); // Fork",
+    "if (command.args.includes(\"--others\")) ForkOwnGit.dropGuardArgs(command); // Fork",
+    "ForkOwnGit.withPlainSpawns, // Fork",
+    "ForkOwnGit.dropOwnGitArgs(args); // Fork"
+  ]
+}

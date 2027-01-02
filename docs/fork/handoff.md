@@ -6,14 +6,22 @@ its running child tasks, its watched pull requests and its waits: they all deliv
 session, because T3 sends them to the thread's active session, and the fresh start makes the new one
 active. Upstream's compaction rewrites the old session's context instead.
 
-Ordinary threads start with handoffs off. Role threads hand off without a paid writing turn. The setting is [`server.handoff`](settings/server.handoff.md), and a project can
+On new installs, ordinary and role threads hand off without a paid writing turn. The setting is [`server.handoff`](settings/server.handoff.md), and a project can
 have its own ([`projectOverride.handoff`](settings/projectOverride.handoff.md)). Only the person can
 change it; agents cannot.
 
 ## When a thread hands off
 
 The handoff service looks at a thread each time one of its runs completes. It reads the thread's
-settings first: with a mode other than `handoff` it reads nothing more and sends nothing.
+settings first. The mode decides when a thread hands off:
+
+| Mode      | A fresh session starts                                                   |
+| --------- | ------------------------------------------------------------------------ |
+| `handoff` | early, at the sizes below                                                |
+| `off`     | only [just before the context is full](#just-before-the-context-is-full) |
+| `compact` | never; the provider compacts                                             |
+
+With the mode `handoff`:
 
 - **Size backstop.** At the end of a turn, a thread at `sizeTokens` (150,000) or more hands off.
 - **Idle.** A thread at `idleTokens` (75,000; `0` never) or more hands off shortly before its prompt
@@ -41,20 +49,81 @@ settings first: with a mode other than `handoff` it reads nothing more and sends
 Token counts are the provider's own last reading for the active session. A provider that reports
 none never hands off.
 
+### Just before the context is full
+
+With the mode `off`, a thread keeps its session for as long as it fits. At the end of a turn within
+20,000 tokens of the point where its provider would compact it (`handoffFullLine`), it hands off in
+place of that compaction. Everything else about the handoff is the same: the settle, the notes, the
+queue, the restart rules, the notices and **Hand off now**.
+
+- The compact point is Claude's reported one, else 33,000 under the model's context window. Claude
+  and Codex report it. With none known, or one under 40,000, the provider's own compaction stays.
+- The 20,000 is measured over 8 days of Claude sessions: a turn adds 5,000 tokens to a long thread
+  in half the cases and up to 27,000 in nine out of ten. Further out, most threads end before they
+  ever fill up, and a fresh session would be for nothing.
+- The session's own wake goes first. When its background agent or command ends, what it says is held in
+  that session alone, so a wake that is queued runs there before a handoff (any mode). That turn's end
+  decides again.
+- There is no idle handoff. Until the thread is that full, upstream's idle compaction works as it is
+  set; from there on it skips the thread.
+- It never hands off for its account alone. Upstream's resume moves such a thread, as before.
+- A delegated child is left alone at its turn end: that turn hands its result to the parent, and
+  most children never run again. Its one result stays the one its task's run gave.
+- A turn end far from full costs two small reads (the runs, and the session's newest size).
+
+### One long turn that fills the context
+
+Most compactions come inside a turn, not between two. With the mode `off`, T3 also looks before each
+tool call of a Claude turn, a delegated child's too. Within the same 20,000 tokens the turn moves
+(`turnMove.ts`):
+
+1. T3 queues the fresh session behind the running turn (message id `handoff:<thread>:<run>:turn:loud`).
+   Its first text stands on its own and holds the request word for word.
+2. Only then is the call refused, before it starts. The refusal says that T3 refuses it, at what size
+   and where the session would compact (an agent that only reads "almost full" counts far less than
+   its model's window and tries again), and asks the agent to end the turn with its notes as the
+   reply. There is no extra notes turn. The kit's `bg-guard` lets such a reply through.
+3. At the turn's end T3 puts the notes into the queued message and lets it start. The fresh session
+   carries the same request on, and its last reply is the answer.
+
+- **The size is stored at once** from the full line on (`nearCompaction`). Under it a working turn's
+  size is stored every 10 seconds, and a fast turn passes the whole 20,000 in less.
+- **Only the session's own calls are refused.** Claude's own subagents have a context of their own and
+  work on. A turn with one in the background is not moved while it works: a fresh session would cut
+  it off.
+- **A parent gets one result.** A child with a queued run still works, so the notes are never taken
+  for its result. The fresh session keeps the child's task and the result shape a program asked for.
+  If a child's fresh session fails, that failure is the one result: T3 does not try it again.
+- **It never strands a turn.** When the fresh session cannot be queued (a question is open, the session
+  has background work running, which would end with it, or the send is refused), the call runs and the
+  provider compacts. T3 tries again at a later call. `t3_submit_output` always runs.
+- **Again, or after a restart,** the queued session is found by its id: the next call is only refused
+  and no second session is made. If the restart cut the turn and nothing continued it, the queued
+  session is taken out and the old one stays. The same when the person stops the turn, or it fails.
+- A turn that ends without notes after a refused call still moves, with the recent conversation in
+  their place. One that had no call refused was finished: its reply stands, and nothing is sent.
+- A message sent meanwhile waits behind the fresh session and reaches it.
+- A fresh session that fills up moves again, and still holds the first request.
+- **Not covered:** Codex has no such check before a call here, so a long Codex turn still compacts.
+  In 2 of 106 measured compactions one step jumped over
+  the whole 20,000, so a rare one is left.
+
 ## Threads with a role
 
-The assistant thread and each project's orchestrator (`server.threadRoles`, the calm sidebar's
-roles) can have their own mode: `roles` in the handoff settings, for example `handoff` while `mode`
-stays `off`, so only the long-running role threads hand off. A thread's own entry in `threads`
+The assistant thread, each project's orchestrator, and the sub-orchestrators and gardener marked
+under it (`server.threadRoles`, the calm sidebar's roles) can have their own mode: `roles` in the handoff settings, for example `handoff` while `mode`
+stays `off`, so only the long-running role threads hand off early. A thread's own entry in `threads`
 still wins, and a project's value replaces the server's whole, its `roles` too. A role pointer to an
-archived or deleted thread changes nothing: that thread is not handed off anyway.
+archived or deleted thread changes nothing: that thread is not handed off anyway. A sub-orchestrator
+or gardener whose orchestrator is no longer its project's orchestrator holds no role: `mode` decides.
 
 The assistant (`threadRoles.assistant`) hands off by default: with no mode of its own and no
 `roles`, its mode is `handoff`, whatever `mode` says. It runs for months, so its backstops are
 small: `sizeTokens` at most 60,000 and `idleTokens` at most 30,000 (a lower value in the settings
 stands, and `idleTokens` `0` still means never). It never runs the `agent` source, which costs a
 write turn: with `source: agent` its handoff uses `none` (T3's state only); a `command` stands.
-To stop it, set `roles` or the thread's own entry in `threads` to `off` or `compact`.
+To stop it, set `roles` or the thread's own entry in `threads` to `compact`; `off` leaves only the
+handoff just before the context is full.
 
 Rolling back to a build without `roles` after setting it turns handoff off for every thread, not only
 the role threads: an older build reads handoff settings with a field it does not know as off, and
@@ -304,8 +373,9 @@ With handoff on for a thread (mode `handoff`, from the server, its project or th
 entry) and a handoff that can run, upstream's idle compaction skips that thread, so a compaction
 and a handoff never both act on it. The handoff settings alone decide what happens when it sits
 idle: `idleTokens` `0` means no idle action at all. The check happens at the moment compaction
-would send, so a setting changed while compaction waited counts. With any other mode, upstream's
-idle compaction works as before. If the thread is missing, or the thread or the settings cannot be
+would send, so a setting changed while compaction waited counts. With the mode `off` the handoff owns
+the thread only once it is [almost full](#just-before-the-context-is-full); below that, and with
+`compact`, upstream's idle compaction works as before. If the thread is missing, or the thread or the settings cannot be
 read at that moment, compaction goes ahead. Nothing is remembered between two checks.
 
 Three cases where neither acts for a while (each one idle spell; the next turn end decides again):
@@ -354,7 +424,7 @@ end; the provider's own compaction at its context limit still applies.
   after a completed run), so the next turn end decides again.
 
 To change what happens, fix `modelSelection` where it applies (the project's override, if it has
-one, replaces the server's handoff settings whole), or set the mode to `off` or `compact`. A
+one, replaces the server's handoff settings whole), or set the mode to `compact`. A
 thread's own entry wins over any mode, so if the thread has one, change that entry.
 
 ## Only at a quiet thread
@@ -429,17 +499,19 @@ narrow case remains: if that message's whole run ends between the send and the c
 runs after it. Nothing is lost then either, but the handoff's text does not include that
 last turn; the new session can read it in the thread.
 
-### A message during the write turn
+### A message during a handoff
 
 With the `agent` source, a size handoff costs a whole write turn, and messages often come while it
-runs. Such a message does not cancel the handoff; it runs after it, in the new session:
+runs. The chat shows “Starting a fresh session. Your message goes in next.” while the notes
+are being written, while the fresh start waits in the queue and during startup. The queue controls
+hide Send now in that window. A press from a stale client cannot send into the notes or move a
+message ahead of the handoff while the gate is held.
 
 - **Queued early.** Once the write turn runs at its provider, the service already queues the handoff
   behind it, as a fresh start with the handoff's usual ids. Not sooner: a stop would end the turn at once
   and start the handoff. Upstream runs a thread's queue in order and runs what is
-  queued behind a fresh start in the new session. So a later message (a person's, a PR watch's, a child
-  result) stays the run it is, with its text, attachments, sender and place, and runs once. A message
-  that queued just before the handoff is passed with upstream's reorder.
+  queued behind a fresh start in the new session. Each queued message keeps its text, attachments,
+  sender and place. A message that queued just before the handoff is passed with upstream's reorder.
 - **Filled in at the end.** When the write turn ends, the service edits the queued run
   (`queued-run.edit`): the notes, T3's state as it is now, and the model. If the queue is held (the
   write turn timed out or failed, or the server restarted), the service resumes it.
@@ -449,16 +521,20 @@ runs. Such a message does not cancel the handoff; it runs after it, in the new s
   (`ThreadQueueGate.park`), so this is left for a restart, and for a send that has to wait for minutes
   (background work, a refusal). The service then counts the thread as handed off, keeps the account move and, if the
   messages behind it are held, resumes the queue.
-- **Old notes, newer message.** The text tells the new session that newer messages may follow. When
-  some already wait, part 1 lists them and the next one is in the text in full: the new session acts on
-  it in that same turn. The message itself stays queued and still comes as its own turn, so a handoff
-  that fails, is stopped or is sent again loses nothing; the text says not to do its work twice. This
-  works alike for a person's message, a child result and a wake, and upstream does not let the last two
-  be steered into a turn. A next message the text cannot stand in for (attachments or context, a slash
-  command, over 8,000 characters, a held queue) comes by itself first: the new session then starts none
-  of the open items in the handoff's turn.
-  The first text cannot know that yet: it tells the new session to list the queued messages
-  (`t3_queue`) before any open item.
+- **The first provider step.** Part 1 lists senders only. When the fresh provider turn starts,
+  the server offers typed messages from the notes and the gap alongside messages parked during
+  startup, in queue order. The new session is asked to act on a delivered message first. Each
+  promotion uses the existing command receipt and moves the original message into that turn
+  under the thread lock. A second press or repeated provider update cannot promote it again.
+- **When steering would stop work**, the original message waits for its own turn. The same
+  applies to commands, “Wait until done” and automatic notices. If nothing arrives during
+  the handoff turn, the agent can end it with one line so the queue can continue. If the
+  provisional handoff starts before the edit, it asks the session to check `t3_queue`.
+- **Recovery.** Until promotion commits, a failed or timed-out write, a retry and a restart
+  all leave delivery with the saved queue. Stop keeps its holds. A fresh start checks the
+  saved runs again, skipping held rows and missing messages. After promotion the usual
+  unread-steer and restart rules apply. When the server cannot tell whether a provider read
+  a message before a restart, it holds the follow-up for the person to decide.
 - **Background work** that began in the write turn is not waited for any more: the service ends it and
   the message names it. If the decision already went past such work, nothing is queued early.
 - **The old session stays** when the write turn was taken back: someone (not T3's own timeout) stopped
@@ -699,7 +775,10 @@ The new session's first message has these parts:
    person-only setting (no T3 tool's input may name it), and a repository's `t3.json` has no
    `handoff`.
 
-3. **The recent conversation**, chosen by upstream's handoff budget with a smaller cap (8,000).
+3. **Recent conversation** uses upstream's selection with an 8,000-character budget when notes
+   are missing, still being written, or a request stopped at a usage limit. With completed agent
+   or command notes, only a separate exchange steered into a write turn can appear here.
+   The full thread remains available through `t3_thread_read`.
 4. **The rules**: historical material is context, not a request; do the notes' open items that need
    no outside event now; for each other one, name the wake that brings it back (a child task, wait,
    watched PR or scheduled task) and set one only where none covers it; a list part 1 says is

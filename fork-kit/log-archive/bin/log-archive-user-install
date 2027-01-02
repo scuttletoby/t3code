@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""log-archive-user-install: the log collector for this user, every 3 minutes (fork-kit/log-archive/README.md).
+
+  log-archive-user-install [--logs DIR]              install, or update to this release
+  log-archive-user-install [--logs DIR] --dry-run    only look: counts of what is there
+
+Each version of the collector has its own folder, named for its content, under ~/.local/share/fork-kit/log-archive. The
+job (a systemd user timer, a launchd agent) moves to a new version in one step, so it never names a file that is not
+there. Everything that can refuse is asked first. The new copy then prepares the receipt queue with the same settings
+before the job moves, and an error puts the old job back. Run again: the same result. A job somebody turned off
+stays off. No root. Linux and macOS; Windows is refused.
+Exit 0 done, 2 refused or an error.
+"""
+import argparse, hashlib, os, plistlib, subprocess, sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+KIT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(KIT.parent / 'common'))
+import user_kit  # noqa: E402
+
+HOME_DIR = Path('.local/share/fork-kit/log-archive')
+SERVICE, TIMER = 't3-log-archive.service', 't3-log-archive.timer'
+LABEL = 'local.t3-log-archive'
+RECEIPTS = LABEL + '.receipts-'
+
+
+class Refused(Exception):
+    pass
+
+
+def call(argv, run, must=True):
+    try:
+        done = run([str(a) for a in argv], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    except OSError as ex:
+        raise Refused(f'{argv[0]}: {ex.strerror}') from None
+    if must and done.returncode:
+        said = (done.stderr or done.stdout or '').strip()[-300:]
+        raise Refused(f'{" ".join(map(str, argv[:3]))} exited {done.returncode}: {said}')
+    return done
+
+
+class Systemd:
+    def __init__(self, home, command, run):
+        self.run = run
+        folder = home / '.config/systemd/user'
+        self.override = folder / f'{SERVICE}.d/90-receipts.conf'
+        self.files = {}
+        # Also proves, before anything is changed, that the user's systemd answers.
+        state = self.systemctl('show', '-p', 'LoadState', '--value', SERVICE).stdout.strip()
+        service = folder / SERVICE
+        if not service.exists():
+            # A vendor unit outside this directory must not be shadowed by a stub.
+            if state != 'not-found':
+                raise Refused(f'{SERVICE} comes from outside {folder}. Leaving the job unchanged.')
+            self.files[service] = b'[Unit]\nDescription=Archive sealed T3 logs\n[Service]\nType=oneshot\n'
+        if not (folder / TIMER).exists():
+            self.files[folder / TIMER] = (
+                b'[Timer]\nOnCalendar=*:0/3\nPersistent=true\n[Install]\nWantedBy=timers.target\n')
+        self.legacy = self.old_command(service)
+        line = ' '.join(map(self.quote, command))
+        if self.legacy:
+            line += ' --legacy ' + self.legacy
+        self.files[self.override] = f'[Service]\nUMask=0077\nExecStart=\nExecStart={line}\n'.encode()
+
+    def systemctl(self, *args, must=True):
+        return call(['systemctl', '--user', *args], self.run, must)
+
+    def old_command(self, service):
+        """systemd expands the original arguments (also %h and environment variables): never feed a unit command to a
+        shell or wrap our own drop-in."""
+        starts = []
+        for path in [service, *sorted(self.override.parent.glob('*.conf'))]:
+            if path == self.override or not path.exists():
+                continue
+            for line in path.read_text().splitlines():
+                key, _, value = line.partition('=')
+                if key.strip() == 'ExecStart':
+                    if path.name > self.override.name and path != service:
+                        raise Refused(f'{path.name} sets a later ExecStart. Leaving the job unchanged.')
+                    if value.strip():
+                        starts.append(value.strip())
+                    else:
+                        starts.clear()
+        old = starts[0] if starts else ''
+        if len(starts) > 1 or old.startswith(('-', '@', ':', '+', '!', '|')) or old.endswith('\\'):
+            raise Refused(f'{SERVICE} needs a single plain ExecStart. Leaving the job unchanged.')
+        return old
+
+    @staticmethod
+    def quote(value):
+        if any(ord(c) < 32 for c in value):
+            raise Refused('control character in command')
+        return ('"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"')
+
+    def switch(self, kit):
+        """Returns whether the job is on."""
+        mark = str(self.override) + user_kit.FIRST
+        if not self.override.exists():
+            kit.write(mark, '')              # an install stopped before the start is still the first one
+        first = os.path.lexists(mark)
+        on = [self.systemctl(ask, '--quiet', TIMER, must=False).returncode == 0 for ask in ('is-active', 'is-enabled')]
+        kit.systemctl = self.systemctl
+        for path, data in self.files.items():
+            kit.put(str(path), data)
+        self.systemctl('daemon-reload')
+        if first:
+            if not any(on):
+                kit.enabling = TIMER         # an error turns it off again, but never the timer of an older collector
+            if not all(on):
+                self.systemctl('enable', '--now', TIMER)
+            kit.unlink(mark)
+        return first or on[0]
+
+    def finish(self):
+        pass
+
+
+class Launchd:
+    def __init__(self, home, command, run):
+        self.run, self.domain = run, f'gui/{os.getuid()}'
+        self.kit = home / HOME_DIR
+        folder = home / 'Library/LaunchAgents'
+        original = folder / f'{LABEL}.plist'
+        saved = self.kit / original.name
+        source = original if original.exists() else saved
+        config = plistlib.loads(source.read_bytes()) if source.exists() else {}
+        legacy = config.get('ProgramArguments', [])
+        if 'Program' in config:
+            program = config.pop('Program')
+            if legacy and legacy[0] != program:
+                raise Refused('Custom argv[0]. Leaving the job unchanged.')
+            legacy = legacy or [program]
+        # The receipt-only installer used this label too. It is never a fallback.
+        if (len(legacy) == 6 and legacy[1] == '-IB' and Path(legacy[2]).parent.parent == self.kit
+                and legacy[3:5] == ['collect', '--logs']):
+            legacy = []
+        self.legacy = legacy
+        config.update(ProgramArguments=[*command, '--legacy', *legacy] if legacy else command, RunAtLoad=True)
+        if 'StartCalendarInterval' not in config:
+            config.setdefault('StartInterval', 180)
+        self.label = RECEIPTS + hashlib.sha256(plistlib.dumps(config)).hexdigest()[:16]
+        self.agent = folder / f'{self.label}.plist'
+        config['Label'] = self.label
+        self.data = plistlib.dumps(config)
+        self.before = [p for p in (original, *folder.glob(RECEIPTS + '[0-9a-f]' * 16 + '.plist')) if p.exists()]
+
+    def loaded(self, label):
+        return call(['launchctl', 'print', f'{self.domain}/{label}'], self.run, must=False).returncode == 0
+
+    def switch(self, kit):
+        """The new job is loaded before finish() retires the one before it: no gap. Returns whether the job is on."""
+        mark = str(self.kit / (LABEL + user_kit.FIRST))
+        if not any(p.stem.startswith(RECEIPTS) for p in self.before):
+            kit.write(mark, '')
+        on = os.path.lexists(mark) or any(self.loaded(p.stem) for p in self.before)
+        kit.put(str(self.agent), self.data)
+        if on and not self.loaded(self.label):
+            try:
+                call(['launchctl', 'bootstrap', self.domain, self.agent], self.run)
+            except BaseException:
+                call(['launchctl', 'bootout', f'{self.domain}/{self.label}'], self.run, must=False)
+                raise
+        kit.unlink(mark)
+        return on
+
+    def finish(self):
+        """From here on the new job is the collector. A stop or an error leaves both: they share one lock."""
+        for old in self.before:
+            if old != self.agent:
+                if self.loaded(old.stem):
+                    call(['launchctl', 'bootout', f'{self.domain}/{old.stem}'], self.run)
+                old.replace(self.kit / old.name)
+
+
+def install(home, logs, platform=sys.platform, run=subprocess.run, dry_run=False):
+    if platform == 'win32':
+        raise Refused('The log archive does not run on Windows yet. Nothing was installed, and T3 keeps its normal '
+                      'log rotation.')
+    if platform not in ('linux', 'darwin'):
+        raise Refused(f'The log archive needs Linux or macOS, not {platform}. Nothing was installed.')
+    if os.geteuid() == 0:
+        raise Refused('run it as the user whose T3 logs these are, not as root')
+    if not logs.is_dir() or logs.stat().st_uid != os.getuid():
+        raise Refused(f'{logs} is not a folder of this user. Start T3 once, or give its log folder with --logs.')
+    home, logs = Path(home), logs.resolve()
+    python = getattr(sys, '_base_executable', None) or sys.executable      # not a virtual environment's: that may go
+    source = KIT / 'bin/archive.py'
+    data = source.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if dry_run:
+        print('Plan', platform, digest)
+        print(call([python, '-IB', source, 'inventory', '--logs', logs], run).stdout, end='')
+        return
+    dest = home / HOME_DIR / digest / 'archive.py'
+    command = [python, '-IB', str(dest), 'collect', '--logs', str(logs)]
+    job = (Systemd if platform == 'linux' else Launchd)(home, command, run)
+    with user_kit.Install(str(home / HOME_DIR)) as kit:
+        kit.put(str(dest), data)
+        call([python, '-IB', dest, 'provision', '--logs', logs], run)
+        on = job.switch(kit)
+    job.finish()
+    print(f'installed {digest[:12]}.', 'The job runs every 3 minutes.' if on else 'The job was off and stays off.')
+    if job.legacy:
+        print('Keeping the old collector until both writers report. It also runs during outages.')
+    else:
+        print('No old collector. Nothing is archived until the writer runs.')
+    if user_kit.follows(home, platform):
+        print(user_kit.follows(home, platform))
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog='log-archive-user-install')
+    parser.add_argument('--logs', type=Path, default=Path('~/.t3/userdata/logs'))
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+    try:
+        install(Path.home(), args.logs.expanduser(), dry_run=args.dry_run)
+        return 0
+    except (Refused, OSError, ValueError) as ex:
+        print(f'log-archive-user-install: {ex}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

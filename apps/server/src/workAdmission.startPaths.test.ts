@@ -99,6 +99,9 @@ describe("agent turn start paths stay behind the work gate", () => {
         // Fork: only reads `get` and calls `releaseUnlessBusy` on the old session of a thread that
         // hands off; never starts a session or a turn.
         "fork/handoff/handoffEndWork.ts",
+        // Fork: only reads `get` to see whether a running turn's session reports that it took a
+        // steer; never starts a session or a turn.
+        "fork/resultsJoinTurn.ts",
         // Fork: only reads `isLive`/`get` and calls `releaseUnlessBusy` on a finished delegated
         // child's idle session; never starts a session or a turn.
         "fork/stopFinishedChildren.ts",
@@ -144,6 +147,9 @@ describe("agent turn start paths stay behind the work gate", () => {
         // Fork: only reads the target run's turn capabilities; it moves parked steers into a run
         // that is already starting or running by `queued-message.promote-to-steer` commands.
         "fork/steerIn.ts",
+        // Fork: only reads whether the parent's provider takes a steer between two steps; the line
+        // about a helper's card is a `message.dispatch` command (an outbox effect).
+        "fork/taskCards.ts",
         // Lists provider instances.
         "mcp/OrchestratorMcpService.ts",
         // Reads capabilities; turns are outbox effects.
@@ -169,6 +175,8 @@ describe("agent turn start paths stay behind the work gate", () => {
         // Fork: wraps each session's startTurn with the MCP profile check and calls it only from
         // that wrap, so the turn still starts only through the gated turn services below.
         "fork/mcpProfileTurnCheck.ts",
+        // Fork: wraps it the same way with the check for a protected project's account.
+        "fork/protectedAccountCheck.ts",
         "orchestration-v2/ProviderSessionManager.ts",
         "orchestration-v2/ProviderTurnStartService.ts",
         "orchestration-v2/RunExecutionService.ts",
@@ -209,6 +217,8 @@ describe("agent turn start paths stay behind the work gate", () => {
         "fork/agentSlotRoutes.ts",
         // Fork: the usage-limit resume on the next account in the order.
         "fork/limitResumeAccount.ts",
+        // Fork: a typed message that waits for its account's usage.
+        "fork/usageHold.ts",
         "orchestration-v2/UsageLimitRecoveryWorker.ts",
         "playtest/PlaytestLayer.ts",
         "scheduledTasks/ScheduledTaskService.ts",

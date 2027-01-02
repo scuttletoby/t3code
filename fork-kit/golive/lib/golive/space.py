@@ -5,16 +5,25 @@ place takes a new block too: file growth alone would miss it). The rehearsal mea
 kernel's count of what its processes wrote: the database, its WAL and temporary files, rewrites included, so never
 less than what they took. The switch reserves that figure with a margin (measured). Before a rehearsal nobody knows
 it: it starts with a small reserve (start) and Watch stops it before the free space reaches the machine's reserve.
+
+Room for the way back W1 is judged here too, before T3 stops: a switch and a rollout keep it free besides the machine's
+reserve (short). W1 itself asks only for what it writes (way_back): a rollback is what that reserve is for.
 """
 import collections, math, os, subprocess, time
 
-from golive import coldcopy, journal
+from golive import coldcopy, journal, keptruntime
 
 MB = 1024 * 1024
 START = 1024 * MB  # the least kept for migration writes (the whole database where that is smaller)
 MARGIN = 1.5       # x what the rehearsal wrote
 GROWN = 1.25       # a live database this much larger than the rehearsed one: the figure is not used
 POLL = 0.25
+ROLLBACK_MARGIN = 1024 * MB  # what a rollback writes besides the files counted: records, grown settings, small files
+# The margin goes down in two equal steps once a switch has begun, so that what the kit writes meanwhile never makes W1
+# refuse: W1 while T3 still runs, then restore() with T3 down. Each step holds all small writes of its part: the file
+# ends of one runtime (under 4 KiB a file), the clones' metadata (reflink_overhead: 64 MB at most), records and logs.
+RUNNING_MARGIN = ROLLBACK_MARGIN * 3 // 4
+STOPPED_MARGIN = ROLLBACK_MARGIN // 2
 SETTLE = 60        # seconds until a write shows in the free space (the kernel's writeback, then btrfs's commit)
 
 
@@ -23,7 +32,10 @@ class Low(Exception):
 
 
 def start(db_bytes):
-    """(bytes, why) before any rehearsal of this target has measured it."""
+    """(bytes, why) before any rehearsal of this target has measured it: the whole database where the kernel counts
+    no writes, as nothing could stop a rehearsal in time there."""
+    if written() is None:
+        return db_bytes, f'migration writes {db_bytes // MB} MB (the full database size: not measurable here)'
     need = min(START, db_bytes)
     return need, f'migration writes {need // MB} MB (starting reserve; the rehearsal measures the real figure)'
 
@@ -53,9 +65,107 @@ def for_check(cfg, from_version, target_sha, db_bytes):
     return measured(record, db_bytes) if record['migrations'] else (0, 'no migrations')
 
 
-def way_back(copy_bytes):
-    """What W1's restore takes with reflinks: the copy's files and a kept copy of the home's, blocks shared."""
-    return 2 * coldcopy.reflink_overhead(copy_bytes)
+def tree_bytes(path):
+    return sum(os.lstat(os.path.join(d, n)).st_size for d, _, names in os.walk(path) for n in names)
+
+
+def old_runtime(cfg, version):
+    """The size of the runtime W1 puts back once an update pruned it: the home's, or the kit's kept one."""
+    return (tree_bytes(keptruntime.runtime_dir(cfg.home, version))
+            or tree_bytes(os.path.join(keptruntime.kept_dir(cfg, version), 'runtime')))
+
+
+def rollback_bytes(copy_bytes, home_bytes):
+    """All a restore can write as plain copies: the copy's files, a kept copy of each file they replace, the margin."""
+    return copy_bytes + home_bytes + ROLLBACK_MARGIN
+
+
+def same_disk(a, b):
+    return coldcopy._device(coldcopy._existing(a)) == coldcopy._device(coldcopy._existing(b))
+
+
+def final_pass(cfg, copy_bytes, reflink):
+    """[(folder, bytes, label)] for short(), before a switch: what its final pass over the pre-copy can take after the
+    last look where a write in place takes new blocks (reflinks, or any btrfs). It writes each 4 MiB block again in
+    which T3 changed a page, and one checkpoint can change a page in every block: only the copy's size bounds it. A
+    copy on another disk takes nothing from W1's."""
+    data = os.path.join(cfg.home, 'userdata')
+    takes = (reflink or isinstance(coldcopy._device(data), tuple)) and same_disk(data, cfg.backup_dir)
+    return [(data, copy_bytes * takes, f'final pass {copy_bytes // MB} MB')]
+
+
+def rollback(cfg, copy_bytes, runtime_bytes, growth=0, margin=ROLLBACK_MARGIN):
+    """What W1 can write at most, [(folder, bytes, label)] for short(): the restore (growth: what a migration may add
+    to the home's files first) and the old runtime, with the margin on each disk. Only looks at file sizes."""
+    data, runtime = os.path.join(cfg.home, 'userdata'), os.path.join(cfg.home, 'runtime')
+    home = sum(coldcopy._size(os.path.join(data, n)) for n in coldcopy._replaced(data, coldcopy.DEFAULT_RESTORE))
+    need = copy_bytes + home + growth + margin
+    own = margin * (runtime_bytes > 0 and not same_disk(data, runtime))
+    old = runtime_bytes + own
+    return [(data, need, f'way back {need // MB} MB with margin {margin // MB} MB'),
+            (runtime, old, f'old runtime {old // MB} MB' + f' with margin {margin // MB} MB' * bool(own))]
+
+
+def way_back(cfg, copy_dir, copy_bytes, runtime_bytes, stopped=False, again=''):
+    """Why a disk has no room for a W1 (rollback) from copy_dir, found whole, or None. Never the machine's reserve, also
+    when a T3 still runs: a failed switch leaves one that may not answer. stopped: restore() asks for its own files.
+    again: the command that runs this W1 again, for a refusal that stopping T3 by hand gets past."""
+    back = rollback(cfg, copy_bytes, runtime_bytes, margin=STOPPED_MARGIN if stopped else RUNNING_MARGIN)[stopped:]
+    floors = {coldcopy._device(coldcopy._existing(b[0])): (0, 'no reserve') for b in back}
+    return short(cfg, [], back, False, floors, copy_dir,
+                 None if stopped else lambda *at: _once_stopped(cfg, copy_dir, copy_bytes, runtime_bytes, again, *at))
+
+
+def _once_stopped(cfg, copy_dir, copy_bytes, runtime_bytes, again, dev, free, need):
+    """For way_back's refusal while T3 runs: what the same W1 asks for at most on the short disk `dev` once T3 is
+    stopped, when that is less than `need`; with the step only where `free` holds it."""
+    back = rollback(cfg, copy_bytes, runtime_bytes, margin=STOPPED_MARGIN)
+    data, plain, _ = back[0]
+    if coldcopy.restores_by_reflink(data, os.path.dirname(os.path.normpath(copy_dir)), copy_dir):
+        home = plain - STOPPED_MARGIN - copy_bytes
+        back[0] = (data, sum(map(coldcopy.reflink_overhead, (copy_bytes, home))) + STOPPED_MARGIN, '')
+    less = sum(size for folder, size, _ in back if coldcopy._device(coldcopy._existing(folder)) == dev)
+    if less >= need:
+        return ''
+    step = (f', and that is free: stop T3 (`systemctl --user stop t3code.service`), then at once run {again}'
+            if again and free >= less else '')
+    return f'; once T3 is stopped the same way back needs {less // MB} MB there{step}'
+
+
+def short(cfg, work, back, reflink, floors, copy_dir=None, once_stopped=None):
+    """Why a disk has no room for `work`, then for the rollback `back` (each [(folder, bytes, label)], back[0] the
+    data), or None. What must be free on a disk once the work is done: the floor and all of the rollback's bytes; on
+    the data's disk, when its files can be reflinks, the larger of the floor with their overhead and those bytes.
+    Only looks at free space; floors ({} at first) keeps each disk's floor, so a later look reads no config. Where the
+    home's files hold the room, names what restores left there (copy_dir: the copy this way back restores).
+    once_stopped(disk, free, needed): a note for the refusal (_once_stopped)."""
+    disks = {}
+    for items, at in ((work, 1), (back, 2)):
+        for folder, size, label in items:
+            path = coldcopy._existing(folder)
+            dev = coldcopy._device(path)
+            if dev not in floors:
+                floors[dev] = coldcopy.floor_bytes(cfg, path)
+            disk = disks.setdefault(dev, [path, 0, 0, []])
+            disk[at] += size
+            disk[3] += [label] if size else []
+    data = coldcopy._device(coldcopy._existing(back[0][0]))
+    for dev, (path, planned, rollback_, what) in disks.items():
+        floor, why = floors[dev]
+        if reflink and dev == data:
+            need = planned + max(floor + 2 * coldcopy.reflink_overhead(back[0][1]), rollback_)
+        else:
+            need = planned + floor + rollback_
+        free = coldcopy._free_bytes(path)
+        if free < need:
+            try:  # a record that cannot be read: which kept files must stay is not known
+                note = coldcopy.held_note(cfg.home, coldcopy.stopped_restore(cfg.home, copy_dir))
+            except (RuntimeError, OSError) as e:
+                note = f'; {e}'
+            note *= same_disk(path, os.path.join(cfg.home, 'userdata'))  # on another disk they hold no room
+            note = (once_stopped(dev, free, need) if once_stopped else '') + note
+            return f'{path}: {free // MB} MB free, needs {need // MB} MB ({", ".join([*what, why])}){note}'
+    return None
 
 
 def written(pid='self'):

@@ -1,3 +1,7 @@
+import { useBlock, useIncludeRow, useNestedPanel } from "./fork/subjects/selection";
+import { useSubjectTarget } from "./fork/subjects/navigation";
+import "./fork/rows.css";
+import { ScopeLabel, useRowReset, ResetLabel } from "./fork/rowDetails";
 import { SettingsGroup } from "./SettingsGroup";
 import { textDirection } from "../../textDirection";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
@@ -241,6 +245,10 @@ export function SettingsSection({
   children: ReactNode;
 }) {
   const targetRef = useSettingsSearchTarget<HTMLElement>(sectionProps.id);
+  const block = useBlock(sectionProps.id, children);
+  if (block === "skip") return null;
+  if (block === "rows") return children;
+  if (block !== "whole") children = block;
 
   return (
     <section
@@ -264,6 +272,7 @@ export function SettingsSection({
               </span>
             </h2>
             {titleAction}
+            <ScopeLabel />
           </div>
           {headerAction ? (
             <div className="flex min-h-7 min-w-7 items-center justify-end">{headerAction}</div>
@@ -424,6 +433,8 @@ export function SettingsRow({
   const overridingProjects = isProjectScope
     ? []
     : projectOverrides(context, scopedKeys, settingField);
+  const reset = useRowReset(rowProps.id, settingKeys, settingField, source === "project");
+  resetAction = resetAction ?? (reset.button && <SettingResetButton {...reset.button} />);
   const renderedReset = !writable ? null : isProjectScope && scopedKeys.length > 0 ? (
     source === "project" || source === "mixed" ? (
       <SettingResetButton
@@ -500,16 +511,24 @@ export function SettingsRow({
       />
     ) : null;
   const renderedStatus = status;
+  const place = useIncludeRow(rowProps.id);
+  if (!place) return null;
+  const isDevice = devicePreference || (!serverScoped && settingKeys.length === 0);
+  const everywhere = rowProps.id === "assistant-home";
+  const declared = devicePreference || serverScoped || settingKeys.length > 0;
+  const differentScope = everywhere || (declared && isDevice !== context?.deviceOnly);
 
   return (
     <div
       {...rowProps}
       ref={targetRef}
       tabIndex={rowProps.tabIndex ?? -1}
+      data-new-setting={place === "new" || undefined}
       data-slot="settings-row"
       className={cn(
         "group/settings-row @container/settings-row rounded-xl px-3 sm:px-4 aria-disabled:opacity-64 aria-disabled:[&_*]:text-muted-foreground",
         children ? "pt-3 pb-1" : "py-3",
+        "[&_h3]:wrap-anywhere [&_p]:wrap-anywhere",
         className,
       )}
     >
@@ -521,6 +540,7 @@ export function SettingsRow({
             </h3>
             {renderedReset ? (
               <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
+                {reset.summary}
                 {renderedReset}
               </span>
             ) : null}
@@ -543,6 +563,7 @@ export function SettingsRow({
               {description}
             </p>
           ) : null}
+          {differentScope && <ScopeLabel device={isDevice} everywhere={everywhere} />}
           {renderedStatus ? (
             <div className="pt-0.5 text-xs text-muted-foreground">{renderedStatus}</div>
           ) : null}
@@ -731,6 +752,7 @@ export function SettingResetButton({
             }}
           >
             <Undo2Icon className="size-3" />
+            <ResetLabel tooltip={tooltip} />
           </Button>
         }
       />
@@ -766,7 +788,12 @@ export function SettingsPageContainer({
     select: (location) => location.state.settingsTargetHighlight !== false,
   });
   const targetId = hash.replace(/^#/, "") || null;
+  const jump = useSubjectTarget(hash);
+  const nested = useNestedPanel(children, hash);
+  if (nested) return nested.content;
+  if (jump.handled) searchTargetFallbacks = { ...searchTargetFallbacks, [hash]: "" };
   const clearTargetHash = () => {
+    if (jump.consume()) return;
     void navigate({
       hash: "",
       replace: true,
@@ -785,6 +812,7 @@ export function SettingsPageContainer({
       <div
         className="topbar-scroll-fade scrollbar-gutter-both flex-1 overflow-y-auto"
         data-settings-page-scroll
+        data-readable={width === "readable" || undefined}
       >
         <WorkspacePageContainer width={width} className={cn("gap-8", className)}>
           <SettingsScopeSentence />

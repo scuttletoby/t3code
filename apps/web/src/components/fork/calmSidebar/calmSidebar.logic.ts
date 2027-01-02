@@ -17,6 +17,9 @@ import {
 import { resolveThreadListSection } from "@t3tools/client-runtime/state/thread-list";
 import type { EnvironmentId } from "@t3tools/contracts";
 
+// The device default already groups role threads. Only an explicit opt-in needs setup help.
+export const CALM_HINT_KEY = "t3code:fork:calm-sidebar:explicitly-enabled";
+
 export const calmThreadKey = (thread: Pick<EnvironmentThreadShell, "environmentId" | "id">) =>
   scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
 

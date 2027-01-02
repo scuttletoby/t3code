@@ -2,11 +2,12 @@
  * Fork: the handoff facts read from a thread's records. Pure, and the one source of "quiet" for both
  * the handoff service's decision and its busy check (`handoffDispatch.ts`, right before the send),
  * so the two can never disagree. */
-import type {
-  OrchestrationV2Run,
-  OrchestrationV2ThreadProjection,
-  OrchestrationV2TurnItem,
-  ThreadId,
+import {
+  isDelegatedAppThread,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
+  type ThreadId,
 } from "@t3tools/contracts";
 import {
   backgroundWorkHoldsCompletion,
@@ -15,7 +16,7 @@ import {
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 
 import { isActiveRun } from "../../orchestration-v2/CommandPolicy.ts";
-import type { HandoffBlocker, HandoffFacts } from "./handoffDecision.ts";
+import { type HandoffBlocker, type HandoffFacts, handoffFullLine } from "./handoffDecision.ts";
 
 export type HandoffRecords = Pick<
   OrchestrationV2ThreadProjection,
@@ -30,27 +31,37 @@ export type HandoffRecords = Pick<
 >;
 
 /**
- * A handoff message's id: `handoff:<thread>:<run>`, then `:loud` when the run must alert (the
+ * A handoff message's id: `handoff:<thread>:<run>`, then `:turn` when it was queued while that run
+ * was still working, to carry its request on (`turnMove.ts`), `:loud` when the run must alert (the
  * relay may not have shown the person's finish, `handoffRelayView.ts`), and `:retry1` for its one
  * retry.
  */
 export const HANDOFF_MESSAGE_PREFIX = "handoff:";
 export const HANDOFF_LOUD_SUFFIX = ":loud";
 export const HANDOFF_RETRY_SUFFIX = ":retry1";
+export const HANDOFF_TURN_SUFFIX = ":turn";
 
-/** The source run a handoff message names, whether it alerts, and whether it is the retry; null for any other id. */
+/** The source run a handoff message names and its marks; null for any other id. */
 export function parseHandoffMessageId(
   threadId: ThreadId,
   messageId: string,
-): { readonly runId: string; readonly loud: boolean; readonly retry: boolean } | null {
+): {
+  readonly runId: string;
+  readonly loud: boolean;
+  readonly retry: boolean;
+  /** It carries on the request its source run was still working on. */
+  readonly turn: boolean;
+} | null {
   const prefix = `${HANDOFF_MESSAGE_PREFIX}${threadId}:`;
   if (!messageId.startsWith(prefix)) return null;
   let rest = messageId.slice(prefix.length);
   const retry = rest.endsWith(HANDOFF_RETRY_SUFFIX);
   if (retry) rest = rest.slice(0, -HANDOFF_RETRY_SUFFIX.length);
   const loud = rest.endsWith(HANDOFF_LOUD_SUFFIX);
-  const runId = loud ? rest.slice(0, -HANDOFF_LOUD_SUFFIX.length) : rest;
-  return runId === "" ? null : { runId, loud, retry };
+  if (loud) rest = rest.slice(0, -HANDOFF_LOUD_SUFFIX.length);
+  const turn = rest.endsWith(HANDOFF_TURN_SUFFIX);
+  const runId = turn ? rest.slice(0, -HANDOFF_TURN_SUFFIX.length) : rest;
+  return runId === "" ? null : { runId, loud, retry, turn };
 }
 
 /**
@@ -155,19 +166,20 @@ export function sameHandoffMessage(threadId: ThreadId, left: string, right: stri
 /** More than upstream's chain of restart continuations (3, `RestartContinuation.ts`) ever makes. */
 const MAX_CONTINUATIONS = 8;
 
-/**
- * The write turn a run is, or continues after a restart (`restartContinuationOfRunId`, chained):
- * `chain` is the write turn and its continuations up to `run`, oldest first; null for any other
- * run, or a broken or looping chain.
- */
-export function handoffWriteChain(
-  threadId: ThreadId,
+/** The turn that writes a handoff's notes, and its restart continuations, oldest first. */
+export interface HandoffWriteChain {
+  readonly write: NonNullable<ReturnType<typeof parseHandoffWrite>> & {
+    /** Not a write turn: the run itself, moved while it worked, ends with the notes (`turnMove.ts`). */
+    readonly turn: boolean;
+  };
+  readonly chain: ReadonlyArray<OrchestrationV2Run>;
+}
+
+/** `run` and the runs it continues after restarts, oldest first; null for a broken or looping chain. */
+export function restartChain(
   run: OrchestrationV2Run,
   runs: ReadonlyArray<OrchestrationV2Run>,
-): {
-  readonly write: NonNullable<ReturnType<typeof parseHandoffWrite>>;
-  readonly chain: ReadonlyArray<OrchestrationV2Run>;
-} | null {
+): ReadonlyArray<OrchestrationV2Run> | null {
   const chain = [run];
   for (let current = run; current.restartContinuationOfRunId !== undefined;) {
     const prior = runs.find((candidate) => candidate.id === current.restartContinuationOfRunId);
@@ -181,8 +193,42 @@ export function handoffWriteChain(
     chain.unshift(prior);
     current = prior;
   }
+  return chain;
+}
+
+/**
+ * The write turn a run is, or continues after a restart; null for any other run. A working run whose
+ * handoff waits queued behind it (`:turn`) counts too, as its last reply is the notes: `runs` must
+ * then hold the queued runs.
+ */
+export function handoffWriteChain(
+  threadId: ThreadId,
+  run: OrchestrationV2Run,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): HandoffWriteChain | null {
+  const chain = restartChain(run, runs);
+  if (chain === null) return null;
   const write = parseHandoffWrite(threadId, chain[0]!.userMessageId);
-  return write === null ? null : { write, chain };
+  if (write !== null) return { write: { ...write, turn: false }, chain };
+  for (const queued of runs) {
+    if (queued.status !== "queued") continue;
+    const handoff = parseHandoffMessageId(threadId, queued.userMessageId);
+    if (handoff?.turn !== true || handoff.retry) continue;
+    const from = chain.findIndex((member) => member.id === handoff.runId);
+    if (from === -1) continue;
+    return {
+      write: {
+        runId: handoff.runId,
+        loud: handoff.loud,
+        fallback: true,
+        account: false,
+        resend: false,
+        turn: true,
+      },
+      chain: chain.slice(from),
+    };
+  }
+  return null;
 }
 
 /**
@@ -252,17 +298,40 @@ export function handoffBehindWrite(
       handoff !== null &&
       !handoff.retry &&
       (sourceRunId === undefined || handoff.runId === sourceRunId) &&
-      runs.some(
-        (other) => parseHandoffWriteMessageId(threadId, other.userMessageId) === handoff.runId,
-      )
+      (handoff.turn ||
+        runs.some(
+          (other) => parseHandoffWriteMessageId(threadId, other.userMessageId) === handoff.runId,
+        ))
     );
   });
 }
 
-/** The records without the queued runs: the thread as the first of them finds it. */
-export const withoutQueued = <Records extends { readonly runs: ReadonlyArray<OrchestrationV2Run> }>(
+/**
+ * The session's own wake (its background agent or command ended): what it says is buffered in that
+ * session alone, so in a fresh one its run ends empty and the result is lost. Upstream's rule too
+ * (`isClaudeProviderContinuationTurn`).
+ */
+const isSessionWake = (message: HandoffRecords["messages"][number]) =>
+  message.createdBy === "agent" && message.creationSource === "provider";
+
+/**
+ * The records without the queued runs: the thread as the first of them finds it. A queued wake of
+ * the session stays, and keeps the thread busy: it goes first, and its own turn end decides again.
+ */
+export const withoutQueued = <
+  Records extends {
+    readonly runs: ReadonlyArray<OrchestrationV2Run>;
+    readonly messages?: HandoffRecords["messages"];
+  },
+>(
   records: Records,
-): Records => ({ ...records, runs: records.runs.filter((run) => run.status !== "queued") });
+): Records => {
+  const wakes = new Set(records.messages?.filter(isSessionWake).map((message) => message.id));
+  return {
+    ...records,
+    runs: records.runs.filter((run) => run.status !== "queued" || wakes.has(run.userMessageId)),
+  };
+};
 
 /**
  * The run a tool call belongs to: the one under way. A queued follow-up is newer but has not
@@ -383,6 +452,35 @@ export function compactAtTokens(usage: ReturnType<typeof newestTokenUsage>): num
     : undefined;
 }
 
+/**
+ * Where an ordinary thread (mode `off`) hands off at a turn end. Absent for a delegated child: its
+ * turn end hands its result to the parent, and most never run again, so a fresh session is waste.
+ */
+export const fullLineOf = (
+  thread: HandoffRecords["thread"],
+  usage: ReturnType<typeof newestTokenUsage>,
+): { readonly usedTokens: number; readonly at: number } | undefined => {
+  return isDelegatedAppThread(thread) ? undefined : midTurnFullLine(usage);
+};
+
+/** Where a thread moves while its turn works (`turnMove.ts`), a delegated child's too. */
+export const midTurnFullLine = (
+  usage: ReturnType<typeof newestTokenUsage>,
+): { readonly usedTokens: number; readonly at: number } | undefined => {
+  const at = usage === undefined ? undefined : handoffFullLine(compactAtTokens(usage));
+  return usage === undefined || at === undefined ? undefined : { usedTokens: usage.usedTokens, at };
+};
+
+/**
+ * Whether a working turn's size is stored at once (`turnUsageCheckpoints.ts` holds others back for
+ * 10 s): the check before a tool call reads the stored one, and a fast turn reads from under the
+ * full line to past the compact point in less.
+ */
+export const nearCompaction = (usage: ReturnType<typeof newestTokenUsage>): boolean => {
+  const full = midTurnFullLine(usage);
+  return full !== undefined && full.usedTokens >= full.at;
+};
+
 export const threadAvailable = (thread: HandoffRecords["thread"]) =>
   thread.deletedAt === null &&
   thread.archivedAt === null &&
@@ -488,7 +586,10 @@ export function handoffDispatchDropped(
   const written =
     latest !== undefined &&
     WRITE_ENDS_BEFORE_HANDOFF.has(latest.status) &&
-    handoffWriteChain(command.threadId, latest, projection.runs)?.write.runId === handoff.runId;
+    (handoff.turn
+      ? restartChain(latest, projection.runs)?.some((run) => run.id === handoff.runId) === true
+      : handoffWriteChain(command.threadId, latest, projection.runs)?.write.runId ===
+        handoff.runId);
   return latest?.id !== handoff.runId && !written;
 }
 
@@ -511,9 +612,13 @@ export const handoffRunRemoved = (
   );
 };
 
+/** A handoff run that carries a moved turn on: it works as that turn did, so it takes steers too. */
+export const carriesMovedTurn = (threadId: ThreadId, run: { readonly userMessageId: string }) =>
+  parseHandoffMessageId(threadId, run.userMessageId)?.turn === true;
+
 /**
- * A handoff's own send (its write turn, a restart's continuation of it, or its run): a held queue
- * starts it (threadQueueGate.ts).
+ * A handoff's own send (its write turn, a restart's continuation of it, a turn being moved, or its
+ * run): a held queue starts it (threadQueueGate.ts).
  */
 export const isHandoffSend = (
   threadId: ThreadId,
@@ -529,6 +634,9 @@ export const isHandoffSend = (
   ) {
     return true;
   }
-  const source = runs.find((run) => run.id === send.restartContinuationOfRunId);
-  return source !== undefined && handoffWriteChain(threadId, source, runs) !== null;
+  return runs.some(
+    (run) =>
+      (run.id === send.restartContinuationOfRunId || run.userMessageId === send.userMessageId) &&
+      handoffWriteChain(threadId, run, runs) !== null,
+  );
 };

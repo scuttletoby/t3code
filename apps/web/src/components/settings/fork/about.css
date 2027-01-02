@@ -1,0 +1,11 @@
+/* Keep long versions copyable and both store buttons reachable in narrow settings panels. */
+#app-version h3 > span,
+#mobile-app div:has(> button[aria-haspopup]) {
+  flex-wrap: wrap;
+}
+
+#app-version code {
+  --inline-button-white-space: normal;
+  --inline-button-text-align: start;
+  overflow-wrap: anywhere;
+}

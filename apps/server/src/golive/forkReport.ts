@@ -27,7 +27,14 @@ import {
   parseSettingsFileText,
   settingsFileLegacyKeysUnreadable,
 } from "../serverSettings.ts";
-import { defaultsMarker, withPreviousDefaults } from "../fork/installDefaults.ts";
+import {
+  defaultsMarker,
+  friendDefaultsMarker,
+  handsOnMarker,
+  inactiveAutomation,
+  supervisedMarker,
+  withPreviousDefaults,
+} from "../fork/installDefaults.ts";
 import { afterLoadFailure } from "../fork/modelPolicyFile.ts";
 import { decodeSettingsFileSilently, readSettingsFile } from "../fork/settingsFileRead.ts";
 import { type ManagedSettings, unmanagedSettings } from "../policy/managedSettings.ts";
@@ -117,6 +124,8 @@ export interface ForkReport {
       readonly stopFinishedChildren: "on" | "off";
       /** Watching a pull request a delegated child links, for its parent. */
       readonly childPullRequestWatch: "on" | "off";
+      /** Running the checkout cleanup command when threads and pull requests end. */
+      readonly checkoutCleanupCommand: "on" | "off";
       /** The armed pull request sweep's mode: `dry` lists and logs, `on` also wakes. */
       readonly armedSweep: "off" | "dry" | "on";
       /** Reporting a delegated task's usage-limit stop to its parent once per account and window. */
@@ -469,8 +478,14 @@ function readSettings(
 ): { settings: ForkReport["settings"]; fork: ForkReport["fork"] } {
   // A file that is there, even empty, goes through the load’s own decode.
   let raw: string | undefined;
+  let recorded: string | undefined;
+  let threadDefaultsRecorded = false;
   let readError: string | null = null;
   try {
+    const marker = defaultsMarker(settingsPath);
+    threadDefaultsRecorded = statOf(marker) !== undefined;
+    const latest = threadDefaultsRecorded ? marker : friendDefaultsMarker(settingsPath);
+    if (statOf(latest) !== undefined) recorded = NodeFS.readFileSync(latest, "utf8");
     if (statOf(settingsPath) !== undefined) {
       raw = NodeFS.readFileSync(settingsPath, "utf8");
     }
@@ -483,10 +498,14 @@ function readSettings(
       : raw !== undefined && raw.trim() === ""
         ? "empty"
         : "present";
+  const handsOn = NodeFS.existsSync(handsOnMarker(settingsPath));
+  const supervised = handsOn || NodeFS.existsSync(supervisedMarker(settingsPath));
+  const legacyUnreadable = raw !== undefined && settingsFileLegacyKeysUnreadable(raw);
   const upgrade =
     readError === null &&
-    !NodeFS.existsSync(defaultsMarker(settingsPath)) &&
-    (raw !== undefined || hasSavedWork);
+    !legacyUnreadable &&
+    (!threadDefaultsRecorded || recorded !== "new\n") &&
+    (recorded !== undefined || supervised || raw !== undefined || hasSavedWork);
   const input = raw ?? (upgrade ? "{}" : undefined);
   const decoded =
     input === undefined
@@ -494,7 +513,18 @@ function readSettings(
       : decodeSettingsFileSilently(
           input,
           (parsed) =>
-            managed.withDefaults(upgrade ? withPreviousDefaults(parsed, managed) : parsed),
+            managed.withDefaults(
+              upgrade
+                ? withPreviousDefaults(
+                    parsed,
+                    managed,
+                    supervised,
+                    handsOn,
+                    recorded,
+                    threadDefaultsRecorded,
+                  )
+                : parsed,
+            ),
           decodePersistedSettings,
         );
   let parseWarning: string | null = null;
@@ -502,7 +532,7 @@ function readSettings(
     parseWarning = `settings.json could not be read: ${readError}`;
   } else if (decoded !== undefined && Exit.isFailure(decoded)) {
     parseWarning = Cause.pretty(decoded.cause);
-  } else if (raw !== undefined && settingsFileLegacyKeysUnreadable(raw)) {
+  } else if (legacyUnreadable) {
     parseWarning = "The legacy provider or source control keys do not decode.";
   }
   if (parseWarning !== null) {
@@ -523,16 +553,13 @@ function readSettings(
           ...managed.defaults,
           continueThreadsAfterServerUpdate: false,
           automaticUpdates: false,
+          ...inactiveAutomation,
           usageHistoryRetentionDays: "unlimited",
           requireConnectDeviceApproval: true,
           enablePreviewTunnel: false,
           enableAgentBrowserAccess: false,
           defaultRuntimeMode: "approval-required",
-          modelPolicy: afterLoadFailure(
-            decoded ?? Exit.fail(readError),
-            raw ?? "",
-            managed.defaults,
-          ),
+          modelPolicy: afterLoadFailure(decoded ?? Exit.fail(readError), raw ?? "", managed),
         }
       : decoded !== undefined && Exit.isSuccess(decoded)
         ? decoded.value
@@ -579,6 +606,7 @@ function readSettings(
     activityProbe: onOff("activityProbe"),
     stopFinishedChildren: onOff("stopFinishedChildren"),
     childPullRequestWatch: onOff("childPullRequestWatch"),
+    checkoutCleanupCommand: onOff("checkoutCleanupCommand"),
     armedSweep: settings.armedSweep.mode,
     limitReportOnce: onOff("limitReportOnce"),
   } as const;

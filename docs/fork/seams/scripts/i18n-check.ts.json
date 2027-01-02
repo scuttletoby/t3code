@@ -1,0 +1,6 @@
+{
+  "why": "#3375: the fork's interface texts live in its own files (translations/fork/<area>/), not in upstream's language files: the check reads both.",
+  "added": [
+    "import \"./fork-i18n-check.ts\"; // Fork: checks upstream's files and the fork's own texts together."
+  ]
+}

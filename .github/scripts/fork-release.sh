@@ -12,6 +12,9 @@
 #                           here (uploaded, same size and sha256), a published TAG, a published release that is not below
 #                           VERSION, or an upstream base that is no longer released (a nightly
 #                           withdrawn during the build), then publishes draft ID as the latest release.
+#   tidy MODE               After a publish: old builds leave the releases list (#3240; tidy_plan says which). MODE
+#                           list (or empty) only names them, delete removes them. Tags always stay. Nothing
+#                           goes before .github/scripts/fork-release-tidy.json names a floor, and nothing older than it.
 #   check-bundle DIR        The server bundle DIR (apps/server/dist) outside DIR/client must name
 #                           REPOSITORY as its release repository.
 #   check-archives DIR      The `t3` program of every CLI archive in DIR must name REPOSITORY.
@@ -378,10 +381,16 @@ drop_drafts() { # drop_drafts TAG
   [[ -n "$ids" ]] || echo "No leftover draft for $tag."
 }
 
+# electron-builder writes one files[].url per package and a path for older clients.
+feed_names() {
+  sed -n -e 's/^ *- url: *//p' -e 's/^path: *//p' "$1" | tr -d "'\"" | sort -u
+}
+
 # release_files: the files RELEASE_FILES names, in the array files. Every pattern has to match, and a
 # name is one GitHub keeps as it is.
 release_files() {
-  local pattern matches file
+  local pattern matches file names name
+  local -A shipped=()
   files=()
   while IFS= read -r pattern; do
     [[ -n "$pattern" ]] || continue
@@ -391,7 +400,68 @@ release_files() {
   ((${#files[@]})) || die "RELEASE_FILES names no file; nothing was changed."
   for file in "${files[@]}"; do
     [[ -f "$file" && "${file##*/}" =~ ^[0-9A-Za-z._-]+$ ]] || die "'$file' is not a file with a plain name; nothing was changed."
+    shipped["${file##*/}"]=1
   done
+  for file in "${files[@]}"; do
+    case "${file##*/}" in latest.yml|latest-linux.yml|latest-mac.yml) ;; *) continue ;; esac
+    names="$(feed_names "$file")"
+    [[ -n "$names" ]] || die "$file names no update files."
+    while IFS= read -r name; do
+      [[ "$name" =~ ^[0-9A-Za-z._-]+$ && -n "${shipped[$name]:-}" ]] || die "$file names an unpublished file: $name"
+    done <<< "$names"
+  done
+}
+
+# The publish job holds the lock. A draft, skipped build or withdrawn release
+# must never become the comparison point, even when reusing an old artifact.
+release_changes() {
+  local sha="$1" previous="" published tag repo="${GITHUB_SERVER_URL:-https://github.com}/$REPOSITORY"
+  published="$(releases '.[] | select(.draft == false and .prerelease == false) | "\(.published_at) \(.tag_name)"' | LC_ALL=C sort -r)"
+  while read -r _ tag; do
+    if [[ "$tag" =~ $fork_re ]]; then previous="$tag"; break; fi
+  done <<< "$published"
+  [[ -n "$previous" ]] || return 0
+
+  # The workflow checkout is shallow and may be a different commit. Fetch only
+  # commit objects in a separate repository, never checking out the released code.
+  (
+    git init -q --bare "$mac_work/history"
+    cd "$mac_work/history"
+    git_retry fetch -q --no-tags --filter=tree:0 "$repo.git" "refs/tags/$previous:refs/tags/$previous" "$sha"
+    git log --left-right --format='%m%s' "$previous...$sha" > "$mac_work/subjects"
+  )
+  echo
+  echo "<details><summary>What changed in this build</summary>"
+  echo
+  echo "[All changes since $previous]($repo/compare/$previous...$sha)"
+  # An upstream rebase rewrites the fork's commit IDs. Cancel matching
+  # subjects on opposite sides once each, retaining genuinely new repeats.
+  awk -v headline="$mac_work/headline" '
+    NR == FNR { if (/^</) old[substr($0,2)]++; next }
+    /^>/ {
+      title = substr($0,2)
+      if (old[title]-- > 0) next
+      app = title ~ /^(feat|fix|perf|revert)(\((web|desktop|mobile|server|app|ui|cli|settings|threads|providers?|chat|assistant|slots|updates?)\))?!?: /
+      sub(/^(feat|fix|perf|revert)(\([^)]+\))?!?: /, "", title)
+      if (app) user[++u] = title
+      else other[++n] = title
+    }
+    END {
+      print (u ? user[1] : other[1]) > headline
+      print "\n### In the app\n"
+      if (!u) print "No app changes listed."
+      for (i=1; i<=u && i<=12; i++) print "- " user[i]
+      if (u>12) print "\nSee the comparison above for " u-12 " more."
+      if (n) {
+        print "\n<details><summary>Other changes (" n ")</summary>\n"
+        for (i=1; i<=n && i<=20; i++) print "- " other[i]
+        if (n>20) print "\nSee the comparison above for " n-20 " more."
+        print "\n</details>"
+      }
+    }
+  ' "$mac_work/subjects" "$mac_work/subjects"
+  echo
+  echo "</details>"
 }
 
 cmd_draft() {
@@ -399,15 +469,24 @@ cmd_draft() {
   release_files
   mac_temp
   # GitHub refuses notes over 125000 characters: a longer list of changes ends at its last whole line.
-  cp "$notes" "$mac_work/notes"
-  if (($(stat -c %s "$notes") > 124000)); then
-    head -c 124000 "$notes" | sed '$d' > "$mac_work/notes"
+  { cat "$notes"; release_changes "$sha"; } > "$mac_work/full"
+  # Distinguish frequent releases by their first app change (else the first other change).
+  # Keep the full tag in the title: installed desktops use it to identify their release notes.
+  local headline="" title="Update files"
+  if [[ -s "$mac_work/headline" ]]; then
+    read -r headline < "$mac_work/headline"
+    if ((${#headline} > 80)); then headline="${headline:0:79}…"; fi
+    if [[ -n "$headline" ]]; then title+=" — $headline"; fi
+  fi
+  cp "$mac_work/full" "$mac_work/notes"
+  if (($(stat -c %s "$mac_work/full") > 124000)); then
+    head -c 124000 "$mac_work/full" | sed '$d' > "$mac_work/notes"
     echo "(The list is cut here: too long for a release.)" >> "$mac_work/notes"
   fi
   while :; do
     code=0
     gh_try -X POST "repos/$REPOSITORY/releases" -f "tag_name=$tag" -f "target_commitish=$sha" \
-      -f "name=T3 Code $tag" -F "body=@$mac_work/notes" -F draft=true -F prerelease=false --jq .id || code=$?
+      -f "name=$title ($tag)" -F "body=@$mac_work/notes" -F draft=true -F prerelease=false --jq .id || code=$?
     ((code)) || break
     if ((code != 1)) || ! gh_pause "$try" "Draft $tag"; then die "Could not create the draft of $tag: $gh_err"; fi
     drop_drafts "$tag" # the failed try may have made one
@@ -462,6 +541,84 @@ cmd_publish() {
     echo "published=true"
     echo "latest=true"
   } >> "$OUTPUT"
+}
+
+# tidy_plan LATEST FLOOR: reads the published fork releases (JSON objects) and prints one line each, newest first:
+# "remove|keep ID TAG PUBLISHED REASON". A release stays while it is one of these:
+# - the latest, or one of the 3 newest: a step back from a bad build, and the pair fork-windows-install.yml tests;
+# - replaced less than 3 hours ago: a server that found it waits up to 2 h 10 min for a quiet moment and then
+#   downloads that very build (AUTO_UPDATE_MAX_QUIET_WAIT_MS and AUTO_UPDATE_PAUSE_WAIT_MS in autoUpdate.ts);
+# - the last build of one of the 7 newest days (UTC) with a release: a way back to before a bad day;
+# - the last build on its upstream version: refuse_older compares with it;
+# - built from the latest one's commit: fork-follow-report.sh wants a release for each tag there.
+# - FLOOR or older: an app from before it can only install its own version on a computer it reaches over SSH
+#   (archiveVersion in DesktopSshEnvironment.ts). From FLOOR on, an app takes a newer build when its own is gone.
+#   These come last, so "older than the floor" names exactly what only the floor keeps. Without FLOOR all stay.
+tidy_plan() {
+  jq -rs --arg latest "$1" --arg floor "$2" --argjson now "${FORK_RELEASE_NOW:-$(date +%s)}" '
+    sort_by(.published_at) | reverse
+    | (map(.published_at[0:10]) | unique | reverse | .[0:7]) as $days
+    | (map(select(.tag_name == $latest))[0].target_commitish) as $commit
+    | (map(select(.tag_name == $floor))[0].published_at) as $from
+    | . as $all | range(length) as $i | $all[$i]
+    | .published_at[0:10] as $day | (.tag_name | sub("[-.]fork[.][0-9]+$"; "")) as $base
+    | (if .tag_name == $latest then "the latest"
+       elif $i < 3 then "one of the 3 newest"
+       elif ($all[$i - 1].published_at | fromdateiso8601) > $now - 3 * 3600 then "replaced less than 3 hours ago"
+       elif ($days | index($day)) and $all[$i - 1].published_at[0:10] != $day then "the last of its day"
+       elif all($all[0:$i][]; .tag_name | startswith($base + ".fork.") or startswith($base + "-fork.") | not)
+         then "the last on its upstream version"
+       elif .target_commitish == $commit then "the commit of the latest"
+       elif $floor == "" then "no floor is set"
+       elif .tag_name == $floor then "the floor"
+       elif .published_at <= $from then "older than the floor"
+       else null end) as $why
+    | "\(if $why then "keep" else "remove" end) \(.id) \(.tag_name) \(.published_at) \($why // "-")"'
+}
+
+# Runs in the publish job, so under its lock: no other publish or macOS swap is at work. Each delete stands
+# alone, oldest first, so a stopped run leaves a shorter list and the next release goes on from there.
+cmd_tidy() {
+  local mode="${1:-list}" max=30 latest plan verb id tag at why kept=0 held=0 old=() done=0 floor
+  local config="${FORK_RELEASE_TIDY_CONFIG:-$(dirname "${BASH_SOURCE[0]}")/fork-release-tidy.json}"
+  [[ "$mode" == list || "$mode" == delete ]] || die "tidy: '$mode' is not list or delete; nothing was removed."
+  floor="$(jq -er '.floor | strings' "$config")" || die "tidy: could not read the floor in ${config##*/}; nothing was removed."
+  [[ -z "$floor" || "$floor" =~ $fork_re ]] || die "tidy: the floor '$floor' is not a fork release tag; nothing was removed."
+  plan="$(releases ".[] | select((.draft or .prerelease) | not) | select(.tag_name | test(\"${fork_re//\\/\\\\}\"))
+    | {id, tag_name, published_at, target_commitish}")"
+  if [[ -z "$floor" ]]; then
+    echo "::notice::tidy: ${config##*/} names no floor: nothing was removed."
+  elif [[ -n "$plan" ]] && ! jq -es --arg floor "$floor" 'any(.tag_name == $floor)' <<< "$plan" > /dev/null; then
+    die "tidy: the floor $floor is not in the list of releases; nothing was removed."
+  fi
+  latest="$(latest_tag)"
+  plan="$(tidy_plan "$latest" "$floor" <<< "$plan")" || die "tidy: could not read the list of releases; nothing was removed."
+  # Someone who made an older build the latest is going back: the way there stays whole.
+  read -r _ _ tag _ <<< "$plan"
+  if [[ "$tag" != "$latest" ]]; then
+    echo "::notice::tidy: the latest release is $latest, not the newest (${tag:-none}): nothing was removed."
+    return 0
+  fi
+  while read -r verb id tag at why; do
+    if [[ "$verb" == remove ]]; then old=("$id $tag $at" "${old[@]}"); else kept=$((kept + 1)); fi
+    if [[ "$why" == "older than the floor" || "$why" == "no floor is set" ]]; then held=$((held + 1)); fi
+  done <<< "$plan"
+  {
+    echo "### Old builds in the releases list"
+    echo
+    echo "$kept stay ($held of them only for the floor, ${floor:-not set}), ${#old[@]} can go (mode: $mode, at most $max a run, oldest first; tags stay)."
+    echo
+    echo '```'
+    echo "$plan"
+    echo '```'
+  } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+  [[ "$mode" == delete ]] || return 0
+  for why in "${old[@]:0:max}"; do
+    read -r id tag _ <<< "$why"
+    gh_delete "repos/$REPOSITORY/releases/$id" || die "Could not remove the release of $tag after $done; the next release goes on."
+    done=$((done + 1))
+    echo "Removed the release of $tag."
+  done
 }
 
 # Every release reaches the app's stable track and the auto-updating PC agents, so only reviewed code
@@ -585,7 +742,7 @@ feed_version() { sed -n 's/^version: *//p' "$1" | head -n 1 | tr -d "'\""; }
 feed_whole() {
   local name names
   [[ "$(feed_version "$1")" == "$2" ]] || return 1
-  names="$(sed -n -e 's/^ *- url: *//p' -e 's/^path: *//p' "$1" | tr -d "'\"" | sort -u)"
+  names="$(feed_names "$1")"
   [[ -n "$names" ]] || return 1
   while IFS= read -r name; do
     [[ "$name" =~ $mac_file_re && -n "${asset_id[$name]:-}" ]] || return 1
@@ -752,15 +909,21 @@ cmd_mac_state() {
 }
 
 cmd_mac_sums() {
-  local tag="${1:?tag}" dir="${2:?directory}" from=SHA256SUMS
+  local tag="${1:?tag}" dir="${2:?directory}" from=SHA256SUMS latest
   mac_temp
-  read_release "$tag"
-  [[ -n "${asset_id[SHA256SUMS]:-}" ]] || from=SHA256SUMS.new
-  [[ -n "${asset_id[$from]:-}" ]] || die "$tag has no SHA256SUMS."
-  fetch_asset "$from" "$mac_work/old"
+  latest="$(latest_tag)"
+  if [[ "$latest" == "$tag" ]]; then
+    read_release "$tag"
+    [[ -n "${asset_id[SHA256SUMS]:-}" ]] || from=SHA256SUMS.new
+    [[ -n "${asset_id[$from]:-}" ]] || die "$tag has no SHA256SUMS."
+    fetch_asset "$from" "$mac_work/old"
+  else # mac-add adds nothing then, and tidy may have removed the release
+    echo "::notice::$tag is no longer the latest release ($latest is): only the macOS files are listed."
+    : > "$mac_work/old"
+  fi
   {
-    grep -vE '  T3-Code-[^ ]*-arm64\.(zip|dmg)$' "$mac_work/old" || true
-    (cd "$dir" && sha256sum -- T3-Code-*-arm64.zip T3-Code-*-arm64.dmg)
+    grep -vE '  T3-Code-([^ ]*-arm64\.(zip|dmg)|Mac\.dmg)$' "$mac_work/old" || true
+    (cd "$dir" && sha256sum -- T3-Code-*-arm64.zip T3-Code-*-arm64.dmg | sed '/-arm64\.dmg$/ { p; s/  .*/  T3-Code-Mac.dmg/; }')
   } > "$dir/SHA256SUMS"
   cat "$dir/SHA256SUMS"
 }
@@ -791,6 +954,8 @@ cmd_mac_add() {
       upload_asset "$file" "$name"
     done
     [[ -z "${asset_id[SHA256SUMS.new]:-}" ]] || remove_asset SHA256SUMS.new
+    [[ -z "${asset_id[T3-Code-Mac.dmg.new]:-}" ]] || remove_asset T3-Code-Mac.dmg.new
+    upload_asset "$dir/T3-Code-$version-arm64.dmg" T3-Code-Mac.dmg.new
     upload_asset "$dir/SHA256SUMS" SHA256SUMS.new
     finish_swap SHA256SUMS
     upload_asset "$dir/latest-mac.yml" latest-mac.yml.new
@@ -805,6 +970,7 @@ cmd_mac_add() {
   # A feed of VERSION in place stays; a latest-mac.yml.new beside it is left over.
   if ((mac_feed_ok)) && [[ -n "${asset_id[latest-mac.yml.new]:-}" ]]; then remove_asset latest-mac.yml.new; fi
   finish_swap latest-mac.yml
+  finish_swap T3-Code-Mac.dmg
   for name in "${!asset_id[@]}"; do
     if [[ "$name" =~ $mac_file_re && "$name" != *"-$version-arm64."* ]]; then remove_asset "$name"; fi
   done
@@ -818,6 +984,7 @@ case "$command" in
   remove-drafts) cmd_remove_drafts "$@" ;;
   draft) cmd_draft "$@" ;;
   publish) cmd_publish "$@" ;;
+  tidy) cmd_tidy "$@" ;;
   check-bundle) cmd_check_bundle "$@" ;;
   check-archives) cmd_check_archives "$@" ;;
   on-main) cmd_on_main "$@" ;;

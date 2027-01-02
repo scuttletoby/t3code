@@ -25,22 +25,20 @@
 #     bypass, with a PR comment and bypass:"merge-policy" in the jsonl). No lens judge, no full run on
 #     main's tip, no branch update: strict up-to-date is off (ruleset 27224171) and the PR's own CI is the merge proof.
 #   - RED and MERGEABLE (owner 12-18 addendum: a failure the change did not cause never makes a PR wait): see red()
-#     below. Once per head and set of failed runs: `gh run rerun --failed` (flaky test, lost runner, infra: the cheap
-#     fix first; never a superseded run: a newer run of its workflow is on the head). Still red after it: each failed check is judged (classify): UNRELATED when (a) the same job fails
-#     at the same step in main's newest completed workflows.baseNightly run (main is red there too: the change did not
-#     cause it), or (b) it is not a test/build/lint job (MF_TEST_JOBS) and shows an infra sign (cancelled, timed out,
-#     startup failure, no failed step, or a failed setup step: runner, quota, checkout). A test job that did not run
-#     is never unrelated: tests of the changed code must pass. Never judged unrelated, whatever the cause: the secret
-#     scan (public repo floor), the schema, outside-PR and issue-name checks, Changes. Every failed check unrelated
+#     below. Judge the first red once per head and set of failed runs. Never re-run jobs. newest-checks.jq drops
+#     superseded cancellations but keeps distinct failures. UNRELATED requires the same failed step on the base
+#     branch's newest completed workflows.baseNightly run or explicit infrastructure evidence in a non-test job
+#     (cancelled, timed out, startup failure or a failed setup step). A test that did not run stays red.
+#     checks.never (secret scan, outside PR, Changes) always blocks. Configured night-only failures (including
+#     the fork's schema and issue-name checks) are handled separately by the nightly audit. Every failure eligible
 #     and the full tier ran: OWNER BYPASS: a PR comment that
 #     lists each check, its cause and evidence, one follow-up issue per check (label ci:unrelated-failure; an open
 #     one with the same title gets a comment instead), a jsonl line with bypass, then `gh pr merge --admin
 #     --match-head-commit`, then labels review:deferred-nightly + ci:bypass-unrelated. Unrelated but no full run (no
 #     fork-full-result ran): as CHEAP below, fork:merge-ready (when off and not taken off) and one head run (the affected
 #     tests must run).
-#     Any related failure: left red (the slot filler's fix-red). A PR that merges green after the conveyor's rerun
-#     gets a "flaky" follow-up issue for the checks that failed first. Only while $S/merge-fast-bypass holds "on"
-#     (rm it = red PRs are left red again).
+#     Related or unknown failures stay red for the writer. Only while $S/merge-fast-bypass holds "on" (remove
+#     it to leave all red PRs alone).
 #   - CHEAP (fork-ci-result green, no passed fork-full-result: a run from before every push ran the full run, #1858,
 #     whose re-run keeps its old workflow file, a stacked PR retargeted to main, or a run whose full part was skipped)
 #     and MERGEABLE: fork:merge-ready when it is off and was not taken off (once per head, $FF), then at most ONE head
@@ -49,7 +47,7 @@
 #     which makes it GREEN). A head run runs what the PR's own run would for its change (#2228); still at most MF_HEAD_RUNS (2) are sent per conveyor call against a burst (failed dispatches do not count), and
 #     none while a run of that workflow on the head is unfinished. A finished head run (workflow_dispatch) on the head,
 #     whoever sent it, with the head still CHEAP (no passed fork-full-result): logged once ("ended"), never re-sent
-#     (push, or re-run it by hand). A refusal that cannot change for that commit (its workflow file has no
+#     (push a fix). A refusal that cannot change for that commit (its workflow file has no
 #     `head` input or no workflow_dispatch): "refused", logged once. Any other failed dispatch: logged once per head
 #     ("error"), tried again quietly each run. A head that moved before the dispatch: next run.
 #   - BEHIND only (#880 S4): a ready PR that cannot merge as it is only because main moved on gets GitHub's update
@@ -63,7 +61,7 @@
 #     A GREEN merge and an owner bypass happen only while it is on. Off (taken_off): someone took it off when the
 #     conveyor put it on at this head ($FF) or the label's newest event is a removal that is not the conveyor's own
 #     ($SELF: lines from before 12-19, when the CHEAP path took it off to put it back) = HELD on every path, new heads
-#     too (a push to a held PR: the label is not put back): no label, rerun, head run, bypass or merge; auto-merge
+#     too (a push to a held PR: the label is not put back): no label, head run, bypass or merge; auto-merge
 #     turned off; logged once per head ($RO). Never on (no label event at all on the PR): the label goes on, once per
 #     head ($FF), on every path (CHEAP, GREEN, bypass): the label is on unless someone takes it off (12-19: #1858 only
 #     removed the extra run, not this policy; a new PR's first verdict is GREEN now, so this is where it gets the
@@ -74,11 +72,14 @@
 #     the agents' login is the same account, so a removal is told apart by $SELF, not by its actor. Putting the label
 #     back merges it. Right before every merge call (green, --admin retry, bypass) the PR is read again (fresh): same
 #     head, same verdict, mergeable, fork:merge-ready on, no hold label; before each --admin call the hold is read again.
-# State question: run again = the same PRs judged anew (a merged PR is gone from the list; the conflict file asks
-# catch-up once per head+tip). Stopped half-way: at worst a jsonl line without a merge (the line has merged:false
-# until the merge is read back; the next run merges it and writes a merged line). A bypass comment, its follow-up
-# issues and jsonl line are posted once per head and kind ($PO): a stop or a refused merge after them never posts them
-# twice; their words stay true without a merge ("cleared for", "merging"). A head run is recorded ($HR) only after
+# State question: $RF keeps verdicts. Old rerun lines have no effect. A bypass needs evidence for the exact failed
+# jobs, so an old verdict without evidence, a new attempt or missing state requires a fresh judgement.
+# A failed evidence read leaves only an unreadable marker in $RF to suppress repeated logs. The next invocation
+# tries the read again. A successful empty result counts as evidence.
+# A merged PR is gone from the list. The conflict file asks catch-up once per head+tip. For a red bypass, match
+# the follow-up body and check for comments whose writes may have lost their replies before posting again. After
+# posting ($PO), a refused merge can resume without posting again. The audit line has merged:false until the
+# merge is read back. A head run is recorded ($HR) only after
 # GitHub took the dispatch, and none is sent while GitHub lists a run of that workflow on the head unfinished or a
 # finished head run there: a stop before or after the dispatch, a lost $HR, or a run not listed yet (seconds) costs at
 # most one second run of that head, never a loop. A $SELF line left by a
@@ -135,7 +136,7 @@ TESTJOBS=${C[22]}   # jq regex: jobs whose own failure is never infra-bypassed (
 NEVER=${C[23]}   # never bypassed: a public repository's secret scan, outside PRs, the job selector
 # Night-only (owner 12-18, "playtest mode"): these checks and steps do not block a fast-lane merge; the nightly audit runs
 # them on the base branch and fixes or files what they find. A failed check whose name matches NIGHT_CHECKS, or whose
-# failed step matches NIGHT_STEPS, counts as unrelated at once (no rerun first: they are not flaky, they are not run by day).
+# failed step matches NIGHT_STEPS, is left to the nightly audit.
 # A step that runs many test files (NIGHT_TEST_STEPS): night-only when every file its log names as failed ("##[error]<file>
 # failed (exit N)", the fork test runner's error line) matches NIGHT_TESTS.
 NIGHT_CHECKS=${C[24]}; NIGHT_STEPS=${C[25]}; NIGHT_TEST_STEPS=${C[26]}; NIGHT_TESTS=${C[27]}
@@ -149,7 +150,7 @@ UP="$S/merge-fast-updates"   # "<n> <head> <main tip>": GitHub answered an updat
 PO="$S/merge-fast-posted"   # "<n> <head> <bypass|policy>": that bypass's comment (+ issues, jsonl line) is posted
 declare -A TK=()   # taken_off's answer per "<n> <head>" this run
 CU_BIN="${MF_CU_BIN:-$HOME/.local/lib/slot-filler/catch-up-rebase}"; CU_CFG="${MF_CU_CONFIG:-$HOME/.config/slot-filler/config.json}"
-RF="$S/merge-fast-reruns"
+RF="$S/merge-fast-reruns"   # retain the old path for existing judged records
 # The hold check: mh_runs + merge_held copied word for word from merge-hold-lib.sh (merge-fast.test.sh fails when they
 # differ). Copied, not sourced: a sourced file is one level too deep for actions-disable-guard, and agents run the test.
 MH_DIR="$S"; MH_REPO="$R"
@@ -200,7 +201,7 @@ list_prs(){ # the open PRs on the base branch into LIST, once per round: every p
   # Keep only open PRs' lines in the per-PR records (a full list only: under the limit).
   if [ "$(jq length <<<"$LIST")" -lt 100 ]; then
     o=" $(jq -r '[.[].number]|join(" ")' <<<"$LIST") "
-    for f in "$RO" "$PO" "$SELF" "$HR" "$UP"; do
+    for f in "$RO" "$PO" "$SELF" "$HR" "$UP" "$RF"; do
       [ -s "$f" ] || continue
       awk -v o="$o" 'index(o, " " $1 " ")' "$f" >"$f.tmp" && mv -f "$f.tmp" "$f"
     done
@@ -225,11 +226,11 @@ tip(){ # the base branch's tip into TIP: read once per round and again after eac
 fresh(){ # <n>: the PR read now, "<verdict> <head> <mergeable> <ready label on> <hold label on>"; run right before
   # every merge call: a merge goes ahead only on "<expected verdict> <head> MERGEABLE true false".
   gh_ pr view "$1" -R "$R" --json state,headRefOid,mergeable,statusCheckRollup,labels \
-    --jq "($CK) as \$a | $TAIL+\" \"+([.labels[].name]|index($READYJ) != null|tostring)+\" \"+([.labels[].name]|any(IN($HOLD_LABELS[]))|tostring)"
+    --jq "($CK) as \$a | $TAIL+\" \"+([.labels[].name]|index($READYJ) != null|tostring)+\" \"+([.labels[].name]|any(IN(${HOLD_LABELS}[]))|tostring)"
 }
 taken_off(){ # <n> <head>, fork:merge-ready off: 0 = held (someone took it off: $RO line, logged once, auto-merge
   # off); 1 = not taken off (never on, or the conveyor's own removal); 2 = unknown (label events unreadable: logged
-  # once per head; nothing is labelled, re-run, bypassed or merged this run; also when the label is off but its
+  # once per head; nothing is labelled, bypassed or merged this run; also when the label is off but its
   # newest event put it on). 1 means no label event at all, or the newest a removal of the conveyor's own ($SELF).
   # One answer per head per run.
   local n=$1 h=$2 e why a=""
@@ -252,7 +253,7 @@ taken_off(){ # <n> <head>, fork:merge-ready off: 0 = held (someone took it off: 
   fi
   echo "$n $h" >>"$RO"; TK[$n $h]=0
   gh_ pr merge "$n" -R "$R" --disable-auto >/dev/null 2>&1 && a="; auto-merge turned off"
-  log "#$n fast: held: $READY taken off at ${h:0:12} ($why$a): not labelled, re-run, bypassed or merged; put the label back to merge"
+  log "#$n fast: held: $READY taken off at ${h:0:12} ($why$a): not labelled, bypassed or merged; put the label back to merge"
   return 0
 }
 add_ready(){ # <n> <head> <what>: put fork:merge-ready on (the merge switch; it starts no run); recorded once it is on.
@@ -274,7 +275,7 @@ head_run(){ # <n> <head> <what>: at most one head run of $FULLWF at this head (i
   jq -e 'any(.[]; .status != "completed")' <<<"$runs" >/dev/null && return 1   # a run on this head is not finished
   if jq -e 'any(.[]; .event == "workflow_dispatch")' <<<"$runs" >/dev/null; then   # a head run ended, still CHEAP
     sed -i "/^$n $h\( error\)\?\$/d" "$HR" 2>/dev/null; echo "$n $h ended" >>"$HR"   # logged once, never re-sent
-    log "#$n fast: a workflow_dispatch run of $FULLWF at ${h:0:12} (its head run) ended without a passed $FULLRES: not sent again (push, or re-run it by hand)"
+    log "#$n fast: a workflow_dispatch run of $FULLWF at ${h:0:12} (its head run) ended without a passed $FULLRES: not sent again (push a fix)"
     return 0
   fi
   grep -qxF "$n $h" "$HR" 2>/dev/null && return 0   # sent, not listed yet
@@ -321,23 +322,45 @@ ready_off(){ # <n> <head>: a head that would merge (green, or a bypass) but fork
 }
 
 BODY="$S/merge-fast-body.md"   # comment and issue texts go through this file (--body-file)
-follow_up(){ # <title> <body>: one open issue per title (label $IL); an open one with that title gets a comment
-  local l num; l=$(gh_ issue list -R "$R" --state open --label "$IL" --limit 100 --json number,title) || return 1
-  num=$(jq -r --arg t "$1" '[.[]|select(.title==$t)|.number][0] // empty' <<<"$l"); echo "$2" >"$BODY"
-  if [ -n "$num" ]; then gh_ issue comment "$num" -R "$R" --body-file "$BODY" >/dev/null && echo "#$num"
+# If a write lost its reply, look for the exact comment before posting again. No extra read on the first attempt.
+comment_once(){ # <pr|issue> <target> <PR number> <head>
+  local pending="$3 $4 commenting $1 $2" comments
+  if grep -qxF "$pending" "$PO" 2>/dev/null; then
+    comments=$(gh_ api "repos/$R/issues/$2/comments?per_page=100" --paginate --slurp) || return 1
+    jq -e --rawfile body "$BODY" 'any(.[][]; (.body|rtrimstr("\n"))==($body|rtrimstr("\n")))' <<<"$comments" >/dev/null && return 0
+  else
+    echo "$pending" >>"$PO" || return 1
+  fi
+  if [ "$1" = pr ]; then gh_ pr comment "$2" -R "$R" --body-file "$BODY" >/dev/null
+  else gh_ issue comment "$2" -R "$R" --body-file "$BODY" >/dev/null; fi
+}
+follow_up(){ # <title> <body> <PR number> <head>: reuse the issue or comment if a previous attempt got that far
+  local l num
+  l=$(gh_ issue list -R "$R" --state open --label "$IL" --limit 100 --json number,title,body) || return 1
+  num=$(jq -r --arg t "$1" '[.[]|select(.title==$t)|.number][0] // empty' <<<"$l") || return 1
+  echo "$2" >"$BODY" || return 1
+  if [ -n "$num" ]; then
+    jq -e --argjson n "$num" --arg b "$2" 'any(.[]; .number==$n and (.body|rtrimstr("\n"))==$b)' <<<"$l" >/dev/null \
+      || comment_once issue "$num" "$3" "$4" || return 1
+    echo "#$num"
   else gh_ issue create -R "$R" --title "$1" --label "$IL" "${ILA[@]}" --body-file "$BODY"; fi
 }
-MAINJOBS=""; MAINREAD=0
+MAINJOBS=""; MAINRC=""
 main_jobs(){ # MAINJOBS: jobs {n,c,f,u} of the base branch's newest completed $MAINWF run, read once per conveyor run
-  # (call it outside $(...), or the answer is lost); empty = unknown
-  [ "$MAINREAD" = 1 ] && return 0
-  MAINREAD=1
-  local id; id=$(gh_ api "repos/$R/actions/workflows/$MAINWF/runs?branch=$BASE&status=completed&per_page=1" --jq '.workflow_runs[0].id // empty' 2>/dev/null)
-  [ -n "$id" ] || return 0
-  MAINJOBS=$(gh_ api "repos/$R/actions/runs/$id/jobs?per_page=100" --jq "[.jobs[]|{n:(.name|split(\" / \")|last),c:.conclusion,f:([.steps[]?|select(.conclusion==\"failure\")|.name][0]//\"\"),u:.html_url}]" 2>/dev/null)
+  # Cache the status too. A failed read must keep every PR relying on it red for this invocation.
+  [ -z "$MAINRC" ] || return "$MAINRC"
+  MAINRC=1
+  local id; id=$(gh_ api "repos/$R/actions/workflows/$MAINWF/runs?branch=$BASE&status=completed&per_page=1" --jq '.workflow_runs[0].id // empty' 2>/dev/null) || return 1
+  if [ -z "$id" ]; then
+    MAINJOBS='[]'
+  else
+    MAINJOBS=$(gh_ api "repos/$R/actions/runs/$id/jobs?per_page=100" --jq "[.jobs[]|{n:(.name|split(\" / \")|last),c:.conclusion,f:([.steps[]?|select(.conclusion==\"failure\")|.name][0]//\"\"),u:.html_url}]" 2>/dev/null) || return 1
+    [ -n "$MAINJOBS" ] || return 1
+  fi
+  MAINRC=0
 }
 declare -A CL=()   # classify's answer per "<check name>|<job id>" this run (a finished job never changes)
-classify(){ # <check name> <job id> -> CAUSE: "night <why>" | "main <evidence>" | "infra <evidence>" | "related <why>"
+classify(){ # <check name> <job id> -> CAUSE: "night <why>" | "main <evidence>" | "infra <evidence>" | "related <why>" | "unreadable <what>"
   # (call it outside $(...), or the answer is not kept)
   local k="$1|$2"
   [ -n "${CL[$k]:-}" ] || { classify_once "$1" "$2"; CL[$k]=$CAUSE; }
@@ -347,40 +370,46 @@ classify_once(){ # <check name> <job id> -> CAUSE, read from GitHub (classify ke
   local j c f m
   if [[ "$1" =~ $NIGHT_CHECKS ]]; then CAUSE="night-only check (owner 12-18): the nightly audit runs it"; return; fi
   j=$(gh_ api "repos/$R/actions/jobs/$2" --jq '"\(.conclusion)\t\([.steps[]?|select(.conclusion=="failure")|.name][0]//"")"' 2>/dev/null) \
-    || { CAUSE="related job $2 unreadable"; return; }
+    || { CAUSE="unreadable job $2"; return; }
   c=${j%%$'\t'*}; f=${j#*$'\t'}
   if [ -n "$f" ] && [[ "$f" =~ $NIGHT_STEPS ]]; then CAUSE="night-only step ($f, owner 12-18): the nightly audit runs it"; return; fi
   if [ -n "$f" ] && [[ "$f" =~ $NIGHT_TEST_STEPS ]]; then
-    local t ft="" lst; lst=$(gh_ api "repos/$R/actions/jobs/$2/logs" --allow-escape-sequences 2>/dev/null | sed -n 's/.*##\[error\]\([^ ]*\) failed (exit [0-9]*).*/\1/p' | sort -u)
+    local t ft="" lst
+    lst=$(set -o pipefail; gh_ api "repos/$R/actions/jobs/$2/logs" --allow-escape-sequences 2>/dev/null | sed -n 's/.*##\[error\]\([^ ]*\) failed (exit [0-9]*).*/\1/p' | sort -u) \
+      || { CAUSE="unreadable log for job $2"; return; }
     while IFS= read -r t; do
       [ -n "$t" ] || continue; [[ "$t" =~ $NIGHT_TESTS ]] || { ft=""; break; }; ft+="${ft:+, }$t"
     done <<<"$lst"
     [ -n "$ft" ] && { CAUSE="night-only test ($ft in step $f, owner 12-18): the nightly audit runs it"; return; }
   fi
-  main_jobs
-  m=$(jq -r --arg n "${1##*/ }" --arg f "$f" '[.[]?|select(.n==$n and .c=="failure" and .f==$f and $f!="")|.u][0] // empty' <<<"${MAINJOBS:-[]}" 2>/dev/null)
-  if [ -n "$m" ]; then CAUSE="main fails at the same step ($f) on $BASE: $m"; return; fi
-  # Any job, test jobs too (owner 12-18): failing while setting up or checking out (runner, network) ran nothing of the
-  # change; the rerun failed the same way, so it is infra. The nightly audit runs the full suites.
-  if [ -n "$f" ] && [[ "$f" =~ ^(Set\ up\ job|Set\ up\ runner|Initialize\ containers|Checkout|Run\ actions/checkout) ]]; then
-    CAUSE="infra ${c} at step $f (the job stopped before running anything of the change; failed again after a rerun)"; return
+  # Missing steps alone cannot distinguish a lost runner from a job whose failure details are unavailable.
+  local setup=0 test_job
+  [[ "$f" =~ ^(Set\ up\ job|Set\ up\ runner|Initialize\ containers|Checkout|Run\ actions/checkout) ]] && setup=1
+  test_job=$(jq -rn --arg n "$1" --arg t "$TESTJOBS" '$n|test($t)') || { CAUSE="related unknown job type"; return; }
+  if [ "$test_job" = true ]; then
+    if [ "$setup" = 1 ] || [ -z "$f" ] || [ "$c" != failure ]; then
+      CAUSE="related test completion unproven ($c${f:+ at step $f})"; return
+    fi
+  elif [[ "$c" =~ ^(cancelled|timed_out|startup_failure)$ ]] || { [ "$c" = failure ] && [ "$setup" = 1 ]; }; then
+    CAUSE="infra $c${f:+ at step $f} (non-test job)"; return
   fi
-  if ! jq -en --arg n "$1" --arg t "$TESTJOBS" '$n|test($t)' >/dev/null \
-     && { [[ "$c" =~ ^(cancelled|timed_out|startup_failure)$ ]] || [ -z "$f" ] \
-          || [[ "$f" =~ ^(Set\ up\ job|Set\ up\ runner|Initialize\ containers|Run\ actions/|Checkout) ]]; }; then
-    CAUSE="infra ${c} ${f:+at step $f }(not a test job; failed again after a rerun)"; return
+  if [ "$c" = failure ] && [ -n "$f" ]; then
+    main_jobs || { CAUSE="unreadable $BASE nightly run or jobs"; return; }
+    m=$(jq -r --arg n "${1##*/ }" --arg f "$f" '[.[]?|select(.n==$n and .c=="failure" and .f==$f)|.u][0] // empty' <<<"$MAINJOBS" 2>/dev/null) \
+      || { CAUSE="unreadable $BASE nightly jobs"; return; }
+    if [ -n "$m" ]; then CAUSE="main fails at the same step ($f) on $BASE: $m"; return; fi
   fi
   CAUSE="related ${c}${f:+ at step $f}"
 }
-red(){ # <n> <head> <ready label on>: rerun once, then bypass when every failure is unrelated (header)
-  local n=$1 h=$2 rd=$3 j fl fj full rids jids sup xr sk old k i nm jid cause bad=0 ev="" now
+red(){ # <n> <head> <ready label on>: judge the first red (header)
+  local n=$1 h=$2 rd=$3 j fl fj full rids k cached nm jid cause bad=0 unreadable=0 ev="" now why
   [ "$(head -c 2 "$S/merge-fast-bypass" 2>/dev/null)" = on ] || return 0   # switch: "on" in merge-fast-bypass
-  if [ "$rd" != true ]; then taken_off "$n" "$h"; [ $? = 1 ] || return 0; fi   # held: no rerun, no judging (CI cost)
+  if [ "$rd" != true ]; then taken_off "$n" "$h"; [ $? = 1 ] || return 0; fi   # held: no judging (CI cost)
   j=$(row "$n"); [ -n "$j" ] || return 0   # this round's row (its checks); the bypass reads the PR again (fresh)
   fl=$(jq -c --arg agg "$AGG" "($CK) as \$a | [\$a[]|select(.s==\"COMPLETED\" and (.c|IN(\"SUCCESS\",\"SKIPPED\",\"NEUTRAL\")|not) and (.n|test(\$agg)|not))|{n,c,j:(.i.v//null),r:(.i.r//null)}]" <<<"$j") || return 0
   full=$(jq -r "($CK) as \$a | \$a|any(.n==$FULLJ and .c!=\"SKIPPED\")" <<<"$j")
   # Only an aggregate is red (#2186, 12-19: every job it needs passed, its own Checkout failed): judge the aggregate
-  # itself (rerun, then classify: fail closed). The full result needs the result check, so its red follows from that one.
+  # itself (fail closed). The full result needs the result check, so its red follows from that one.
   [ "$fl" != "[]" ] || fl=$(jq -c --arg agg "$AGG" "($CK) as \$a | [\$a[]|select(.s==\"COMPLETED\" and (.c|IN(\"SUCCESS\",\"SKIPPED\",\"NEUTRAL\")|not) and (.n|test(\$agg)))|{n,c,j:(.i.v//null),r:(.i.r//null)}] | if any(.n|startswith($RESJ)) then map(select(.n|startswith($RESJ))) else . end" <<<"$j") || return 0
   [ "$fl" != "[]" ] || return 0
   if jq -e --arg nv "$NEVER" 'any(.[]; .n|test($nv))' <<<"$fl" >/dev/null; then
@@ -388,41 +417,33 @@ red(){ # <n> <head> <ready label on>: rerun once, then bypass when every failure
     return 0
   fi
   rids=$(jq -r '[.[].r|select(.!=null)]|unique|map(tostring)|join(",")' <<<"$fl"); rids=${rids:--}
-  # Superseded runs (12-18, #2124/#2126): a run older than the newest run of its workflow on this head that ran
-  # something (opened, then labeled fork:merge-ready: the labeled run cancels the opened one). Never re-run: it shares
-  # the PR's concurrency group, so its rerun and the newer run's cancel each other. Its jobs are not waited for either.
-  sup=$(jq -c '[.statusCheckRollup[]?|select(.context==null)|{w:(.workflowName//""),r:([(.detailsUrl//"")|capture("/actions/runs/(?<r>[0-9]+)")][0].r),ran:((.status=="COMPLETED" and .conclusion=="SKIPPED")|not)}|select(.r!=null)|.r|=tonumber]|group_by(.w)|map(([.[]|select(.ran).r]|max) as $m|[.[]|select($m!=null and .r<$m).r])|add//[]|unique' <<<"$j" 2>/dev/null) || sup='[]'
-  jids=$(jq -r --argjson sp "$sup" '[.[]|select(.r==null or (.r as $r|$sp|any(.==$r)|not))|.j|select(.!=null)]|map(tostring)|join(",")' <<<"$fl"); jids=${jids:--}
-  xr=$(jq -r --argjson sp "$sup" '[.[].r|select(.!=null)|select(. as $r|$sp|any(.==$r)|not)]|unique|map(tostring)|join(" ")' <<<"$fl")
-  k="$n $h $rids"   # line: <n> <head> <failed runs> rerun <failed jobs> <failed checks>, then <key> judged <verdict>
-  grep -q "^$k judged related" "$RF" 2>/dev/null && return 0   # a bypass is judged again until it merges ($PO: posted once)
-  fj=$(jq -r '.[]|[.n,(.j|tostring)]|@tsv' <<<"$fl")
-  night=1   # every failed check night-only: no rerun, judged now
-  grep -q "^$k rerun " "$RF" 2>/dev/null && night=0
-  [ "$night" = 1 ] && while IFS=$'\t' read -r nm jid; do
-    if [ "$jid" = null ] && ! [[ "$nm" =~ $NIGHT_CHECKS ]]; then night=0; break; fi
-    classify "$nm" "$jid"; case "$CAUSE" in night*) ;; *) night=0; break;; esac
-  done <<<"$fj"
-  if [ "$night" = 0 ] && ! grep -q "^$k " "$RF" 2>/dev/null; then
-    echo "$k rerun $jids $(jq -r '[.[].n]|join(",")' <<<"$fl" | tr ' ' '_')" >>"$RF"
-    for i in $xr; do gh_ run rerun "$i" -R "$R" --failed >/dev/null 2>&1 || log "#$n fast: rerun of run $i refused"; done
-    sk=$(jq -r --argjson sp "$sup" '[.[].r|select(.!=null)|select(. as $r|$sp|any(.==$r))]|unique|map(tostring)|join(", ")' <<<"$fl")
-    [ -z "$sk" ] || log "#$n fast: superseded runs not re-run (a newer run of their workflow is on this head): $sk"
-    log "#$n fast: red at ${h:0:12} ($(jq -r '[.[].n]|join(", ")' <<<"$fl")): failed jobs re-run once (flaky/infra first)"
-    return 0
+  k="$n $h $rids"
+  grep -qxF "$k judged related" "$RF" 2>/dev/null && return 0
+  # The same run ID can acquire new jobs. Only reuse a positive decision for the exact failures we judged.
+  cached=$(grep "^$k judged bypass " "$RF" 2>/dev/null | tail -1)
+  if [ -n "$cached" ]; then
+    ev=$(jq -r --argjson fl "$fl" 'select(.failed==$fl) | .evidence // empty' <<<"${cached#* judged bypass }" 2>/dev/null) || ev=""
   fi
-  # Judge only the rerun's own jobs: a failed job id from before the rerun still showing = its attempt has not started.
-  if [ "$night" = 0 ]; then
-    old=$(grep "^$k rerun " "$RF" | tail -1 | cut -d' ' -f5)
-    for i in ${jids//,/ }; do case ",$old," in *",$i,"*) [ "$i" = - ] || return 0;; esac; done
-  fi
-  while IFS=$'\t' read -r nm jid; do
-    if [ "$jid" = null ] && ! [[ "$nm" =~ $NIGHT_CHECKS ]]; then cause="related no job record"; else classify "$nm" "$jid"; cause=$CAUSE; fi
-    case "$cause" in related*) bad=1;; esac
-    ev+="- \`$nm\`: $cause"$'\n'
-  done <<<"$fj"
-  if [ "$bad" = 1 ]; then
-    echo "$k judged related" >>"$RF"; log "#$n fast: red at ${h:0:12} after the rerun, caused by the change: left red. $(tr '\n' ' ' <<<"$ev")"; return 0
+  if [ -z "$ev" ]; then
+    fj=$(jq -r '.[]|[.n,(.j|tostring)]|@tsv' <<<"$fl") || return 0
+    while IFS=$'\t' read -r nm jid; do
+      if [ "$jid" = null ] && ! [[ "$nm" =~ $NIGHT_CHECKS ]]; then cause="related no job record"; else classify "$nm" "$jid"; cause=$CAUSE; fi
+      case "$cause" in related*) bad=1;; unreadable*) unreadable=1;; esac
+      ev+="- \`$nm\`: $cause"$'\n'
+    done <<<"$fj"
+    if [ "$bad" = 1 ]; then
+      echo "$k judged related" >>"$RF"; log "#$n fast: red at ${h:0:12}, related or unknown: left red. $(tr '\n' ' ' <<<"$ev")"; return 0
+    fi
+    if [ "$unreadable" = 1 ]; then
+      if ! grep -qxF "$k unreadable" "$RF" 2>/dev/null; then
+        echo "$k unreadable" >>"$RF"
+        log "#$n fast: red at ${h:0:12}, unreadable evidence: next run. $(tr '\n' ' ' <<<"$ev")"
+      fi
+      return 0
+    fi
+    ev=${ev%$'\n'}
+    cached=$(jq -nc --argjson fl "$fl" --arg ev "$ev" '{failed:$fl,evidence:$ev}') || return 0
+    echo "$k judged bypass $cached" >>"$RF" || return 0
   fi
   if [ "$full" != true ]; then   # no full run on this head: as CHEAP (the label when off, then one head run)
     if [ "$rd" != true ] && ! grep -qxF "$n $h" "$FF" 2>/dev/null; then
@@ -434,23 +455,25 @@ red(){ # <n> <head> <ready label on>: rerun once, then bypass when every failure
   if why=$(merge_held); then log "fast: held before #$n: $why"; exit 0; fi
   now=$(fresh "$n") || return 0
   [ "$now" = "RED $h MERGEABLE true false" ] || { log "#$n fast: changed before the bypass ($now): next run"; return 0; }
-  grep -qxF "$k judged bypass" "$RF" 2>/dev/null || echo "$k judged bypass" >>"$RF"
-  local iss="" t one why
+  local iss="" t one issue
   if ! grep -qxF "$n $h bypass" "$PO" 2>/dev/null; then   # once per head: a stop or a refused merge never posts it twice
   while IFS= read -r one; do
     [ -n "$one" ] || continue
     t=${one#- \`}; t=${t%%\`: *}; case "$one" in *"\`: night"*) t="Night-only check failed at a fast-lane merge: $t";; *) t="CI unrelated failure: $t";; esac
     case "$one" in *"\`: night"*) why="This check is night-only (owner 12-18): it does not block a fast-lane merge, and the nightly audit runs it on $BASE and fixes or files what it finds. Check whether this PR caused the failure.";;
-      *) why="Fix the cause so the check is green again; until then the fast lane bypasses it only where $BASE fails the same way.";; esac
-    iss+=" $(follow_up "$t" "PR #$n (head ${h:0:12}) was cleared for an owner CI bypass merge (the fast lane merges it while $READY is on at that head) because this check failed for a reason the change did not cause or a night-only reason:
+      *"\`: infra"*) why="Fix the infrastructure failure so the job can finish.";;
+      *) why="Fix the cause so the check is green again. The fast lane bypasses it only where $BASE fails the same way.";; esac
+    issue=$(follow_up "$t" "PR #$n (head ${h:0:12}) was cleared for an owner CI bypass merge (the fast lane merges it while $READY is on at that head) because this check failed for a reason the change did not cause or a night-only reason:
 $one
-$why" 2>/dev/null | grep -o '[0-9]*$' | sed 's/^/#/')"
+$why" "$n" "$h" 2>/dev/null) || { log "#$n fast: follow-up failed: not merged"; return 0; }
+    [[ "$issue" =~ ([0-9]+)$ ]] || return 0
+    iss+=" #${BASH_REMATCH[1]}"
   done <<<"$ev"
-  { echo "**CI bypass (owner, unrelated failure)** at ${h:0:12}: every failed check is night-only (owner 12-18: the nightly audit runs it) or failed for a reason this change did not cause (the merge conveyor's fast lane rule). The conveyor merges it with the owner bypass while $READY is on at this head; review deferred to the nightly audit."; echo "$ev"; echo "Follow-up issue(s):${iss:- none could be filed}"; } >"$BODY"
-  gh_ pr comment "$n" -R "$R" --body-file "$BODY" >/dev/null 2>&1 || { log "#$n fast: could not comment the bypass: not merged"; return 0; }
+  { echo "**CI bypass (owner, unrelated failure)** at ${h:0:12}: every failed check is night-only (owner 12-18: the nightly audit runs it) or failed for a reason this change did not cause (the merge conveyor's fast lane rule). The conveyor merges it with the owner bypass while $READY is on at this head; review deferred to the nightly audit."; echo "$ev"; echo "Follow-up issue(s):$iss"; } >"$BODY" || return 0
+  comment_once pr "$n" "$n" "$h" 2>/dev/null || { log "#$n fast: could not comment the bypass: not merged"; return 0; }
   jq -nc --arg r "$R" --argjson n "$n" --arg h "$h" --arg at "$(date -u +%FT%TZ)" --arg ev "$ev" \
-    '{repo:$r, pr:$n, head:$h, at:$at, review:"deferred-nightly", bypass:"unrelated-failure", evidence:$ev, merged:false}' >>"$JL"
-  echo "$n $h bypass" >>"$PO"
+    '{repo:$r, pr:$n, head:$h, at:$at, review:"deferred-nightly", bypass:"unrelated-failure", evidence:$ev, merged:false}' >>"$JL" || return 0
+  echo "$n $h bypass" >>"$PO" || return 0
   fi
   log "#$n gate: review deferred-nightly + owner CI bypass (unrelated failure) at ${h:0:12}:$iss"
   # Right before the --admin call: the hold, then the PR (label, head, verdict) again.
@@ -468,13 +491,6 @@ $why" 2>/dev/null | grep -o '[0-9]*$' | sed 's/^/#/')"
                 gh_ pr edit "$n" -R "$R" --add-label "$DEFER" --add-label "$BYP" >/dev/null 2>&1 || log "#$n fast: bypass labels not added (comment + jsonl have it)";;
     *) log "#$n fast: bypass merge rc=$rc ($(tr -s '\n' ' ' <<<"$mo" | cut -c1-200)), state now '${mc:-unreadable}': next run";;
   esac
-}
-flaky(){ # <n> <head>: merged green after the conveyor's rerun: one flaky follow-up per check that failed first
-  local c line; line=$(grep "^$1 $2 .* rerun " "$RF" 2>/dev/null | tail -1); [ -n "$line" ] || return 0
-  for c in $(tr ',' ' ' <<<"${line##* }"); do
-    follow_up "CI flaky: ${c//_/ }" "\`${c//_/ }\` failed on PR #$1 (head ${2:0:12}) and passed when the merge conveyor re-ran it once, unchanged. Make it deterministic." >/dev/null 2>&1 \
-      || log "#$1 fast: flaky issue for ${c//_/ } not filed"
-  done
 }
 merged=0; round=0
 while [ "$merged" -lt "$MAX" ]; do
@@ -526,7 +542,7 @@ while [ "$merged" -lt "$MAX" ]; do
         case "$mc" in
           MERGED\ ?*) jq -nc --arg r "$R" --argjson n "$n" --arg h "$h" --arg m "${mc#MERGED }" --arg at "$(date -u +%FT%TZ)" \
                         '{repo:$r, pr:$n, head:$h, merge:$m, at:$at, review:"deferred-nightly", merged:true}' >>"$JL"
-                      log "#$n merged (fast lane): ${mc#MERGED }"; merged=$((merged + 1)); did=1; flaky "$n" "$h"
+                      log "#$n merged (fast lane): ${mc#MERGED }"; merged=$((merged + 1)); did=1
                       gh_ pr edit "$n" -R "$R" --add-label "$DEFER" >/dev/null 2>&1 || log "#$n fast: $DEFER label not added (the jsonl has it)"
                       [ "$merged" -lt "$MAX" ] || break;;
           *) log "#$n fast: merge rc=$rc ($(tr -s '\n' ' ' <<<"$mo" | cut -c1-200)), state now '${mc:-unreadable}': next run"
@@ -544,7 +560,7 @@ while [ "$merged" -lt "$MAX" ]; do
                { echo "**CI bypass (owner, merge policy)** at ${h:0:12}: every check's newest run passed ($RES and"
                  echo "$FULLRES at this head), but GitHub refused the merge (the base branch policy prohibits the merge)."
                  echo "The conveyor merges it with the owner bypass while $READY is on at this head; review deferred to the nightly audit."; } >"$BODY"
-               gh_ pr comment "$n" -R "$R" --body-file "$BODY" >/dev/null 2>&1 || { log "#$n fast: could not comment the bypass: not merged"; continue; }
+               comment_once pr "$n" "$n" "$h" 2>/dev/null || { log "#$n fast: could not comment the bypass: not merged"; continue; }
                echo "$n $h policy" >>"$PO"
                fi
                if why=$(merge_held); then log "fast: held before the admin merge of #$n: $why"; exit 0; fi

@@ -1,7 +1,7 @@
 /**
  * Fork (issue 808): every open person prompt of every thread here, and linked machines' that lead
  * here, with the thread a person reads for it. A step a thread recorded with `needs_you_step` is
- * one too (kind `step`, issue 2269), so it reaches the orchestrator as the other prompts do. Derived on each read, keyed by machine + thread +
+ * one too (kind `step`, issue 2269), shown in its chat and its direct starter. Derived on each read, keyed by machine + thread +
  * prompt id; only linked machines' last answers are held, in memory. Labels only; wakes no agent.
  */
 import {
@@ -43,13 +43,16 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LocalTaskPrompts from "./localTaskPrompts.ts";
 import { makeNeedsYouStore } from "./needsYou/needsYouStore.ts";
-import { STEP_MAX, type StepRecord, WHY_MAX } from "./needsYou/needsYouSteps.ts";
+import { inactiveThread, stepFields, type StepRecord } from "./needsYou/needsYouSteps.ts";
+import { WHY_MAX } from "./needsYou/ownerAsk.ts";
 import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
+import { makeProjectTitles, noProjectTitles, type ProjectTitles } from "./projectTitles.ts";
 import {
   type ChainThread,
   READING_CHAIN_MAX,
   type Reading,
   type ReadingWorld,
+  cardReader,
   readingFrom,
   readingThread,
 } from "./readingThread.ts";
@@ -88,20 +91,43 @@ export interface IndexedPrompt {
   readonly label: string | null;
   /** A step's reason, in the agent's words. */
   readonly why?: string;
+  readonly link?: string;
+  readonly code?: string;
+  /** When it was asked (ms). */
+  readonly since?: number;
+  /** A linked machine's project title; a prompt here gets its own from the thread. */
+  readonly project?: string;
 }
+
+const askedSince = (
+  records: Pick<LocalTaskPrompts.ChildRecords, "runtimeRequests" | "turnItems">,
+) =>
+  new Map<string, number>([
+    ...records.runtimeRequests.map(
+      (request) => [request.id, DateTime.toEpochMillis(request.createdAt)] as const,
+    ),
+    ...records.turnItems.flatMap((item) =>
+      item.startedAt == null ? [] : [[item.id, DateTime.toEpochMillis(item.startedAt)] as const],
+    ),
+  ]);
 
 /** A thread's open prompts, one per card. */
 const indexedPrompts = (
   thread: { readonly id: ThreadId; readonly title: string },
   prompts: LocalTaskPrompts.LocalTaskPrompts,
+  asked: ReadonlyMap<string, number>,
 ): ReadonlyArray<IndexedPrompt> => {
-  const of = (kind: MirrorKind, promptId: string, label: string | null): IndexedPrompt => ({
-    threadId: thread.id,
-    title: thread.title,
-    kind,
-    promptId,
-    label,
-  });
+  const of = (kind: MirrorKind, promptId: string, label: string | null): IndexedPrompt => {
+    const since = asked.get(promptId);
+    return {
+      threadId: thread.id,
+      title: thread.title,
+      kind,
+      promptId,
+      label,
+      ...(since === undefined ? {} : { since }),
+    };
+  };
   return [
     ...prompts.questions.map((question) => of("question", question.requestId, null)),
     ...prompts.approvals.map((approval) => of("approval", approval.requestId, approval.kind)),
@@ -125,6 +151,7 @@ export interface WalkSources {
 
 export interface LoadedWorld extends ReadingWorld {
   readonly title: (threadId: ThreadId) => string | null;
+  readonly unavailable?: boolean;
 }
 
 /**
@@ -137,6 +164,7 @@ const loadWorld = Effect.fn("PromptIndex.loadWorld")(function* (
   sources: WalkSources,
   local: Iterable<ThreadId>,
   entries: Iterable<ThreadId>,
+  directOnly = false,
 ) {
   const threads = new Map<ThreadId, (ChainThread & { readonly title: string }) | null>();
   const starters = new Map<ThreadId, ThreadStarters.ThreadStarter | null>();
@@ -165,10 +193,10 @@ const loadWorld = Effect.fn("PromptIndex.loadWorld")(function* (
       if (visited.has(threadId)) continue;
       visited.add(threadId);
       const thread = yield* readThread(threadId);
-      if (thread === null) continue;
+      if (thread === null || (directOnly && threadId !== start)) continue;
       const starter = starters.get(threadId) ?? null;
       for (const next of [
-        roles.subOrchestrators?.[threadId],
+        directOnly ? null : roles.subOrchestrators?.[threadId],
         starter !== null && isLocal(starter.environmentId) ? starter.threadId : null,
         thread.delegatedFrom !== null && isLocal(thread.delegatedFrom.environmentId)
           ? thread.delegatedFrom.threadId
@@ -181,13 +209,16 @@ const loadWorld = Effect.fn("PromptIndex.loadWorld")(function* (
     }
   });
   // The fallbacks a broken chain reads; few, one per project and the assistant.
-  for (const role of [
-    ...Object.values(roles.orchestrators),
-    ...(roles.assistant === null ? [] : [roles.assistant]),
-  ]) {
-    yield* readThread(role);
+  if (!directOnly) {
+    for (const role of [
+      ...Object.values(roles.orchestrators),
+      ...(roles.assistant === null ? [] : [roles.assistant]),
+    ]) {
+      yield* readThread(role);
+    }
   }
-  for (const start of new Set([...local, ...entries])) yield* walk(start);
+  for (const start of new Set(local)) yield* walk(start);
+  for (const entry of new Set(entries)) yield* readThread(entry);
   return {
     here,
     thread: (threadId) => threads.get(threadId) ?? null,
@@ -205,6 +236,7 @@ const loadWorld = Effect.fn("PromptIndex.loadWorld")(function* (
 /** A linked machine's prompt whose chain leads here, to `readingThreadId` (the first thread here). */
 export interface PeerPrompt extends IndexedPrompt {
   readonly readingThreadId: ThreadId;
+  readonly direct?: boolean;
 }
 
 /** What a linked machine reported, as this machine holds it. */
@@ -213,6 +245,7 @@ export interface PeerFound {
   readonly label: string;
   /** `offline`: its last answer, kept in memory since it stopped answering. */
   readonly status: "open" | "offline";
+  readonly unavailable?: boolean;
   readonly prompts: ReadonlyArray<PeerPrompt>;
 }
 
@@ -222,7 +255,7 @@ export interface IndexEntry {
 }
 
 /** A step's whole text shows on its card; other labels are short. */
-const labelMax = (kind: MirrorKind) => (kind === "step" ? STEP_MAX : LABEL_MAX);
+const labelMax = (kind: MirrorKind) => (kind === "step" ? 300 : LABEL_MAX);
 
 const fold = (text: string | null | undefined, max = LABEL_MAX) => {
   if (text === null || text === undefined) return null;
@@ -235,14 +268,17 @@ const buildIndex = (input: {
   readonly local: ReadonlyArray<IndexedPrompt>;
   readonly peers: ReadonlyArray<PeerFound>;
   readonly world: ReadingWorld;
+  readonly projects?: ReadonlyMap<ProjectId, string>;
 }): ReadonlyArray<IndexEntry> => {
   const { world } = input;
   const card = (
     prompt: IndexedPrompt,
     machine: MirrorEntry["machine"],
     status: "open" | "offline",
+    projectTitle: string | undefined,
   ): MirrorEntry => {
     const why = fold(prompt.why, WHY_MAX);
+    const project = fold(projectTitle);
     return {
       taskId: null,
       task: fold(prompt.title),
@@ -251,22 +287,47 @@ const buildIndex = (input: {
       promptId: prompt.promptId,
       kind: prompt.kind,
       label: fold(prompt.label, labelMax(prompt.kind)),
+      ...stepFields(prompt),
       ...(why === null ? {} : { why }),
+      ...(project === null ? {} : { project }),
+      ...(prompt.since === undefined ? {} : { since: prompt.since }),
       status,
       reason: null,
     };
   };
   const local = input.local.flatMap((prompt): ReadonlyArray<IndexEntry> => {
     const asking = world.thread(prompt.threadId);
-    return asking === null
+    return asking === null || asking.deleted || asking.archived
       ? []
-      : [{ entry: card(prompt, null, "open"), reading: readingThread(asking, world) }];
+      : [
+          {
+            entry: card(prompt, null, "open", input.projects?.get(asking.projectId)),
+            reading: cardReader(asking, world),
+          },
+        ];
   });
   const remote = input.peers.flatMap((peer) =>
-    peer.prompts.map((prompt): IndexEntry => ({
-      entry: card(prompt, { environmentId: peer.environmentId, label: peer.label }, peer.status),
-      reading: readingFrom(prompt.readingThreadId, world),
-    })),
+    peer.prompts.map((prompt): IndexEntry => {
+      const target = world.thread(prompt.readingThreadId);
+      return {
+        entry: card(
+          prompt,
+          { environmentId: peer.environmentId, label: peer.label },
+          peer.status,
+          prompt.project,
+        ),
+        reading:
+          prompt.direct && peer.status === "open" && target && !target.archived && !target.deleted
+            ? {
+                type: "thread",
+                environmentId: world.here,
+                threadId: prompt.readingThreadId,
+                via: "chain",
+                broken: null,
+              }
+            : { type: "waiting_list", broken: "missing" },
+      };
+    }),
   );
   return [...local, ...remote];
 };
@@ -294,8 +355,14 @@ export const cardsFor = (
     taskEntries.map((entry) => `${keyOf(here, entry)}\u0000${entry.promptId ?? ""}`),
   );
   return index.flatMap(({ entry, reading }) => {
-    if (reading.type !== "thread" || reading.environmentId !== here) return [];
-    if (reading.threadId !== threadId) return [];
+    if (entry.status !== "open") return [];
+    const ownStep =
+      entry.machine === null && entry.kind === "step" && entry.childThreadId === threadId;
+    if (
+      !ownStep &&
+      (reading.type !== "thread" || reading.environmentId !== here || reading.threadId !== threadId)
+    )
+      return [];
     if (entry.kind !== "step" && covered.has(keyOf(here, entry))) return [];
     const key = `${keyOf(here, entry)}\u0000${entry.promptId ?? ""}`;
     if (seen.has(key)) return [];
@@ -307,7 +374,7 @@ export const cardsFor = (
 /** The page's rows: every prompt once, with where it shows. */
 const pageOf = (
   index: ReadonlyArray<IndexEntry>,
-  world: Pick<LoadedWorld, "here" | "title">,
+  world: Pick<LoadedWorld, "here" | "title" | "unavailable">,
 ): PromptIndex => {
   const seen = new Set<string>();
   const entries = index.flatMap(({ entry, reading }) => {
@@ -324,28 +391,32 @@ const pageOf = (
           };
     return [{ entry, reading: shown }];
   });
-  return { entries };
+  return { entries, ...(world.unavailable ? { unavailable: true } : {}) };
 };
 
-/** Threads here, not archived or deleted, with a pending request or a waiting secret/link card. */
+/**
+ * Threads here, not archived or deleted, with a pending request or waiting card. One extra detects
+ * truncation. Starts from the few open prompts: asking every thread for its own costs seconds on a
+ * large database.
+ */
 export const threadsWithOpenPrompts = Effect.fn("PromptIndex.threadsWithOpenPrompts")(function* () {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ readonly thread_id: string }>`
-    SELECT t.thread_id FROM orchestration_v2_projection_threads t
+    SELECT t.thread_id FROM (
+      SELECT request.thread_id FROM orchestration_v2_projection_runtime_requests request
+        INDEXED BY orchestration_v2_projection_requests_recovery_idx
+      WHERE request.status = 'pending'
+      UNION
+      SELECT item.thread_id FROM orchestration_v2_projection_turn_items item
+        INDEXED BY orchestration_v2_projection_turn_items_active_run_idx
+      -- The index's own condition, then the one this needs.
+      WHERE item.status IN ('pending', 'running', 'waiting') AND item.status = 'waiting'
+        AND item.type IN ('secret_request', 'link_request')
+    ) AS prompted
+    CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = prompted.thread_id
     WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-      AND (
-        EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_runtime_requests request
-          WHERE request.thread_id = t.thread_id AND request.status = 'pending'
-        )
-        OR EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_turn_items item
-          WHERE item.thread_id = t.thread_id
-            AND item.type IN ('secret_request', 'link_request') AND item.status = 'waiting'
-        )
-      )
     ORDER BY t.updated_at DESC
-    LIMIT ${MAX_THREADS}
+    LIMIT ${MAX_THREADS + 1}
   `;
   return rows.map((row) => ThreadId.make(row.thread_id));
 }, NodeSqliteClient.readOnly);
@@ -428,6 +499,7 @@ const promptsOfThread = (
         : indexedPrompts(
             records.thread,
             LocalTaskPrompts.promptsInRuns(records, LocalTaskPrompts.openRuns(records)),
+            askedSince(records),
           ),
     ),
     // One thread that cannot be read leaves the others' cards.
@@ -435,70 +507,81 @@ const promptsOfThread = (
       Effect.logWarning("prompt index: a thread's prompts cannot be read", {
         threadId,
         cause,
-      }).pipe(Effect.as([] as ReadonlyArray<IndexedPrompt>)),
+      }).pipe(Effect.as(null)),
     ),
   );
 
-/**
- * The open steps here as prompts, oldest first; none for a thread archived, deleted or not here
- * (the "Waiting on you" page still lists every open step).
- */
-const stepPrompts = (threads: Threads, steps: Effect.Effect<ReadonlyArray<StepRecord>>) =>
-  steps.pipe(
-    Effect.map((records) =>
-      records
-        .filter((record) => record.state === "open" && PROMPT_ID.test(record.threadId))
-        .toSorted((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
-        .slice(0, MAX_THREADS),
-    ),
-    Effect.flatMap((open) =>
-      Effect.forEach(
-        open,
-        (record) =>
-          threads.getThreadShell(ThreadId.make(record.threadId)).pipe(
-            Effect.map((shell): ReadonlyArray<IndexedPrompt> =>
-              shell === null || shell.archivedAt !== null || shell.deletedAt !== null
-                ? []
-                : [
-                    {
-                      threadId: shell.id,
-                      title: shell.title,
-                      kind: "step",
-                      promptId: record.id,
-                      label: record.step,
-                      why: record.why,
-                    },
-                  ],
-            ),
-            Effect.orElseSucceed(() => [] as ReadonlyArray<IndexedPrompt>),
-          ),
-        { concurrency: READ_CONCURRENCY },
-      ),
-    ),
-    Effect.map((found) => found.flat()),
+/** Preserve every verified row. Missing reads and the lookahead row make the list partial. */
+const readBatch = <A>(
+  items: ReadonlyArray<A> | null,
+  read: (item: A) => Effect.Effect<ReadonlyArray<IndexedPrompt> | null>,
+) =>
+  Effect.forEach((items ?? []).slice(0, MAX_THREADS), read, { concurrency: READ_CONCURRENCY }).pipe(
+    Effect.map((found) => ({
+      unavailable: items === null || items.length > MAX_THREADS || found.includes(null),
+      prompts: found.flatMap((rows) => rows ?? []),
+    })),
   );
+
+/** A gone chat has no step. A failed lookup cannot establish that. */
+const stepPrompts = (threads: Threads, record: StepRecord) => {
+  if (!PROMPT_ID.test(record.threadId)) return Effect.succeed(null);
+  return threads.getThreadShell(ThreadId.make(record.threadId)).pipe(
+    Effect.map((shell): ReadonlyArray<IndexedPrompt> =>
+      shell === null || inactiveThread(shell)
+        ? []
+        : [
+            {
+              threadId: shell.id,
+              title: shell.title,
+              kind: "step",
+              promptId: record.id,
+              label: record.step,
+              ...stepFields(record),
+              why: record.why,
+              since: record.createdAt,
+            },
+          ],
+    ),
+    Effect.catchCause((cause) =>
+      Effect.logWarning("prompt index: a step's thread cannot be read", {
+        threadId: record.threadId,
+        cause,
+      }).pipe(Effect.as(null)),
+    ),
+  );
+};
 
 /** Every open prompt here, the steps after the others. */
 const localPrompts = (
   threads: Threads,
   sql: SqlClient.SqlClient | undefined,
-  candidates: Effect.Effect<ReadonlyArray<ThreadId>>,
-  steps: Effect.Effect<ReadonlyArray<StepRecord>>,
+  candidates: Effect.Effect<ReadonlyArray<ThreadId> | null>,
+  steps: Effect.Effect<ReadonlyArray<StepRecord> | null>,
 ) =>
   Effect.all(
     [
       candidates.pipe(
-        Effect.flatMap((ids) =>
-          Effect.forEach(ids, (threadId) => promptsOfThread(threads, sql, threadId), {
-            concurrency: READ_CONCURRENCY,
-          }),
-        ),
-        Effect.map((found) => found.flat()),
+        Effect.flatMap((ids) => readBatch(ids, (id) => promptsOfThread(threads, sql, id))),
       ),
-      stepPrompts(threads, steps),
+      steps.pipe(
+        Effect.flatMap((records) =>
+          readBatch(
+            records
+              ?.filter((record) => record.state === "open")
+              .toSorted((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)) ?? null,
+            (record) => stepPrompts(threads, record),
+          ),
+        ),
+      ),
     ],
     { concurrency: 2 },
-  ).pipe(Effect.map(([prompts, open]) => [...prompts, ...open]));
+  ).pipe(
+    Effect.map(([cards, open]) => ({
+      local: [...cards.prompts, ...open.prompts],
+      unavailable: cards.unavailable || open.unavailable,
+    })),
+  );
 
 /** The walk's reads over this server's services. */
 const walkSources = (input: {
@@ -522,6 +605,7 @@ const walkSources = (input: {
               projectId: shell.projectId,
               title: shell.title,
               parentThreadId: shell.lineage.parentThreadId,
+              fork: shell.lineage.relationshipToParent === "fork",
               delegatedFrom:
                 shell.delegatedFrom == null
                   ? null
@@ -556,6 +640,7 @@ const walkSources = (input: {
 });
 
 const PeerAnswer = Schema.Struct({
+  unavailable: Schema.optionalKey(Schema.Boolean),
   prompts: Schema.Array(
     Schema.Struct({
       threadId: ThreadId,
@@ -563,8 +648,13 @@ const PeerAnswer = Schema.Struct({
       kind: MirrorKind,
       promptId: Schema.String,
       label: Schema.NullOr(Schema.String),
+      link: Schema.optionalKey(Schema.String),
+      code: Schema.optionalKey(Schema.String),
       why: Schema.optionalKey(Schema.String),
+      project: Schema.optionalKey(Schema.String),
+      since: Schema.optionalKey(Schema.Number),
       readingThreadId: ThreadId,
+      direct: Schema.optionalKey(Schema.Boolean),
     }),
   ),
 });
@@ -589,7 +679,11 @@ const checkedAnswer = (answer: PeerAnswer): ReadonlyArray<PeerPrompt> | null => 
 };
 
 export type PeerRead =
-  | { readonly type: "known"; readonly prompts: ReadonlyArray<PeerPrompt> }
+  | {
+      readonly type: "known";
+      readonly unavailable?: boolean;
+      readonly prompts: ReadonlyArray<PeerPrompt>;
+    }
   /** A version without the route, or an answer refused: it reports nothing, not offline. */
   | { readonly type: "none" }
   | { readonly type: "unreachable" };
@@ -618,8 +712,11 @@ const makePeerReader = (
       if (response.status === 503) return { type: "unreachable" } as const;
       if (response.status !== 200) return { type: "none" } as const;
       const answer = Option.flatMap(yield* response.json.pipe(Effect.option), decodePeerAnswer);
-      const prompts = Option.isNone(answer) ? null : checkedAnswer(answer.value);
-      return prompts === null ? ({ type: "none" } as const) : { type: "known" as const, prompts };
+      if (Option.isNone(answer)) return { type: "none" } as const;
+      const prompts = checkedAnswer(answer.value);
+      return prompts === null
+        ? ({ type: "none" } as const)
+        : { type: "known" as const, prompts, unavailable: answer.value.unavailable === true };
     },
     (effect) =>
       effect.pipe(
@@ -647,7 +744,11 @@ const peerMemory = (read: ReadPeer, fresh: Duration.Input = PEER_FRESH) => {
   const freshMs = Duration.toMillis(Duration.fromInputUnsafe(fresh));
   const answers = new Map<
     string,
-    { readonly at: number; readonly prompts: ReadonlyArray<PeerPrompt> }
+    {
+      readonly at: number;
+      readonly prompts: ReadonlyArray<PeerPrompt>;
+      readonly unavailable: boolean;
+    }
   >();
   const failedAt = new Map<string, number>();
   const keepOnly = (links: ReadonlyArray<LinkNow>) => {
@@ -665,7 +766,12 @@ const peerMemory = (read: ReadPeer, fresh: Duration.Input = PEER_FRESH) => {
     const key = linkKey(peer);
     const kept = answers.get(key);
     const failed = failedAt.get(key);
-    const found = (status: "open" | "offline", prompts: ReadonlyArray<PeerPrompt>) => ({
+    const found = (
+      status: "open" | "offline",
+      prompts: ReadonlyArray<PeerPrompt>,
+      unavailable = false,
+    ) => ({
+      unavailable,
       environmentId: peer.environmentId,
       label: peer.label,
       status,
@@ -675,7 +781,7 @@ const peerMemory = (read: ReadPeer, fresh: Duration.Input = PEER_FRESH) => {
       return found("offline", kept?.prompts ?? []);
     }
     if (kept !== undefined && failed === undefined && now - kept.at < freshMs) {
-      return found("open", kept.prompts);
+      return found("open", kept.prompts, kept.unavailable);
     }
     const result = yield* read(peer.environmentId);
     if (result.type === "unreachable") {
@@ -683,9 +789,15 @@ const peerMemory = (read: ReadPeer, fresh: Duration.Input = PEER_FRESH) => {
       return found("offline", kept?.prompts ?? []);
     }
     failedAt.delete(key);
-    const prompts = result.type === "known" ? result.prompts : [];
-    answers.set(key, { at: now, prompts });
-    return found("open", prompts);
+    if (result.type === "none") {
+      answers.delete(key);
+      failedAt.set(key, now);
+      return found("offline", []);
+    }
+    const prompts = result.prompts;
+    const unavailable = result.unavailable === true;
+    answers.set(key, { at: now, prompts, unavailable });
+    return found("open", prompts, unavailable);
   });
   return { ask, keepOnly };
 };
@@ -705,16 +817,21 @@ const peerPrompts = (
   sessionId: string,
   withSteps: boolean,
 ): PeerPrompts =>
-  index.flatMap(({ entry, reading }) =>
-    entry.machine === null &&
-    entry.kind !== null &&
-    (withSteps || entry.kind !== "step") &&
-    entry.promptId !== null &&
-    reading.type === "thread" &&
-    reading.environmentId === caller &&
-    reading.leaving !== undefined &&
-    world.thread(entry.childThreadId)?.linkSessionId === sessionId &&
-    world.thread(reading.leaving)?.linkSessionId === sessionId
+  index.flatMap(({ entry, reading: direct }) => {
+    const asking = world.thread(entry.childThreadId);
+    if (!asking) return [];
+    // A descendant can still reach the linked inbox. Only its direct caller gets a chat card.
+    const isDirect = direct.type === "thread" && direct.environmentId === caller;
+    const reading = isDirect ? direct : readingThread(asking, world);
+    return entry.machine === null &&
+      entry.kind !== null &&
+      (withSteps || entry.kind !== "step") &&
+      entry.promptId !== null &&
+      reading.type === "thread" &&
+      reading.environmentId === caller &&
+      reading.leaving !== undefined &&
+      world.thread(entry.childThreadId)?.linkSessionId === sessionId &&
+      world.thread(reading.leaving)?.linkSessionId === sessionId
       ? [
           {
             threadId: entry.childThreadId,
@@ -723,11 +840,15 @@ const peerPrompts = (
             promptId: entry.promptId,
             label: entry.label,
             ...(entry.why === undefined ? {} : { why: entry.why }),
+            ...(entry.project === undefined ? {} : { project: entry.project }),
+            ...(entry.since === undefined ? {} : { since: entry.since }),
+            ...stepFields(entry),
+            direct: isDirect,
             readingThreadId: reading.threadId,
           },
         ]
-      : [],
-  );
+      : [];
+  });
 
 export interface PromptIndexReader {
   readonly here: EnvironmentId;
@@ -746,6 +867,7 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
   /** The steps recorded here (every state); by default the server's `needs-you-steps.json`. */
   readonly steps?: Effect.Effect<ReadonlyArray<StepRecord>>;
   readonly readPeer?: ReadPeer;
+  readonly projectTitles?: ProjectTitles;
 }) {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const settings = yield* ServerSettingsService;
@@ -762,7 +884,7 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
           Effect.provideService(SqlClient.SqlClient, sqlRead.value),
           Effect.catchCause((cause) =>
             Effect.logWarning("prompt index: open prompts cannot be listed", { cause }).pipe(
-              Effect.as([] as ReadonlyArray<ThreadId>),
+              Effect.as(null),
             ),
           ),
         )
@@ -776,7 +898,7 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
           : // The page names an unreadable file; the cards show the other prompts.
             Effect.logWarning("prompt index: the needs-you steps cannot be read", {
               issue: read.issue,
-            }).pipe(Effect.as([] as ReadonlyArray<StepRecord>)),
+            }).pipe(Effect.as(null)),
       ),
     );
   const readPeer =
@@ -831,13 +953,31 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
     linked: ReadonlySet<EnvironmentId> | "any",
     peers: ReadonlyArray<PeerFound>,
   ) {
-    const local = yield* localPrompts(threads, Option.getOrUndefined(sqlRead), candidates, steps);
+    const { local, unavailable } = yield* localPrompts(
+      threads,
+      Option.getOrUndefined(sqlRead),
+      candidates,
+      steps,
+    );
     const world = yield* loadWorld(
       yield* sourcesFor(linked),
       local.map((prompt) => prompt.threadId),
-      peers.flatMap((peer) => peer.prompts.map((prompt) => prompt.readingThreadId)),
+      peers.flatMap((peer) =>
+        peer.prompts.filter((prompt) => prompt.direct).map((prompt) => prompt.readingThreadId),
+      ),
+      linked !== "any",
     );
-    return { index: buildIndex({ local, peers, world }), world };
+    const projects = yield* (options?.projectTitles ?? noProjectTitles)(
+      local.flatMap((prompt) => world.thread(prompt.threadId)?.projectId ?? []),
+    );
+    return {
+      index: buildIndex({ local, peers, world, projects }),
+      world: {
+        ...world,
+        unavailable:
+          unavailable || peers.some((peer) => peer.status === "offline" || peer.unavailable),
+      },
+    };
   });
 
   const readingOf = Effect.fn("PromptIndex.readingOf")(function* (threadId: ThreadId) {
@@ -854,7 +994,10 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
     Effect.gen(function* () {
       const found = yield* linksNow;
       // Links that cannot be read now: no machine's kept answers are forgotten for it.
-      if (Option.isNone(found)) return yield* resolve(new Set(), []);
+      if (Option.isNone(found)) {
+        const result = yield* resolve(new Set(), []);
+        return { ...result, world: { ...result.world, unavailable: true } };
+      }
       remembered.keepOnly(found.value);
       const peers = yield* Effect.forEach(found.value, remembered.ask, {
         concurrency: READ_CONCURRENCY,
@@ -876,13 +1019,30 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
     caller: EnvironmentId,
     sessionId: string,
     withSteps: boolean,
-  ): Effect.fn.Return<PeerPrompts | null> {
+  ): Effect.fn.Return<PeerAnswer | null> {
     if (caller === here) return null;
     const { index, world } = yield* peerRead;
-    return peerPrompts(index, world, caller, sessionId, withSteps);
+    return {
+      prompts: peerPrompts(index, world, caller, sessionId, withSteps),
+      ...(world.unavailable ? { unavailable: true } : {}),
+    };
   });
 
-  return { reader: { here, read, readingOf } satisfies PromptIndexReader, forPeer };
+  // The web inbox already asks every connected machine. Resolve local requests and their
+  // destinations here without probing every other server again (including offline peers).
+  // Chat and the standalone HTTP index still need the full linked view.
+  const localPage = yield* Effect.cachedWithTTL(
+    Effect.gen(function* () {
+      const links = yield* linksNow;
+      const linked = new Set(
+        Option.isNone(links) ? [] : links.value.map((link) => link.environmentId),
+      );
+      const { index, world } = yield* resolve(linked, []);
+      return pageOf(index, { ...world, unavailable: world.unavailable || Option.isNone(links) });
+    }),
+    SHARED_READ,
+  );
+  return { reader: { here, read, readingOf } satisfies PromptIndexReader, forPeer, localPage };
 });
 
 const text = (body: string, status: number) =>
@@ -915,7 +1075,7 @@ export const handlePeer = Effect.fn("fork.promptIndex.handlePeer")(function* (
   );
   if (Option.isNone(prompts)) return text("Unavailable", 503);
   if (prompts.value === null) return text("environmentId names this machine", 400);
-  return HttpServerResponse.jsonUnsafe({ prompts: prompts.value } satisfies PeerAnswer, {
+  return HttpServerResponse.jsonUnsafe(prompts.value, {
     headers: { "cache-control": "no-store" },
   });
 });
@@ -942,12 +1102,13 @@ export class PromptIndexService extends Context.Service<
   PromptIndexService,
   {
     readonly reader: PromptIndexReader;
+    readonly localPage: Effect.Effect<PromptIndex>;
     /** `sessionId`: the link session asking; `null`: refused (the caller named this machine). */
     readonly forPeer: (
       caller: EnvironmentId,
       sessionId: string,
       withSteps: boolean,
-    ) => Effect.Effect<PeerPrompts | null>;
+    ) => Effect.Effect<PeerAnswer | null>;
   }
 >()("t3/fork/promptIndex/PromptIndexService") {}
 
@@ -955,19 +1116,19 @@ export class PromptIndexService extends Context.Service<
  * The reader, built once per server (layers memoize by reference): the prompt mirror
  * (promptMirror.ts) and both routes read the same one, so linked machines are asked once.
  */
-export const layer = Layer.effect(PromptIndexService, makeReader());
+export const layer = Layer.effect(
+  PromptIndexService,
+  Effect.flatMap(makeProjectTitles, (projectTitles) => makeReader({ projectTitles })),
+);
 
 /** Both routes in the server's routes (fork/forkLayers.ts). */
 export const layerRoutes = Layer.unwrap(
   Effect.gen(function* () {
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
-    const { reader, forPeer } = yield* PromptIndexService;
-    // The same rows for fork.ownerRead (fork issue 2269).
+    const { reader, forPeer, localPage } = yield* PromptIndexService;
+
     yield* OwnerViews.register({
-      index: reader.read.pipe(
-        Effect.map(({ index, world }) => pageOf(index, world)),
-        Effect.catchCause(() => Effect.succeed("failed" as const)),
-      ),
+      index: localPage.pipe(Effect.catchCause(() => Effect.succeed("failed" as const))),
     });
     return Layer.mergeAll(
       HttpRouter.add("GET", PROMPT_INDEX_PATH, handleOwner(auth, reader)),

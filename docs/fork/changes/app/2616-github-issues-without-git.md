@@ -1,0 +1,5 @@
+- Change: In web and desktop Settings → Source control & issues → Issue trackers, enter a GitHub repository as `owner/repo` for a project without a Git remote. Choose Remove to stop using it. Saved thread links remain. A Git remote takes precedence if one appears.
+- Why: Projects that hold notes can use the Issues page and agent tools without a checkout. Only a Settings choice can grant access. A file in the folder can still narrow it.
+- Setting: none (uses the existing per-project issue tracker binding)
+- Default: No repository until chosen
+- PR: [#2616](https://github.com/scuttletoby/t3code/issues/2616) S1

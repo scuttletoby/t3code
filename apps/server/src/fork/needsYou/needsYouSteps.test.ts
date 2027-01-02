@@ -26,8 +26,10 @@ const open = (id: string, threadId: string, step = `step ${id}`, createdAt = NOW
   settledAt: null,
 });
 
+const ASK = { blocks: "this_task", until: "the dialog is gone" } as const;
+
 const record = (records: ReadonlyArray<StepRecord>, threadId: string, step: string, why = "") =>
-  recordStep(records, { threadId, step, why, now: NOW, newId: "step_new" });
+  recordStep(records, { threadId, step, why, ask: ASK, now: NOW, newId: "step_new" });
 
 describe("recordStep", () => {
   it("records a step as one plain line, with its why", () => {
@@ -39,6 +41,7 @@ describe("recordStep", () => {
       threadId: "thread:a",
       step: "Open System Settings → Privacy , allow T3",
       why: "a b",
+      ...ASK,
       createdAt: NOW,
       state: "open",
       settledAt: null,
@@ -46,9 +49,32 @@ describe("recordStep", () => {
     expect(result.records).toEqual([result.record]);
   });
 
-  it("caps a long step", () => {
+  it("refuses long steps instead of saving part of them", () => {
     const result = record([], "thread:a", "x".repeat(STEP_MAX + 50));
-    expect(result.type === "recorded" && Array.from(result.record.step).length).toBe(STEP_MAX);
+    expect(result.type).toBe("refused");
+  });
+
+  it("keeps the complete code and safe link and distinguishes a replacement code", () => {
+    const input = {
+      threadId: "thread:a",
+      step: "Enter the code",
+      why: "",
+      now: NOW,
+      newId: "step_1",
+      link: "https://example.org/login",
+      code: "A  B-123",
+      ask: ASK,
+    };
+    const first = recordStep([], input);
+    expect(first).toMatchObject({
+      type: "recorded",
+      record: { link: input.link, code: input.code },
+    });
+    if (first.type !== "recorded") return;
+    expect(recordStep(first.records, { ...input, newId: "step_2", code: "CDE" }).type).toBe(
+      "recorded",
+    );
+    expect(recordStep([], { ...input, link: "javascript:alert(1)" }).type).toBe("refused");
   });
 
   it("refuses an empty step", () => {

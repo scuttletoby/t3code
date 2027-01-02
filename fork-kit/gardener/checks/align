@@ -1,8 +1,9 @@
 #!/usr/bin/python3 -IB
 """align: the findings of fork-align's last run (<stateDir>/latest.json): repositories behind the fork's latest CI
 release, holds that expired or have no end date, bump pull requests closed without merging, kits on this machine
-behind the release, kit upgrades that failed, the T3 build behind, skills of one name with different content in two
-repositories, and a run that is too old. Report only; fork-align's own timers fix what they can.
+behind the release, upgrades of root's and this user's kits that failed, the T3 build behind, skills of one name with
+different content in two repositories, and a run that is too old. Report only; fork-align's own timers fix what they
+can.
 
 Options:
   state         "~/.local/state/fork-align/latest.json"
@@ -27,7 +28,8 @@ except (OSError, ValueError, KeyError, TypeError):
     emit('align.no-result', 'warn', f'fork-align has no readable result at {path}', where=path, fix=FIX_RUN)
     sys.exit(0)
 
-age = (datetime.datetime.now(datetime.timezone.utc) - at).total_seconds() / 60
+now = datetime.datetime.now(datetime.timezone.utc)
+age = (now - at).total_seconds() / 60
 if age > stale:
     emit('align.stale', 'warn', f'fork-align last ran {int(age)} minutes ago', where=path, fix=FIX_RUN)
 if r.get('note'):
@@ -58,7 +60,9 @@ for x in r.get('repos') or []:
             emit('align.pin-behind', 'warn', text + (f' (bump failed: {pr["error"]})' if pr.get('error') else ''),
                  where=repo, fix='fork-align tick opens the pin pull request', key=repo)
 for k in r.get('kits') or []:
-    if k.get('status') == 'behind':
+    # waitUntil: the kits timer has not had its turn since the release (align.kits_wait); past it, the kit is behind
+    if k.get('status') == 'behind' and not (k.get('waitUntil') and
+                                            now <= datetime.datetime.fromisoformat(k['waitUntil'])):
         emit('align.kit-behind', 'warn', f'kit {k["kit"]} runs {k.get("sha", "")[:12]}, not {latest}'
              + ('' if k.get('managed') else ' (no automatic upgrade configured)'), where=k['kit'], key=k['kit'],
              fix='fork-align kits --apply (root), or the kit\'s bootstrap' if k.get('managed') else
@@ -68,6 +72,16 @@ for name, a in sorted(((r.get('kitApply') or {}).get('kits') or {}).items()):
     if a.get('result') in ('failed', 'rolled-back'):
         emit('align.kit-upgrade-failed', 'error', f'kit {name}: upgrade to {a.get("sha", "")[:12]} {a["result"]}: '
              f'{a.get("error", "")}', where=name, key=name, fix='read the error, fix, run fork-align kits --apply')
+for k in r.get('userKits') or []:
+    if k.get('status') == 'failed':
+        emit('align.user-kit-failed', 'error', f'kit {k["kit"]} of this user: {k.get("tried", "")[:12]} was not '
+             f'installed, {k.get("sha", "")[:12] or "the copy from before"} still runs: {k.get("error", "")}',
+             where=k['kit'], key=k['kit'],
+             fix='read the error and fix its settings; the next release, or other "args", tries again')
+    elif k.get('status') == 'waiting':
+        emit('align.user-kit-waits', 'warn', f'kit {k["kit"]} of this user stays on '
+             f'{k.get("sha", "")[:12] or "the copy from before"}: {k.get("error", "")}', where=k['kit'], key=k['kit'],
+             fix='list the kit it needs in userKits, or end its hold or failure; the next tick then installs both')
 t3 = r.get('t3') or {}
 if t3.get('status') == 'behind':
     emit('align.t3-behind', 'warn', f'T3 runs {t3.get("active")}, latest release {t3.get("latest")}', where='t3',

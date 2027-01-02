@@ -30,17 +30,16 @@ Refuses:
   5. A script of the machine file's actionsDisable.refuseScripts run with its flag (a project tool that switches
      workflows off itself), and starting an agent session that runs without this machine's hooks: `claude --bare`,
      `claude --safe-mode`, CLAUDE_CODE_SIMPLE set in the command, and `codex` (`codex login`, `logout`, `help`,
-     `completion`, `mcp` and `--version`/`--help` pass: they start no session), also through npx, bunx, `pnpm dlx`,
+     `completion`, `mcp`, `features list` and `--version`/`--help` pass: they start no session), also through npx, bunx, `pnpm dlx`,
      `npm exec`, `bun x` and `yarn dlx`.
 Not tried: words made at run time ($X, $(..)), text piped into a shell, other languages, aliases, links, other HTTP
 clients, rulesets and branch protection (the agents' login cannot change those).
 Mentioning an endpoint in text (echo, grep, an issue body, a commit message) is never refused.
 
-The owner's one tap (#1824): a refusal also files an approval request in T3's guard-approvals folder
-(T3CODE_GUARD_APPROVALS_DIR, else $T3CODE_HOME/userdata/guard-approvals) and answers at once. The agent is told that
-the command waits for the owner, and goes on with other work or ends its turn: nothing waits or polls. T3 shows the
-request to the owner (Waiting on you, and the top thread), writes the owner's decision and wakes the thread. The same
-command, in the same folder and with the same script files, run again after an approval passes once; a declined one
+The owner's one tap (#1824): a refusal is kept in T3's guard-approvals folder (T3CODE_GUARD_APPROVALS_DIR, else
+$T3CODE_HOME/userdata/guard-approvals) and told to the agent alone: the owner sees no card of it (#3377). Only when
+the work cannot go on without this command does the agent ask, with `needs_you_step`. T3 then shows the card, writes
+the owner's decision and wakes the thread; nothing waits or polls. The same command, in the same folder and with the same script files, run again after an approval passes once; a declined one
 is refused without a new request (approval_*).
 
 The hook answers within BUDGET seconds of its start. If the guard itself fails or runs out of time, it lets the call
@@ -447,6 +446,9 @@ INTERPRETER = re.compile(r'(?:python[\d.]*|pypy[\d.]*|node|nodejs|deno|bun|perl|
                          r'r?(?:ba|da|z|k|mk|a)?sh[\d.]*)$')
 PACKAGES = {'@anthropic-ai/claude-code': 'claude', '@openai/codex': 'codex'}
 CODEX_SETUP = {'login', 'logout', 'help', 'completion', 'mcp'}
+# It reads the config, prints a table and returns (codex-rs/cli/src/main.rs, FeaturesSubcommand::List); `enable` and
+# `disable` write the config, so they stay refused. Only as the first two words: `codex -m features list` is a prompt.
+CODEX_LIST = ['features', 'list']
 CODEX_INFO = {'--version', '-V', '--help', '-h'}
 
 
@@ -662,9 +664,9 @@ def session_reason(base, words, args):
     if base == 'codex':
         pos = positional(args)
         info = set(args) & (CODEX_INFO if not pos else {'--help', '-h'})   # `codex exec --help` starts nothing
-        if not (pos and pos[0] in CODEX_SETUP) and not info:
+        if not (pos and pos[0] in CODEX_SETUP) and args[:2] != CODEX_LIST and not info:
             return ('`codex` starts an agent session that runs none of this machine\'s hooks (only `codex login`, '
-                    '`logout`, `help`, `completion`, `mcp` and `--version` pass)')
+                    '`logout`, `help`, `completion`, `mcp`, `features list` and `--version` pass)')
     return None
 
 
@@ -926,8 +928,9 @@ def log(cmd, why, env):
 
 
 # --- the owner's one tap (#1824) ----------------------------------------------------------------------------------
-# T3's guard-approvals folder: requests/<id>.json, written here; decisions/<id>.json, written by T3 only (one per
-# request, never overwritten). A request:
+# T3's guard-approvals folder: refused/<id>.json, written here; requests/<id>.json, written by T3 when the agent asks
+# the owner for that refusal (needs_you_step, #3377), or by an older guard; decisions/<id>.json, written by T3 only (one
+# per request, never overwritten). A refusal or request:
 #   {"version": 1, "id", "guard": "actions-disable-guard", "threadId", "command", "commandSha256", "cwd", "reason",
 #    "createdAt"}
 # A decision: {"version": 1, "id", "decision": "approved" | "declined", "commandSha256", "cwd", "decidedAt", "until"}.
@@ -945,9 +948,8 @@ APPROVALS_ENV = 'T3CODE_GUARD_APPROVALS_DIR'
 APPROVAL_ID = re.compile(r'[a-z0-9]{16}')
 APPROVAL_LIFE = 24 * 3600.0
 CLOCK_SKEW = 300.0     # a decision dated further ahead than this is ignored
-MAX_PENDING = 5        # open requests per thread; more refusals file none until the owner answers
 MAX_SCAN = 2000        # the newest files read per folder at most (T3 removes old ones)
-MAX_STORED = 20000     # a longer command gets no request: the owner could not read all of what they approve
+MAX_STORED = 20000     # a longer command cannot be asked for: the owner could not read all of what they approve
 
 
 def approval_sha(cmd, scripts=()):
@@ -1074,10 +1076,10 @@ def _iso(t):
 
 def approval(cmd, what, ev, env):
     """('pass', None) when an approval of this command is used now; else (note for the refusal, request id or None).
-    It only reads and writes small files: it never waits for the owner."""
+    The refusal is kept for the agent to ask about; no card comes of it. It only reads and writes small files: it never waits for the owner."""
     folder = approvals_dir(env)
     if not folder:
-        return (' This session does not run in a T3 that takes approvals, so no approval request could be filed. If '
+        return (' This session does not run in a T3 that takes approvals, so the owner cannot be asked in T3. If '
                 'the command is really needed, stop and ask the owner: name the repo, the workflow and why.'), None
     if len(cmd) > MAX_STORED:
         return (f' The command is too long for an approval request (over {MAX_STORED} characters: the owner could '
@@ -1106,49 +1108,50 @@ def approval(cmd, what, ev, env):
         return (f' The owner declined this exact command (request {declined["id"]}), so no new request was filed. '
                 'Do not ask again for it and do not route around this guard; go on with other work.'), None
     thread = env.get('T3CODE_THREAD_ID') or None
-    mine = []
-    for r in _records(os.path.join(folder, 'requests')):
-        created = _when(r.get('createdAt'))
-        if r['id'] in decided or created is None or now - created > APPROVAL_LIFE or r.get('threadId') != thread:
-            continue
-        if r.get('commandSha256') == sha and _same_dir(r.get('cwd'), here):
-            return (f' Waiting for owner approval: request {r["id"]} for this same command is already open. Do not '
-                    'retry, wait or poll: go on with other work, or end your turn. T3 wakes this thread when the '
-                    'owner answers.'), r['id']
-        mine.append(r)
-    if len(mine) >= MAX_PENDING:
-        return (f' This thread already has {len(mine)} approval requests open, so no new one was filed. Do not retry, '
-                'wait or poll: go on with other work, or end your turn; T3 wakes this thread when the owner '
-                'answers.'), None
-    rid = secrets.token_hex(8)
-    req = {'version': 1, 'id': rid, 'guard': 'actions-disable-guard', 'threadId': thread, 'command': cmd,
-           'commandSha256': sha, 'cwd': here, 'reason': what[:1000], 'createdAt': _iso(now),
-           'scripts': [[path, digest] for path, digest in SCRIPTS]}   # in hash order: T3 checks the sha with them
-    d = os.path.join(folder, 'requests')
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    _drop_old_tmp(d, now)
-    tmp = os.path.join(d, f'.{rid}.tmp')
-    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
-        json.dump(req, f)
-    os.replace(tmp, os.path.join(d, f'{rid}.json'))   # T3 never sees half a request
-    where = 'Waiting on you, and the top thread' if thread else 'Waiting on you'
-    return (f' Waiting for owner approval: request {rid} is on the owner\'s list in T3 ({where}). Do not retry, '
-            'wait or poll: go on with other work, or end your turn. If the owner approves, T3 wakes this thread or '
-            f'the top one ([guard approval {rid}]); then run exactly the same command once, in {here}, and it '
-            'passes.'), rid
+    if thread is None:
+        return (' This session is no T3 thread, so the owner cannot be asked in T3. Take another way; if the command is '
+                'really needed, stop and ask the owner: name the repo, the workflow and why.'), None
+
+    def same(folder_name):
+        for r in _records(os.path.join(folder, folder_name)):
+            created = _when(r.get('createdAt'))
+            if (r['id'] not in decided and created is not None and now - created <= APPROVAL_LIFE
+                    and r.get('threadId') == thread and r.get('commandSha256') == sha and _same_dir(r.get('cwd'), here)):
+                return r
+        return None
+    asked = same('requests')
+    if asked and isinstance(asked.get('ask'), dict):
+        return (f' Request {asked["id"]} for this same command already waits for the owner. Do not retry, wait or poll: '
+                'go on with other work, or end your turn. T3 wakes this thread when the owner answers.'), asked['id']
+    known = asked or same('refused')   # one an older guard put in requests/ by itself is asked about by the same id
+    rid = known['id'] if known else secrets.token_hex(8)
+    if not known:
+        req = {'version': 1, 'id': rid, 'guard': 'actions-disable-guard', 'threadId': thread, 'command': cmd,
+               'commandSha256': sha, 'cwd': here, 'reason': what[:1000], 'createdAt': _iso(now),
+               'scripts': [[path, digest] for path, digest in SCRIPTS]}   # in hash order: T3 checks the sha with them
+        d = os.path.join(folder, 'refused')
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        _drop_old(d, now)
+        tmp = os.path.join(d, f'.{rid}.tmp')
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+            json.dump(req, f)
+        os.replace(tmp, os.path.join(d, f'{rid}.json'))   # T3 never sees half a file
+    return (' The owner was not asked. Take another way. Only if the work cannot go on without exactly this command, '
+            f'call `needs_you_step` with `step` (a title), `request` {rid}, `blocks`, `why`, `until` and `tried` (the '
+            'other ways); if that tool has no `request`, leave it and `tried` out. On a yes T3 wakes this thread '
+            f'([guard approval {rid}]); then run exactly the same command once, in {here}.'), rid
 
 
-def _drop_old_tmp(folder, now):
-    """Removes the temp files of requests that a crash left more than an hour ago."""
+def _drop_old(folder, now):
+    """Removes refusals nobody asked the owner about within a day (T3 does so too, an older one does not)."""
     try:
         with os.scandir(folder) as entries:
             for e in entries:
-                if e.name.startswith('.') and e.name.endswith('.tmp'):
-                    try:
-                        if now - e.stat(follow_symlinks=False).st_mtime > 3600:
-                            os.unlink(e.path)
-                    except OSError:
-                        pass
+                try:
+                    if now - e.stat(follow_symlinks=False).st_mtime > APPROVAL_LIFE:
+                        os.unlink(e.path)
+                except OSError:
+                    pass
     except OSError:
         pass
 

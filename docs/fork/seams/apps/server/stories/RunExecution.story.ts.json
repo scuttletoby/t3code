@@ -1,0 +1,4 @@
+{
+  "why": "#3231: Enable continuation to test which background tasks wake a thread when an idle session exits.",
+  "added": ["continueThreadsAfterServerUpdate: true,"]
+}

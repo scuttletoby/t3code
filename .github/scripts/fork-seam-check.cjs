@@ -1,4 +1,4 @@
-// Usage: [--config-ref <rev>] [--upstream <url> | --no-upstream] <base> <head> | --from-upstream [--after-rebase [--lowered-list <path>]] <upstream> <head>.
+// Usage: [--config-ref <rev>] [--approvals-ref <rev>] [--upstream <url> | --no-upstream] <base> <head> | --from-upstream [--after-rebase [--lowered-list <path>]] <upstream> <head>.
 // Refuses <head>'s upstream-file changes beyond the list (.github/fork-seams.json, docs/fork/seams/): a PR defaults
 // to the base's list. The light lane passes --config-ref HEAD --no-upstream to record lines with the change.
 // --lowered-list writes the list as one JSON text; --write-list <path> writes one back and prints each path.
@@ -8,6 +8,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { check: checkFollowConfig } = require("./fork-follow-config.cjs");
+const { APPROVALS, approvedEdits, readApprovals } = require("./fork-schema-check.cjs");
 
 const CONFIG = ".github/fork-seams.json";
 // Each "files" entry in a file of its own, <ENTRIES><upstream path>.json, so two pull requests that
@@ -614,10 +615,9 @@ function findUnlistedChanges(
 }
 
 /**
- * Upstream lines a seam or pending file lost (`lines` out of order, `gone` text gone), held from upstream
- * to its "lost" entry (0 when unlisted; a rise after a rebase: `rises`; too high: `lowered.lost`). On a PR
- * only "added" lines may go, also the copies `rangeBaseFiles` (a range judged by its tip's list: the merge-base's)
- * lists beyond it, all of them together; an announced line in main's file is upstream's.
+ * Upstream lines a seam or pending file lost (`lines` out of order, `gone` text gone), held from upstream to its
+ * "lost" entry (0 when unlisted). On a PR only "added" lines may go, with the copies `rangeBaseFiles` lists beyond
+ * it all together, and any line of an `approved` file (APPROVALS); an announced line in main's file is upstream's.
  */
 function findLostLines(
   config,
@@ -631,6 +631,7 @@ function findLostLines(
     staleLost,
     rangeBaseFiles,
     isForkFile = () => false,
+    approved = new Set(),
   },
 ) {
   const reasons = [];
@@ -667,6 +668,7 @@ function findLostLines(
     const base = atBase(file);
     const head = atHead(file);
     if (base === undefined || head === undefined) continue; // Refused (or noted) elsewhere.
+    if (!upstream && approved.has(file)) continue;
     const lines = lostLines(orderedLines(base), orderedLines(head));
     const gone = addedLines(head, base); // [line, copies the head has fewer of]
     const extra = extraIn.get(file);
@@ -1932,12 +1934,14 @@ function parseArgs(argv) {
     return { value };
   };
   const configRef = option("--config-ref");
+  const approvalsRef = option("--approvals-ref");
   const loweredList = option("--lowered-list");
   const upstreamUrl = option("--upstream");
-  if (!configRef || !loweredList || !upstreamUrl) return undefined;
+  if (!configRef || !approvalsRef || !loweredList || !upstreamUrl) return undefined;
   if (args.length !== 2 || args.some((arg) => arg.startsWith("--"))) return undefined;
   // A pull request's run never runs from upstream; only a run from upstream has a rebase behind it.
-  if (fromUpstream ? configRef.value !== undefined : afterRebase) return undefined;
+  if (fromUpstream ? (configRef.value ?? approvalsRef.value) !== undefined : afterRebase)
+    return undefined;
   // From upstream the base is upstream already; --no-upstream leaves no upstream to name.
   if ((fromUpstream || noUpstream) && upstreamUrl.value !== undefined) return undefined;
   if (fromUpstream && noUpstream) return undefined;
@@ -1945,6 +1949,7 @@ function parseArgs(argv) {
   if (loweredList.value !== undefined && !afterRebase) return undefined;
   return {
     configRef: configRef.value,
+    approvalsRef: approvalsRef.value,
     loweredList: loweredList.value,
     upstreamUrl: upstreamUrl.value,
     noUpstream,
@@ -1997,14 +2002,14 @@ function fromUpstreamEnv(parsed, env = process.env) {
     return undefined;
   }
   if (revs[0] !== revs[1]) return undefined;
-  return { ...parsed, fromUpstream: true, configRef: undefined };
+  return { ...parsed, fromUpstream: true, configRef: undefined, approvalsRef: undefined };
 }
 
 function check(argv) {
   const parsed = fromUpstreamEnv(parseArgs(argv));
   if (!parsed) {
     console.error(
-      "Usage: fork-seam-check.cjs [--config-ref <rev>] [--upstream <https url> | --no-upstream] <base> <head>\n" +
+      "Usage: fork-seam-check.cjs [--config-ref <rev>] [--approvals-ref <rev>] [--upstream <https url> | --no-upstream] <base> <head>\n" +
         "       fork-seam-check.cjs --from-upstream [--after-rebase [--lowered-list <path>]] <upstream> <head>\n" +
         "       fork-seam-check.cjs --write-list <path>\n" +
         "FORK_SEAM_FROM_UPSTREAM=true stands for --from-upstream on a --config-ref <head> <upstream> <head> call (fork-checks.yml).",
@@ -2147,7 +2152,12 @@ function check(argv) {
           },
         ),
   );
+  // Never from `configRef`: on the light lane that is the pull request's own head.
+  const approved = approvedEdits(readApprovals(parsed.approvalsRef), mergeBase, head);
+  for (const { file, why } of approved)
+    console.log(`Approved edit (${APPROVALS}), its upstream lines may go: ${file}: ${why}`);
   const lost = findLostLines(config, {
+    approved: new Set(approved.map(({ file }) => file)),
     atBase,
     atHead,
     upstream,

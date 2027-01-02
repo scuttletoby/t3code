@@ -92,4 +92,42 @@ describe("fork: queued list", () => {
       ["typed-later", "Typed later"],
     ]);
   });
+
+  it("explains the wait through notes, the gap and startup, then restores Send now", () => {
+    const queue = (status: string, userMessageId: string, queueHeld = false) =>
+      deriveThreadQueueWorkflowState({
+        thread: { id: "thread", activeProviderThreadId: null },
+        turnItems: [],
+        providerTurns: [],
+        providerThreads: [],
+        providerSessions: [],
+        attempts: [],
+        runs: [
+          { id: "handoff", status, userMessageId, queueHeld },
+          { id: "typed", status: "queued", userMessageId: "typed" },
+        ],
+        messages: [
+          { id: userMessageId, createdBy: "agent" },
+          { id: "typed", createdBy: "user" },
+        ],
+      } as never);
+    const fresh = "handoff:thread:source";
+    for (const state of [
+      queue("running", "handoff-write:thread:source"),
+      queue("queued", fresh),
+      queue("starting", fresh + ":retry1"),
+    ]) {
+      expect(state.handoffWait).toBe("Starting a fresh session. Your message goes in next.");
+      expect(state.canSendNow || state.canPromoteToSteer).toBe(false);
+    }
+    for (const state of [
+      queue("failed", fresh),
+      queue("queued", fresh, true),
+      queue("completed", fresh),
+      queue("queued", "handoff:thread:"),
+    ]) {
+      expect(state.handoffWait).toBeUndefined();
+      expect(state.canSendNow).toBe(true);
+    }
+  });
 });

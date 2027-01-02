@@ -1188,7 +1188,7 @@ it.layer(NodeServices.layer)("UsagePacer service", (it) => {
       yield* fs.makeDirectory(directory, { recursive: true });
       const line = (entry: UsageReading) => `${JSON.stringify(entry)}\n`;
       yield* fs.writeFileString(
-        path.join(directory, `${INSTANCE}.jsonl`),
+        path.join(directory, UsageReadingsHistory.historyFileName(INSTANCE)),
         [
           line(reading(-40 * MINUTE, [weekly(30)])),
           "not json\n",

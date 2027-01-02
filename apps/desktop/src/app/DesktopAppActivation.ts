@@ -14,6 +14,8 @@ import {
   type DesktopAppActivationResponse,
 } from "@t3tools/contracts";
 import {
+  answerPipeProof, // Fork
+  appPipeKey, // Fork
   MACOS_SOCKET_RECLAIM_INTERVAL_MS,
   resolveDesktopAppControlAddress,
 } from "@t3tools/shared/desktopAppControl";
@@ -117,10 +119,13 @@ export async function startDesktopAppControlServer(input: {
   readonly handle: (request: DesktopAppActivationRequest) => Promise<DesktopAppActivationResponse>;
   readonly cancel: (requestId: string) => void;
   readonly onReclaimError: (error: unknown) => void;
+  readonly stateDir?: string; // Fork
 }): Promise<RunningControlServer> {
+  const pipeKey = await appPipeKey(input); // Fork: `t3 app` sends nothing before this is proved.
   const sockets = new Set<NodeNet.Socket>();
   const handleConnection = (socket: NodeNet.Socket) => {
     sockets.add(socket);
+    if (pipeKey !== undefined) answerPipeProof(socket, pipeKey); // Fork
     socket.setEncoding("utf8");
     let buffer = "";
     let handled = false;

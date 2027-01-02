@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { windowsSpawnProgram } from "@t3tools/shared/shell";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import { rawAsset } from "../rawAsset.ts";
 
@@ -391,6 +392,7 @@ class SpawnWorkerPool {
         : workers.reduce((best, candidate) =>
             candidate.launching < best.launching ? candidate : best,
           ));
+    if (this.platform === "win32") command = windowsSpawnProgram(command, options);
     return worker.spawn(++this.#nextId, command, args, options);
   };
 

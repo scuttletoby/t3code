@@ -13,7 +13,7 @@ import { projectionStoreOn } from "../fork/storeOnSql.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 
 export const HOST_TOOLS_OFF = (tool: string) =>
-  `T3 refused "${tool}": host tools are off for this thread's project (Settings → Fork → Host tools). Ask the user to turn them on; nothing else changes.`;
+  `T3 refused "${tool}": host tools are off for this thread's project (Settings → Tools & browser → Tool profiles → Host tools). Ask the user to turn them on; nothing else changes.`;
 
 /** How long one thread's answer is reused: a list request asks once per tool. */
 export const REUSE_MS = 5_000;

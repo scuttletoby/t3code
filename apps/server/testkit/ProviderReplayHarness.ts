@@ -34,6 +34,7 @@ import * as ProjectSetupScriptRunner from "../src/project/ProjectSetupScriptRunn
 import * as WorktreeSetupTracker from "../src/project/WorktreeSetupTracker.ts";
 import * as ProviderInstallationGate from "../src/provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../src/provider/ProviderInstanceRegistry.ts";
+import * as ForkThreadQueueGate from "../src/fork/threadQueueGate.ts";
 import * as ReplaySlots from "../src/slots/replaySlots.testkit.ts"; // Fork
 import * as ServerSettings from "../src/serverSettings.ts";
 import * as SourceControlProviderRegistry from "../src/sourceControl/SourceControlProviderRegistry.ts";
@@ -419,6 +420,7 @@ export function layerWithRegistry<Error>(
     PreviewAgentActivity.layer,
     ThreadCommandExecutor.layer,
     WorktreeSetupTracker.layer,
+    ForkThreadQueueGate.layer, // Fork: the orchestrator's queue gate
   ).pipe(
     Layer.provideMerge(layerLeaves),
     Layer.provide(

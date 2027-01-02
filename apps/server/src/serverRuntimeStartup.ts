@@ -30,6 +30,7 @@ import * as Schema from "effect/Schema";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as ServerConfig from "./config.ts";
+import { skipWelcomeThread } from "./fork/installDefaults.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { flushCompileCache } from "./compileCache.ts";
@@ -350,6 +351,9 @@ const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
     if (existingThreadId === null) {
       const serverSettings = yield* ServerSettings.ServerSettingsService;
       const settings = yield* serverSettings.getSettings;
+      if (yield* skipWelcomeThread(serverConfig.settingsPath)) {
+        return { bootstrapProjectId: project.id, bootstrapProjectCreated };
+      }
       const launched = yield* threadLaunch
         .launch({
           commandId: CommandId.make(yield* randomUUID),
@@ -472,9 +476,7 @@ const startEffectWorkerWithRelay = Effect.fn("ServerRuntimeStartup.startEffectWo
   },
 );
 
-/** Fork (`serve --hold-work`, `config.holdWork`): refuses to serve when the gate is not held from
- * boot or a consumer did not register with it (`missingConsumers`). Either means work could start
- * despite the flag. */
+/** Fork: refuse --hold-work unless the gate was held at boot and every consumer registered. */
 export const checkHoldWork = Effect.fn("serverRuntimeStartup.checkHoldWork")(function* (
   admission: WorkAdmissionGate,
 ) {
@@ -671,8 +673,6 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
     });
     yield* Effect.logInfo("V2 orchestration recovery completed", recovery);
     if (serverConfig.holdWork === true) {
-      // Fork (`serve --hold-work`): serve only if every consumer registered with this gate and it
-      // is held. Failing here aborts activation, so no parked work (sources, outbox) ever runs.
       yield* runStartupPhase("hold-work.check", checkHoldWork(admission));
     }
     // Runs after activation: the status check fetches every enabled project's

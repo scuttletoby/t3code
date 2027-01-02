@@ -5,6 +5,8 @@
  * not numbers, adds no piece and no total; the legend names it with its state.
  */
 
+export const AGENT_MEMORY_LABEL = "Agent memory";
+
 /** What this client knows of one machine's load now. */
 export type MachineLoadState =
   | {

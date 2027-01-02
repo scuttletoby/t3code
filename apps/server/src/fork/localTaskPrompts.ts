@@ -188,6 +188,9 @@ export interface OpenLocalTask {
 /**
  * Every app-owned task with a thread here that has no result and has not settled: the tasks whose
  * thread can wait on a person. (Upstream's store reads only the linked ones in one query.)
+ *
+ * The index finds the open ones first: a settled task's row holds its whole result, and reading
+ * every one of them keeps a database reader busy for seconds on a large database.
  */
 export const openLocalTasks = Effect.fn("LocalTaskPrompts.openLocalTasks")(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -196,12 +199,17 @@ export const openLocalTasks = Effect.fn("LocalTaskPrompts.openLocalTasks")(funct
     readonly subagent_id: string;
     readonly child_thread_id: string;
   }>`
-      SELECT thread_id, subagent_id, child_thread_id FROM orchestration_v2_projection_subagents
-      WHERE origin = 'app_owned'
-        AND child_thread_id IS NOT NULL
-        AND json_type(payload_json, '$.result') IS NOT 'text'
-        AND status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
-      ORDER BY thread_id, subagent_id
+      SELECT task.thread_id, task.subagent_id, task.child_thread_id
+      FROM (
+        SELECT rowid AS id FROM orchestration_v2_projection_subagents
+          INDEXED BY orchestration_v2_projection_subagents_settled_idx
+        WHERE status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
+      ) AS open
+      CROSS JOIN orchestration_v2_projection_subagents AS task ON task.rowid = open.id
+      WHERE task.origin = 'app_owned'
+        AND task.child_thread_id IS NOT NULL
+        AND json_type(task.payload_json, '$.result') IS NOT 'text'
+      ORDER BY task.thread_id, task.subagent_id
     `;
   return rows.map((row): OpenLocalTask => ({
     parentThreadId: ThreadId.make(row.thread_id),

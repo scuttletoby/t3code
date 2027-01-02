@@ -15,8 +15,10 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadProjection,
+  ProviderDriverKind,
   RunId,
   RuntimeRequestId,
+  type ServerProvider,
   type ThreadId,
 } from "@t3tools/contracts";
 import { RelayAgentActivityState } from "@t3tools/contracts/relay";
@@ -58,6 +60,7 @@ import {
   awarenessShell,
   handoffMessageId,
   MINUTE_MS,
+  modelSelection,
   NOW_MS,
   projection,
   run,
@@ -71,6 +74,19 @@ const decodePublishPayload = Schema.decodeUnknownSync(Schema.fromJsonString(Publ
 const unused = () => Effect.die("Unexpected test dependency call");
 const handoffRunId = RunId.make("run-2");
 const retryRunId = RunId.make("run-3");
+const provider: ServerProvider = {
+  instanceId: modelSelection.instanceId,
+  driver: ProviderDriverKind.make("claudeAgent"),
+  enabled: true,
+  installed: true,
+  version: "1.0.0",
+  status: "ready",
+  auth: { status: "authenticated" },
+  checkedAt: DateTime.formatIso(at()),
+  models: [{ slug: modelSelection.model, name: "Opus", isCustom: false, capabilities: null }],
+  slashCommands: [],
+  skills: [],
+};
 
 /**
  * One thread: its records (what the service and the quiet check read) and the awareness row the
@@ -174,8 +190,10 @@ const world = Effect.fnUntraced(function* (usage: {
     Effect.flatMap((service) => service.start()),
     Effect.provide(
       Layer.mergeAll(
-        // No account order here: the handoff never reads the providers.
-        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        // The default model policy reads the thread's provider even with one account.
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([provider]),
+        }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
         Layer.mock(Orchestrator.OrchestratorV2)({
           streamDomainEvents: Stream.fromQueue(events),

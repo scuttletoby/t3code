@@ -72,6 +72,43 @@
     { "rule": "renamed", "title": "Anything", "labels": ["needs-decision"], "expect": true }
   ],
   "decisions": [
+    { "rule": "default", "body": "Owner decision: no decision yet", "expect": false },
+    { "rule": "default", "body": "Owner decision: yes for one. What about two?", "expect": true },
+    { "rule": "default", "body": "Owner decision: yes, and can you also check X?", "expect": true },
+    {
+      "rule": "default",
+      "body": "Owner decision: use option A. See https://example.invalid/?x=1",
+      "expect": true
+    },
+    { "rule": "default", "body": "Owner decision: yes\n\nWhat about the editor?", "expect": true },
+    {
+      "rule": "default",
+      "body": "Owner decision (recommendation first): replace X with Y?",
+      "expect": false
+    },
+    {
+      "rule": "default",
+      "body": "Owner decision: replace X with Y? It costs less.",
+      "expect": false
+    },
+    { "rule": "default", "body": "Owner decision:", "expect": false },
+    { "rule": "default", "body": "Owner decision (pending)", "expect": false },
+    { "rule": "default", "body": "Owner decision: pending", "expect": false },
+    { "rule": "default", "body": "Owner decision: later", "expect": false },
+    { "rule": "default", "body": "Owner decision: parked until #42 ships", "expect": true },
+    {
+      "rule": "default",
+      "body": "Owner decision (in chat): later. Ask again when the editor ships.",
+      "expect": true
+    },
+    { "rule": "default", "body": "Waiting list: no open question.", "expect": true },
+    {
+      "rule": "default",
+      "body": "Waiting list: no open question. Orchestrator decision: one lane.",
+      "expect": true
+    },
+    { "rule": "default", "body": "Orchestrator decision: part one only.", "expect": false },
+    { "rule": "default", "body": "Waiting list: no open question?", "expect": false },
     { "rule": "default", "body": "Owner decision: yes.", "expect": true },
     {
       "rule": "default",
@@ -515,6 +552,32 @@
           "createdAt": "2026-11-25T00:00:00Z"
         }
       ],
+      "expect": false
+    }
+  ],
+  "//quickYes": "May one yes settle it? The page's \"Quick yes\" group.",
+  "quickYes": [
+    {
+      "//": "says yes with a recommendation",
+      "body": "**Recommendation:** yes, after 30 days (sure).\n**Quick yes:** yes, it can be undone",
+      "expect": true
+    },
+    {
+      "//": "text below the labels",
+      "body": "## Recommendation\n\nkeep it\n## Quick yes\nyes",
+      "expect": true
+    },
+    { "//": "no recommendation to say yes to", "body": "Quick yes: yes", "expect": false },
+    { "//": "an issue without the line", "body": "Recommendation: yes", "expect": false },
+    { "//": "says no", "body": "Recommendation: yes\nQuick yes: no", "expect": false },
+    {
+      "//": "a copied template line",
+      "body": "Recommendation: yes\nQuick yes: yes or no",
+      "expect": false
+    },
+    {
+      "//": "quoted in a code block",
+      "body": "Recommendation: yes\n```\nQuick yes: yes\n```",
       "expect": false
     }
   ]

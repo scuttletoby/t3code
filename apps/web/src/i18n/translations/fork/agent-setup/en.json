@@ -1,0 +1,20 @@
+{
+  "00076a37ff0bd84b": "Use a Claude subscription or an Anthropic Console account.",
+  "0af7f2aa07a7e954": "Set up an agent to send a message",
+  "1260ea865206c8d2": "Use a Muse login or a Meta API key.",
+  "3cd0100b64ca899b": "Runs on this computer, no account needed.",
+  "4f86b22d88ffc4fa": "Use your ChatGPT login or an OpenAI API key.",
+  "604e61386d0e6b9b": "Usage will appear here once you set up an agent.",
+  "64e3f6958eb0cef8": "Sign in to fx with your model provider.",
+  "6e3bf40d2282b365": "Show each project’s main thread first and group the rest under Other threads on this device.",
+  "7bd5da90d2e2729d": "Use a Google account or a Gemini API key.",
+  "8647f687030ac54f": "Use a Kiro account.",
+  "887251e3e92b9c57": "Requires a paid Grok Build plan.",
+  "94e44b4d8e600fd7": "Set up local model",
+  "aa78a8ca0a26b798": "Installation",
+  "c0d61b5c2d3c9d8f": "The assistant can read threads across projects, send messages and start work. A new assistant uses your default permission mode. You can change it in the thread. Replies use your Claude or Codex account. Your own MCP servers are off for this thread. Turn this off to hide the shortcut and allow renaming, archiving or deleting the thread.",
+  "d0830e72c983ddbe": "Not installed yet",
+  "d2d38ff226712364": "Open Issues on this device to see questions, sign-ins and other steps that need your attention. Turn this off to open the full issue list instead.",
+  "dffe3a6195e26938": "Account requirements depend on the agent.",
+  "e3655766e6657b7d": "Account requirements depend on the model you choose."
+}

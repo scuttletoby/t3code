@@ -91,7 +91,7 @@ elif a[0] == '__fork-report':
              'reviewRules': lambda v: v.get('preset', 'recommended') != 'off',
              'handoff': lambda v: v.get('mode') == 'handoff', 'playtest': enabled, 'modelPolicy': mode,
              'activityProbe': bool, 'stopFinishedChildren': enabled, 'childPullRequestWatch': bool, 'armedSweep': mode,
-             'limitReportOnce': bool}}
+             'limitReportOnce': bool, 'checkoutCleanupCommand': bool}}
     where = {{}}
     def look(k, v, at):
         if feats[k](v):
@@ -1500,6 +1500,27 @@ class Links(Base):
                 mock.patch.object(coldcopy, '_free_bytes', return_value=2 * db_bytes):  # below clone + 2*db + floor
             self.refused('needs', copy_dir=dest)
 
+    def test_the_restore_s_own_answer_says_whether_it_clones(self):
+        own = self.m.path('elsewhere/t3-copy')  # a copy outside the backup folder: the restore tries beside it
+        os.makedirs(os.path.dirname(own))
+        shutil.copytree(self.copy_dir, own)
+        asked = []
+
+        def answer(userdata, backup_dir, copy_dir=None):
+            asked.append((backup_dir, copy_dir))
+            return False
+        with mock.patch.object(coldcopy, 'supports_reflink', return_value=True), \
+                mock.patch.object(coldcopy, 'restores_by_reflink', answer), \
+                mock.patch.object(coldcopy, '_free_bytes', return_value=space.ROLLBACK_MARGIN):
+            self.refused('+ restore ', copy_dir=own)
+        self.assertEqual(asked, [(os.path.dirname(own), own)])
+
+    def test_its_restore_keeps_the_whole_reserve_free(self):
+        floor = coldcopy.floor_bytes(config.load(), self.m.backups)[0]
+        with mock.patch.object(coldcopy, 'restore', side_effect=coldcopy.restore) as restore:
+            self.rehearse()
+        self.assertEqual(restore.call_args.kwargs['floor_bytes'], floor)
+
     def test_a_migration_that_would_eat_the_disk_reserve_is_stopped_and_gives_its_space_back(self):
         self.mode(fx.TARGET, rewrites=True)
         size, clone = live.database_bytes(self.copy_dir), os.path.join(self.root(), 'home')
@@ -1988,7 +2009,8 @@ class FeaturesOff(Base):
         on = {'agentSlots': {'enabled': True}, 'waitFor': {}, 'usagePacingGate': 'advise', 'accountOrder': ['codex'],
               'automaticUpdates': True, 'reviewRules': {}, 'handoff': {'mode': 'handoff'}, 'playtest': {'enabled': True},
               'modelPolicy': {'mode': 'enforce'}, 'activityProbe': True, 'stopFinishedChildren': {'enabled': True},
-              'childPullRequestWatch': True, 'armedSweep': {'mode': 'dry'}, 'limitReportOnce': True}
+              'childPullRequestWatch': True, 'armedSweep': {'mode': 'dry'}, 'limitReportOnce': True,
+              'checkoutCleanupCommand': ['/opt/cleanup']}
         self.assertEqual(set(on), set(rehearse.FEATURE_OFF))
         self.switched_off({'providerInstances': INSTANCES, **on},
                           {'providerInstances': INSTANCES, **rehearse.FEATURE_OFF}, list(on))

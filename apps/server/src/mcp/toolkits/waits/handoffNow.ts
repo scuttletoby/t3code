@@ -29,7 +29,7 @@ const callingThread = () =>
   );
 
 const OFF_MESSAGE =
-  "Handoff is off for this thread, or its handoff model cannot run here; nothing happens. Only a person can turn handoff on (Settings, Fork, Handoff).";
+  "Handoff is off for this thread, or its handoff model cannot run here; nothing happens. Only a person can turn handoff on (Settings → How agents work → Hand off instead of compacting).";
 
 const skipText = (reason: HandoffSkipReason): string => {
   switch (reason) {

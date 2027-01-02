@@ -1,0 +1,8 @@
+{
+  "why": "Remember confirmed account activation and clear it on sign-out for the next desktop launch.",
+  "added": [
+    "import { rememberForkAccount } from \"./forkConnect\";",
+    "rememberForkAccount(true);",
+    "rememberForkAccount(false);"
+  ]
+}

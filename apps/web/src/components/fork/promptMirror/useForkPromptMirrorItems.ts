@@ -6,16 +6,22 @@
  */
 import { useAtomValue } from "@effect/atom-react";
 import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
-import type { EnvironmentId, MirrorEntry, ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId, MirrorEntry, PromptMirror, ScopedThreadRef } from "@t3tools/contracts";
+import * as Hash from "effect/Hash";
+import * as Schema from "effect/Schema";
+import { useLocalStorage } from "../../../hooks/useLocalStorage";
 import { Atom } from "effect/reactivity";
 import { createElement, useEffect, useState } from "react";
 
 import { useChildThreadInputs, useQuietThreadShell } from "../../../state/entities";
 import { useConnectedEnvironmentIds } from "../../../state/environments";
 import { environmentThreadDetails } from "../../../state/threads";
+import { usePrimarySettings } from "../../../hooks/useSettings";
+import { formatUpcomingTimestamp } from "../../../timestampFormat";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
 import { useGuardApprovalItems } from "../guardApprovals/useGuardApprovalItems";
 import { useRoleQuestionItems } from "../roleQuestions/useRoleQuestionItems";
+import { accountWaitItem } from "./accountWaitItem";
 import { PromptMirrorAnswer, PromptMirrorMachineName } from "./PromptMirrorAnswer";
 import { answerHere } from "./promptMirrorAnswer.logic";
 import type { PromptMirrorRead } from "./promptMirrorApi";
@@ -35,6 +41,7 @@ export const PROMPT_MIRROR_POLL_SHOWN_MS = 10_000;
 /** While none show: a child may start waiting without the parent's shell changing. */
 export const PROMPT_MIRROR_POLL_IDLE_MS = 30_000;
 
+const HIDDEN_STEPS = Schema.Array(Schema.Number);
 const NO_ENTRIES: ReadonlyArray<MirrorEntry> = [];
 
 /** The mirror calls load on the first read, not with the composer (outside the hook: the React Compiler cannot compile `import()`). */
@@ -105,12 +112,8 @@ export function useForkPromptMirrorItems(
   const shell = useQuietThreadShell(threadRef);
   // A role thread's own kept questions (issue 808), shown first: this thread holds them.
   const roleQuestionItems = useRoleQuestionItems(threadRef);
-  // Commands a guard refused in this top thread's tree, to approve once (issue 1824).
+  // Requests from this chat and its direct helpers.
   const guardApprovalItems = useGuardApprovalItems(threadRef);
-  const ownItems =
-    guardApprovalItems.length === 0
-      ? roleQuestionItems
-      : [...roleQuestionItems, ...guardApprovalItems];
   // Upstream's children asking this parent, from every machine's last thread list (one this app is
   // not connected to now included); only those on connected machines are answerable here.
   const shownHere = useChildThreadInputs(threadRef);
@@ -131,9 +134,36 @@ export function useForkPromptMirrorItems(
   const [read, setRead] = useState<{
     readonly key: string;
     readonly entries: ReadonlyArray<MirrorEntry>;
+    readonly accountWait: PromptMirror["accountWait"];
   } | null>(null);
   const key = environmentId !== null && threadId !== null ? `${environmentId}:${threadId}` : null;
+  const [hidden, setHidden] = useLocalStorage("fork:steps:later", [], HIDDEN_STEPS);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  // Only a fingerprint is saved. A changed instruction or another chat gets its own choice.
+  const fingerprint = (entry: MirrorEntry) =>
+    Hash.string(
+      JSON.stringify([
+        environmentId,
+        threadId,
+        entry.machine?.environmentId,
+        entry.childThreadId,
+        entry.promptId,
+        entry.label,
+        entry.why,
+        entry.link,
+        entry.code,
+      ]),
+    );
   const entries = read !== null && read.key === key ? read.entries : NO_ENTRIES;
+  const accountWait = read !== null && read.key === key ? read.accountWait : undefined;
+  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+  const ownItems = [
+    ...roleQuestionItems,
+    ...guardApprovalItems,
+    ...(accountWait === undefined
+      ? []
+      : [accountWaitItem(accountWait, (at) => formatUpcomingTimestamp(at, timestampFormat))]),
+  ];
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the server's prompt mirror for this thread when it changes, and polls while the thread is open
   useEffect(() => {
@@ -148,7 +178,11 @@ export function useForkPromptMirrorItems(
       );
       if (controller.signal.aborted) return;
       // A failed read shows nothing: the cards are a hint, the task's own thread holds the prompt.
-      setRead({ key, entries: promptMirrorEntries(result) });
+      setRead({
+        key,
+        entries: promptMirrorEntries(result),
+        accountWait: result.type === "read" ? result.mirror.accountWait : undefined,
+      });
       timer = setTimeout(() => void readOnce(), nextPromptMirrorRead(result));
     };
     void readOnce();
@@ -165,11 +199,23 @@ export function useForkPromptMirrorItems(
     connected: connectedSet,
     childQuestionsHidden,
   });
-  if (kept.length === 0) return ownItems;
+  if (kept.length === 0) return ownItems.length === 0 ? NONE : ownItems;
   const items = promptMirrorItems(
-    kept,
+    kept.filter(
+      (entry) =>
+        (entry.machine === null || connectedSet.has(entry.machine.environmentId)) &&
+        (entry.kind !== "step" || !hidden.includes(fingerprint(entry))),
+    ),
     connectedSet,
     promptMirrorAnswerCard({ environmentId, threadId }, connected),
+    {
+      expanded,
+      toggle: (id) => setExpanded((current) => (current === id ? null : id)),
+      later: (entry) => {
+        setHidden((previous) => [...previous.slice(-99), fingerprint(entry)]);
+        setExpanded(null);
+      },
+    },
   );
   return ownItems.length === 0 ? items : [...ownItems, ...items];
 }

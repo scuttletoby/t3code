@@ -23,6 +23,12 @@ export async function copyLocalImports(
   entries: readonly string[],
   from: URL,
 ): Promise<void> {
+  // Resolve the same workspace dependencies as the real bootstrap, including the download URL.
+  await NodeFSP.symlink(
+    new URL("node_modules/", from),
+    NodePath.join(root, "node_modules"),
+    "junction",
+  );
   const copied = new Set<string>();
   const pending = [...entries];
   for (let file = pending.pop(); file !== undefined; file = pending.pop()) {

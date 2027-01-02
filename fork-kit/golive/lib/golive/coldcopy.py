@@ -17,8 +17,8 @@ Every change is made inside a journalled step (journal.py); the checks and the w
 A guard (a second detached unit, started before T3 stops) waits for the run to end however it ends and starts T3
 again if the run left it stopped, so a killed copy cannot leave T3 down.
 """
-import contextlib, ctypes, datetime, errno, fcntl, hashlib, json, os, re, select, shutil, signal, sqlite3, stat, \
-    subprocess, sys, tempfile, time
+import contextlib, ctypes, datetime, errno, fcntl, hashlib, json, os, re, select, shlex, shutil, signal, sqlite3, \
+    stat, struct, subprocess, sys, tempfile, time
 
 from golive import barrier, check as check_mod, handoff, journal, keptruntime, live, osadapter, pause, strays
 
@@ -62,6 +62,10 @@ ROLLBACK_FILES = frozenset(n for name in DEFAULT_RESTORE
                            for n in ([name, f'{name}-wal', f'{name}-journal'] if name.endswith('.sqlite') else [name]))
 MB = 1024 * 1024
 _FICLONE = 0x40049409  # Linux ioctl(dst_fd, FICLONE, src_fd): copy-on-write extent sharing (btrfs, XFS, etc.)
+_FICLONERANGE = 0x4020940d  # the same for one range: struct file_clone_range (src fd, src offset, length, dst offset)
+# One clone call on a live file covers this much (#3459). btrfs before Linux 6.10 locks the source for the whole call,
+# and the call handles every piece of it: a piece is 4 KiB or more, so at most 256 pieces here.
+CLONE_RANGE = 1 << 20
 _BTRFS_IOC_FS_INFO = 0x8400941f  # Linux ioctl(fd, BTRFS_IOC_FS_INFO, buf): 1024-byte struct, fsid UUID at [16:32]
 _CLONE_NOFOLLOW = 0x0001  # macOS APFS clonefile(2): do not follow symlinks
 _clock = time.monotonic  # the stop limit's clock; tests change it
@@ -134,6 +138,29 @@ def _try_reflink_fd(src_fd, dst_fd):
         return True
     except OSError:
         return False
+
+
+def _clone_live_fd(src_fd, dst_fd):
+    """Clone a file that is in use into the empty dst_fd, CLONE_RANGE at a time, so its readers and writers get in
+    between two calls. Returns (bytes cloned from the start, longest call in seconds); what is missing (no clone
+    support, or the file shrank under a call) is the caller's to copy. Not one moment of the file: what is written
+    meanwhile may be in it or not, as in a plain copy."""
+    at, longest = 0, 0.0
+    if not sys.platform.startswith('linux'):
+        return at, longest
+    while (left := os.fstat(src_fd).st_size - at) > 0:
+        last = left <= CLONE_RANGE  # 0: to the end of the file as it is then, which need not be a whole block
+        began = time.monotonic()
+        try:
+            fcntl.ioctl(dst_fd, _FICLONERANGE, struct.pack('qQQQ', src_fd, at, 0 if last else CLONE_RANGE, at))
+        except OSError:
+            break
+        finally:
+            longest = max(longest, time.monotonic() - began)
+        if last:
+            return os.fstat(dst_fd).st_size, longest
+        at += CLONE_RANGE
+    return at, longest
 
 
 def _try_clonefile(src, dst):
@@ -228,18 +255,18 @@ def supports_reflink(src_dir, dst_dir):
                     pass
 
 
-def _restores_by_reflink(copy_dir, userdata):
-    """Whether a restore's files, from the copy and from the home itself, will be reflinks. Tried beside the copy, never
-    in the home (a refused restore changes nothing there): its files and the copy's both reflink there, and on btrfs a
-    new file in the home gets the same CoW flag as one there (each takes its folder's)."""
-    beside = os.path.dirname(os.path.normpath(copy_dir))
-    if not (supports_reflink(userdata, beside) and supports_reflink(os.path.join(copy_dir, 'userdata'), beside)):
+def restores_by_reflink(userdata, backup_dir, copy_dir=None):
+    """Whether a restore's files, from the copy (None: still to be made in backup_dir) and from the home itself, will be
+    reflinks. Tried beside the copy, never in the home (a refused restore changes nothing there): its files and the
+    copy's both reflink there, and on btrfs a new file in the home gets the same CoW flag (its folder's) as one there."""
+    if not (supports_reflink(userdata, backup_dir) and (
+            copy_dir is None or supports_reflink(os.path.join(copy_dir, 'userdata'), backup_dir))):
         return False
     try:
         if not isinstance(_device(userdata), tuple):  # not btrfs
             return True
         flags = []
-        for folder in (userdata, beside):
+        for folder in (userdata, _existing(backup_dir)):
             fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             try:
                 flags.append(_nocow(fd))
@@ -266,10 +293,10 @@ def _hash_stream(f, deadline=None):
     return size, h.hexdigest()
 
 
-def _copy_file(src, dst, deadline, mode):
+def _copy_file(src, dst, deadline, mode, room=None):
     """Copy src to a new file dst (never over one) and return (bytes, sha256 of what was read); fsynced. Uses a
     copy-on-write reflink (FICLONE on Linux, clonefile on macOS) where the filesystem supports it, falling back to a
-    plain chunked copy."""
+    plain chunked copy. room: called before the first byte of a plain copy; it raises when there is no room."""
     if _try_clonefile(src, dst):
         os.chmod(dst, mode)
         fd = os.open(dst, os.O_RDONLY | os.O_CLOEXEC)
@@ -290,6 +317,8 @@ def _copy_file(src, dst, deadline, mode):
                 reflinked = True
                 size, digest = _hash_stream(f, deadline)
             else:
+                if room is not None:
+                    room()
                 for chunk in iter(lambda: f.read(CHUNK), b''):
                     _in_time(deadline)
                     h.update(chunk)
@@ -484,11 +513,14 @@ def _syncfs(path):
     keptruntime._syncfs(path)
 
 
-def _precopy_file(src, dst):
+def _precopy_file(src, dst, timing=None):
     """The pre-copy of one file, while T3 runs: (bytes, sha256 of what was read, _sig before the read, _sig after),
     or None when src is gone or is no longer a plain file (T3 changed it: the final pass decides). Uses a
-    copy-on-write reflink where supported, falling back to a plain chunked copy. Not synced here (precopy syncs the
-    folder once)."""
+    copy-on-write reflink where supported (on Linux in ranges, _clone_live_fd), falling back to a plain chunked copy.
+    Not synced here (precopy syncs the folder once). timing: filled with how it was copied, in how many seconds and the
+    longest single clone call."""
+    timing = {} if timing is None else timing
+    began = time.monotonic()
     try:
         fd_in = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError as e:
@@ -500,30 +532,33 @@ def _precopy_file(src, dst):
         if not stat.S_ISREG(before.st_mode):
             return None
         if _try_clonefile(src, dst):
+            took = time.monotonic() - began
+            timing.update(how='clonefile', seconds=round(took, 3), longestCallSeconds=round(took, 3))
             os.chmod(dst, stat.S_IMODE(before.st_mode))
             after = os.fstat(fd_in)
             with open(dst, 'rb') as f:
                 size, digest = _hash_stream(f)
             return size, digest, _sig(before), _sig(after)
-        h, size = hashlib.sha256(), 0
-        reflinked = False
+        h = hashlib.sha256()
         fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         try:
-            if _try_reflink_fd(fd_in, fd):
-                os.fchmod(fd, stat.S_IMODE(before.st_mode))
-                reflinked = True
-            else:
-                while chunk := os.read(fd_in, CHUNK):
-                    h.update(chunk)
-                    size += len(chunk)
-                    view = memoryview(chunk)
-                    while view:
-                        view = view[os.write(fd, view):]
-                os.fchmod(fd, stat.S_IMODE(before.st_mode))  # the mode of the file read, not the walk's look at the name
+            cloned, longest = _clone_live_fd(fd_in, fd)
+            size = cloned
+            os.lseek(fd_in, size, os.SEEK_SET)
+            os.lseek(fd, size, os.SEEK_SET)
+            while chunk := os.read(fd_in, CHUNK):
+                h.update(chunk)
+                size += len(chunk)
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(fd, view):]
+            os.fchmod(fd, stat.S_IMODE(before.st_mode))  # the mode of the file read, not the walk's look at the name
         finally:
             os.close(fd)
+        timing.update(how='cloned in ranges' if cloned else 'plain copy', seconds=round(time.monotonic() - began, 3),
+                      longestCallSeconds=round(longest, 3))
         after = os.fstat(fd_in)
-        if reflinked:
+        if cloned:
             with open(dst, 'rb') as f:
                 size, digest = _hash_stream(f)
             return size, digest, _sig(before), _sig(after)
@@ -532,7 +567,7 @@ def _precopy_file(src, dst):
         os.close(fd_in)
 
 
-def precopy(run, home, dest, made, rollout_copy=False):
+def precopy(run, home, dest, made, rollout_copy=False, facts=None):
     """The pre-copy (in a step, while T3 runs): every planned entry of the live home into the new folder
     dest/userdata, one sync of the folder at the end, then every copied file read back from disk. Returns what it
     holds, {path: ('dir',) | ('link', target) | ('file', sha256, _sig, settled, copy _sig, blocks)}: settled when
@@ -541,7 +576,8 @@ def precopy(run, home, dest, made, rollout_copy=False):
     blocks the digest of each BLOCK of the copy's file as read back (finish_copy writes only the others). What T3
     removes or replaces while this runs is left out or taken as it was: finish_copy() puts it right after the stop.
     dest is new (never over an old copy): once this made it, it is appended to made (dropped_if_unused's list), so
-    only a folder this run made is ever removed. A pre-copy that fails leaves it for the caller to remove (drop)."""
+    only a folder this run made is ever removed. A pre-copy that fails leaves it for the caller to remove (drop).
+    facts: the step's, for the journal; gets 'copied', how each file was copied and how long that took (#3459)."""
     run.require_step('pre-copy')
     userdata, out = os.path.join(home, 'userdata'), os.path.join(dest, 'userdata')
     began = time.time_ns()
@@ -566,8 +602,11 @@ def precopy(run, home, dest, made, rollout_copy=False):
             os.symlink(e['target'], dst)
             held[rel] = ('link', e['target'])
         else:
-            got = _precopy_file(src, dst)
+            timing = {}
+            got = _precopy_file(src, dst, timing)
             if got is not None:
+                if facts is not None:
+                    facts.setdefault('copied', {})[rel] = {'bytes': got[0], **timing}
                 size, digest, before, after = got
                 settled = (after == before and size == before[2] and before[4] < began - RACY_NS)
                 held[rel] = ('file', digest, before, settled)
@@ -1294,16 +1333,23 @@ def plan_restore(copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
     ({path: manifest entry}, [files to put back]); raises Incomplete (no finished manifest, no database, a file
     that differs from the manifest), ValueError (a name that is not a top-level userdata file), RuntimeError (the
     record of a restore stopped half-way cannot be read or was put back only in part, see stopped_restore) or
-    OSError (not enough free disk: the copy's files plus a kept copy of each home file restore() will keep (see
-    _to_keep), or only their reflink overhead where both can be reflinks, plus the floor; the temp files of a restore stopped half-way count as free, since restore() removes
-    them first; the refusal names the files earlier restores kept that may be removed, and apart from them the
-    kept files the record of a restore stopped half-way names, which must stay). A caller runs it as a
-    pre-check before its restore step, so a refusal changes nothing and needs no settling; restore() runs it
-    again under the ownership lock (so the disk check and the record check hold for the restore itself)."""
+    OSError (not enough free disk, see _restore_room; the temp files of a restore stopped half-way do not count as
+    free; floor_bytes=None leaves the disk to restore(), which removes them first). A caller runs it as a pre-check
+    before its restore step, so a refusal changes nothing and needs no settling; restore() checks all of it again
+    under the ownership lock (so the disk check and the record check hold for the restore itself)."""
+    files, want, record, stale = _checked_restore(copy_dir, home, from_home, version, names)
+    if floor_bytes is not None:
+        userdata, prior = os.path.join(home, 'userdata'), None if stale else record
+        _restore_room(copy_dir, home, files, want, _to_keep(userdata, names, prior, files, want)[0], prior, floor_bytes)
+    return files, want
+
+
+def _checked_restore(copy_dir, home, from_home, version, names):
+    """plan_restore but for the disk: ({path: manifest entry, 'bytes' those of the file just verified}, [files to put
+    back], the record of a restore stopped half-way or None, whether that is stale)."""
     m = read_manifest(copy_dir, from_home, version)
     files = {e.get('path'): e for e in m['files'] if isinstance(e, dict) and e.get('kind') == 'file'}
-    userdata = os.path.join(home, 'userdata')
-    prior = stopped_restore(home, copy_dir)
+    record, stale = _read_record(home, copy_dir)
     want = []
     for name in names:
         if '/' in name or name in ('', '.', '..'):
@@ -1312,25 +1358,52 @@ def plan_restore(copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
             raise Incomplete(f'{copy_dir} holds no {name}')
         want += [n for n in _family(name) if n in files]
     for n in want:
-        got = _hash(os.path.join(copy_dir, 'userdata', n), drop_cache=True)
-        if got != files[n].get('sha256'):
+        path = os.path.join(copy_dir, 'userdata', n)
+        if _hash(path, drop_cache=True) != files[n].get('sha256'):
             raise Incomplete(f'{copy_dir}/userdata/{n} does not match its manifest: the copy is not used')
-    keep = _to_keep(userdata, names, prior, files, want)[0]
-    kept = sum(os.lstat(os.path.join(userdata, n)).st_size for n in keep)
-    leftover = sum(os.lstat(os.path.join(userdata, n)).st_size for n in _leftover_temps(userdata))
-    put = sum(files[n]['bytes'] for n in want)
-    if _restores_by_reflink(copy_dir, userdata):  # all share blocks, the leftovers too: no room to win from them
-        put, kept, leftover = reflink_overhead(put), reflink_overhead(kept), 0
+        files[n] = {**files[n], 'bytes': _size(path)}
+    return files, want, record, stale
+
+
+def _size(path):
+    """A file's (or link's) size; 0 when it is gone (T3 may run)."""
+    try:
+        return os.lstat(path).st_size
+    except FileNotFoundError:
+        return 0
+
+
+def _restore_room(copy_dir, home, files, want, keep, prior, floor_bytes):
+    """OSError unless the disk has room for the copy's files plus a kept copy of each home file in `keep`, or only
+    their reflink overhead where both can be reflinks, plus floor_bytes. The refusal says what else holds space
+    (held_note)."""
+    userdata = os.path.join(home, 'userdata')
+    put, kept = sum(files[n]['bytes'] for n in want), sum(_size(os.path.join(userdata, n)) for n in keep)
+    if restores_by_reflink(userdata, os.path.dirname(os.path.normpath(copy_dir)), copy_dir):
+        put, kept = reflink_overhead(put), reflink_overhead(kept)
     need = put + kept + floor_bytes
-    if _free_bytes(userdata) + leftover < need:
-        named = [os.path.join(userdata, n) for n in _record_names(prior)]
-        note = _room_note((), [(p, b) for p, b in kept_files(home) if p not in named])
-        if named:
-            note += ('; the record of the restore stopped half-way names these kept files (the old home, and what '
-                     f'reruns kept): they must stay until it is done: {", ".join(named)}')
-        raise OSError(f'not enough free disk in {userdata} for the restore ({need // MB} MB needed: the copy, a '
-                      f'kept copy of each file it replaces that holds something not kept yet, the floor){note}')
-    return files, want
+    if _free_bytes(userdata) < need:
+        raise OSError(f'not enough free disk in {userdata} for the restore ({need // MB} MB needed: the copy, a kept '
+                      f'copy of each file it replaces that holds something not kept yet, and {floor_bytes // MB} MB '
+                      f'besides){held_note(home, prior)}')
+
+
+def held_note(home, prior):
+    """For every refusal for a restore's room: what earlier restores left in the home, its size and the step that clears
+    it; apart from that the kept files which the record `prior` of a restore stopped half-way names and must stay.
+    Temp files are to be moved too, never removed: one may be the last good file of another copy, damaged since."""
+    userdata, kept = os.path.join(home, 'userdata'), kept_files(home)
+    named = {os.path.join(userdata, n) for n in _record_names(prior)}
+    temps = [(p, _size(p)) for p in (os.path.join(userdata, n) for n in _leftover_temps(userdata))]
+    note = _room_note((), [k for k in kept if k[0] not in named] + temps)
+    if named:
+        note += ('; the record of the restore stopped half-way names these kept files (the old home, and what reruns '
+                 f'kept): they must stay until it is done: {_sized([k for k in kept if k[0] in named])}')
+    return note
+
+
+def _sized(files):
+    return f'{sum(b for _, b in files) / MB:.1f} MB: ' + ', '.join(f'{p} ({b / MB:.1f} MB)' for p, b in files)
 
 
 def _companions(name):
@@ -1345,8 +1418,7 @@ def _replaced(userdata, names):
 
 def _leftover_temps(userdata):
     """Temp files of a restore stopped half-way (.<name>.golive-restore-<time>...): never in use (a temp is renamed
-    to its real name only once it is whole) and never the only copy of anything (the copy folder holds it, or the
-    home file it was being kept from is still there)."""
+    to its real name only once it is whole). What it was made from, the copy folder or a home file, was whole then."""
     return sorted(n for n in os.listdir(userdata) if n.startswith('.') and RESTORE_TEMP in n
                   and stat.S_ISREG(os.lstat(os.path.join(userdata, n)).st_mode))
 
@@ -1405,24 +1477,23 @@ def _write_mark(userdata, record, stamp):
     _fsync_dir(userdata)
 
 
-def _keep(userdata, n, stamp):
-    """Keep home file n as <n>.golive-aside-<time>: an independent copy, written under a temp name, fsynced and read
-    back, then renamed (a link is kept as a link). Not a hard link: a T3 started on the home after a restore stopped
-    half-way writes to the home's files, and must not change the kept ones. Returns (kept name, its SHA256 or None
-    for a link)."""
+def _keep(userdata, n, stamp, made, room):
+    """The copy of home file n that restore() keeps as <n>.golive-aside-<time>, still under a temp name (added to
+    made): independent, fsynced and read back (a link is kept as a link). Not a hard link: a T3 started on the home
+    after a restore stopped half-way writes to the home's files, and must not change the kept ones. Returns (the temp
+    file, its SHA256 or None for a link). room: see _copy_file."""
     src = os.path.join(userdata, n)
     st = os.lstat(src)
     tmp = os.path.join(userdata, _free_name(userdata, f'.{n}{RESTORE_TEMP}{stamp}-aside'))
+    made.append(tmp)
     digest = None
     if stat.S_ISLNK(st.st_mode):
         os.symlink(os.readlink(src), tmp)
     else:
-        size, digest = _copy_file(src, tmp, None, stat.S_IMODE(st.st_mode))
+        size, digest = _copy_file(src, tmp, None, stat.S_IMODE(st.st_mode), room)
         if size != st.st_size or _hash(tmp, drop_cache=True) != digest:
             raise RuntimeError(f'{tmp} does not read back as {src}')
-    name = _free_name(userdata, f'{n}{ASIDE}{stamp}')
-    os.rename(tmp, os.path.join(userdata, name))
-    return name, digest
+    return tmp, digest
 
 
 def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, floor_bytes=0):
@@ -1432,10 +1503,13 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
 
     Order, so that a stop at any point loses nothing and never leaves a WAL without its database or a database
     with another database's WAL:
-    0. temp files of an earlier restore stopped half-way are removed (see _leftover_temps);
+    0. temp files of an earlier restore stopped half-way are removed (see _leftover_temps), then the free disk is
+       checked (see _restore_room); a file that cannot be a reflink after all is checked again as a plain copy, and
+       without room for it and the rest this run's temp files go and the home stays as it is;
     1. the copy's files are copied in under temp names (.<name>.golive-restore-<time>), then read back from disk;
-    2. every home file this replaces is kept first: an fsynced copy <name>.golive-aside-<time> (see _keep). From
-       here on the old files are kept whatever happens, even if T3 starts on the home before the restore ends;
+    2. every home file this replaces is kept first: an fsynced copy <name>.golive-aside-<time> (see _keep), all of
+       them written and read back under temp names before the first gets its name. From here on the old files are
+       kept whatever happens, even if T3 starts on the home before the restore ends;
     3. RESTORE_MARK is written: it names the kept files that are the old home;
     4. the database's -shm, -journal and -wal leave the home, then the files the copy does not hold. The home now
        has its own database file without its WAL: older, and not a database to serve (the WAL may hold commits,
@@ -1463,29 +1537,48 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
     held = handoff.held(home)  # W1 holds it since its stop (handoff.py): the home is never free in between
     lock, done = held or hold_owner_lock(userdata, 0), False
     try:  # the checks (disk included) under the lock, so nothing changes between them and the restore
-        files, want = plan_restore(copy_dir, home, from_home=from_home, version=version, names=names,
-                                   floor_bytes=floor_bytes)
-        prior, stale = _read_record(home, copy_dir)
+        files, want, prior, stale = _checked_restore(copy_dir, home, from_home, version, names)
         stale_kept = [n for n in _record_names(prior) if os.path.lexists(os.path.join(userdata, n))] if stale else []
         prior = None if stale else prior
         stamp, temps, kept, sums = _stamp(), {}, [], {}
         cleaned = _leftover_temps(userdata)
         for n in cleaned:
             os.unlink(os.path.join(userdata, n))
+        if cleaned:
+            _syncfs(userdata)  # btrfs gives the space back only with its next commit
+        keep, already = _to_keep(userdata, names, prior, files, want)  # nothing new in the others
+        _restore_room(copy_dir, home, files, want, keep, prior, floor_bytes)
+        made, left = [], [files[n]['bytes'] for n in want] + [_size(os.path.join(userdata, n)) for n in keep]
+
+        def room():  # no reflink after all: this file and the rest as plain copies
+            if _free_bytes(userdata) < sum(left) + floor_bytes:
+                for tmp in made:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(tmp)
+                _fsync_dir(userdata)
+                raise OSError(f'not enough free disk in {userdata} for the rest of the restore as plain copies '
+                              f'({(sum(left) + floor_bytes) // MB} MB needed): the home is unchanged'
+                              f'{held_note(home, prior)}')
         for n in want:
             tmp = os.path.join(userdata, _free_name(userdata, f'.{n}{RESTORE_TEMP}{stamp}'))
-            _, digest = _copy_file(os.path.join(copy_dir, 'userdata', n), tmp, None, files[n]['mode'])
+            made.append(tmp)
+            _, digest = _copy_file(os.path.join(copy_dir, 'userdata', n), tmp, None, files[n]['mode'], room)
             if digest != files[n]['sha256'] or _hash(tmp, drop_cache=True) != digest:
                 raise Incomplete(f'{tmp} does not read back as the manifest says')
             temps[n] = tmp
+            left.pop(0)
         _fsync_dir(userdata)
-        keep, already = _to_keep(userdata, names, prior, files, want)  # nothing new in the others
+        asides = []
         for n in keep:
-            name, digest = _keep(userdata, n, stamp)
+            asides.append((n, *_keep(userdata, n, stamp, made, room)))
+            left.pop(0)
+        for n, tmp, digest in asides:
+            name = _free_name(userdata, f'{n}{ASIDE}{stamp}')
+            os.rename(tmp, os.path.join(userdata, name))
             kept.append(name)
             if digest:
                 sums[name] = digest
-            _fsync_dir(userdata)
+        _fsync_dir(userdata)
         if prior is None:
             _write_mark(userdata, {'oldHome': kept, 'at': stamp, 'copy': copy_dir, 'names': list(names),
                                    'sums': sums}, stamp)
@@ -1962,19 +2055,60 @@ def wait_quiet(cfg, live_version, say):
                 raise QuietSuperseded('superseded by a manual update request; nothing was changed')
 
 
-def _hooks(run, name, paths, home):
-    """A run's pre or post hooks, in one step. They keep the host pause's marker (pause.py): the pre hooks set it
-    before the first runs, the post hooks remove it once every one ran ok. A pause that was held before the run (or
-    set by hand while it ran) is not the run's to end: the pre hooks journal it (`heldBefore`) and run, the post
-    hooks do not run and it stays on."""
-    with pause.hooks_lock(run.state_dir), run.step(name, **(
-            {'heldBefore': pause.held(pause.read(run.state_dir))} if name == 'pre-hooks' else {})) as facts:
+def _not_ours(state_dir, run_id, command):
+    marker = pause.read(state_dir) or {}
+    if marker.get('runId') != run_id or marker.get('by') != f't3-golive {command}':
+        return 'no pause marker belonging to this run'
+    return None
+
+
+def _pre_stop_cleanup(started):
+    marker = started.get('pause-marker', {})
+    if marker.get('version') == 1:
+        return {'markerOnly': not marker.get('hooks') or 'pre-hooks' not in started}
+    return None
+
+
+def pending_cleanup(run):
+    """Before a stop, guards can only undo this run's own pause. Old journals may only record post intent."""
+    started = {s['step']: s['data'] or {} for s in run['steps'] if s['phase'] == 'started'}
+    # Older writers could lose the start to a short write, then append a complete done line.
+    if any(s['step'] == 'pre-hooks' and s['phase'] == 'done' for s in run['steps']):
+        started.setdefault('pre-hooks', {})
+    if 'markerOnly' in started.get('post-hooks', {}):
+        if 'pre-hooks' in started and started.get('pause-marker', {}).get('hooks'):
+            return {'markerOnly': False}
+        return started['post-hooks']
+    if 'stopping' in started or 'stop-service' in started:
+        return None  # normal takeover once a stop began
+    return _pre_stop_cleanup(started)
+
+
+def _hooks(run, name, paths, home, progress=None):
+    """Keep the marker and hooks under one lock. A back keeps its original single pre step."""
+    with pause.hooks_lock(run.state_dir):
+        if name == 'pre-hooks' and run.command != 'back':
+            with run.step('pause-marker', version=1, hooks=bool(paths)):
+                if paths:
+                    pause.mark(run.state_dir, f't3-golive {run.command}', 'its stop of T3', runId=run.id)
+        return _locked_hooks(run, name, paths, home, progress)
+
+
+def _locked_hooks(run, name, paths, home, progress):
+    start = {'heldBefore': pause.held(pause.read(run.state_dir))} if name == 'pre-hooks' else progress
+    with run.step(name, **(start or {})) as facts:
         facts['ran'] = []
         if name == 'post-hooks' and (why := pause.kept(run.state_dir)):
             facts['kept'] = why
             return None
-        if name == 'pre-hooks' and paths:
-            pause.mark(run.state_dir, f't3-golive {run.command}', 'its stop of T3')
+        if name == 'post-hooks' and progress is not None:
+            if why := _not_ours(run.state_dir, run.id, run.command):
+                facts['kept'] = why
+                return None
+            if progress['markerOnly']:
+                paths = ()
+        if name == 'pre-hooks' and paths and run.command == 'back':
+            pause.mark(run.state_dir, f't3-golive {run.command}', 'its stop of T3', runId=run.id)
         for path in paths:
             ok, detail = _run_command(path, home, HOOK_TIMEOUT)
             facts['ran'].append(detail)
@@ -1984,6 +2118,50 @@ def _hooks(run, name, paths, home):
         if name == 'post-hooks':
             pause.unmark(run.state_dir)
     return None
+
+
+def before_stop(run, cfg, adapter, server, with_barrier, owner_says_go, say, last_check, unit, message,
+                stopped=lambda: None, guard_detail=''):
+    """Raise, pause and check up to the stop boundary. Leave interrupts to the guard and rollback to the caller."""
+    try:
+        why = barrier.hold(run, cfg, server, owner_says_go, say, stopped) if with_barrier else None
+        if why is None:
+            why = _hooks(run, 'pre-hooks', cfg.pre_hooks, cfg.home)
+        if why is None:
+            why = last_check()
+        # Probes above and even the quiet command can take time. Revalidate before opening the gap.
+        if why is None and not owner_says_go:
+            why = barrier.changed(run, cfg, server, with_barrier, lambda: quiet_now(cfg, server['version']))
+        if why is None:
+            why = check_mod.server_changed(cfg, adapter, server)
+        if why is None and not _guard_alive(adapter, unit):
+            why = f'the guard {unit} is not running any more{guard_detail}'
+        if why is None:
+            why = stopped() or open_gap(cfg.home)
+        if why is None:
+            say(message)
+            return
+    except Exception as error:  # noqa: BLE001  (raise it again after both cleanup attempts)
+        why = error
+    raise stop_refusal(run, cfg, adapter, why, say)
+
+
+def stop_refusal(run, cfg, adapter, why, say, watch=None):
+    """No stop was attempted. Close the watch and undo each pause even if another cleanup failed."""
+    if watch is not None:
+        try:
+            watch.close()
+        except Exception as e:
+            why.add_note(f'then closing the stray watch failed: {type(e).__name__}: {e}')
+    post_error = None
+    if progress := _pre_stop_cleanup(run.started):
+        try:
+            post_error = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home, progress)
+        except Exception as e:  # noqa: BLE001  (still lift the barrier)
+            post_error = f'{type(e).__name__}: {e}'
+    # A stop start line can already be durable when step entry is interrupted. Record scoped
+    # cleanup before the guard sees that line as permission to take over an earlier pause.
+    return barrier.refusal(run, cfg, adapter, why, say, post_error=post_error)
 
 
 def _wait_started(cfg, adapter, version, old_pid):
@@ -2106,11 +2284,10 @@ def _reserve_from_config(cfg_path, total, dev):
     return best, f'reserve {"/".join(parts)} from {cfg_path}'
 
 
-def floor_bytes(cfg, path, unreadable=None):
+def floor_bytes(cfg, path):
     """(bytes, why) that must remain free on the filesystem holding `path`: the strictest of golive.freeFloorMb,
     golive.freeFloorPct, the shared machine "disk" section (minFreePct/minFreeGb), and any configured
-    golive.diskReserveConfigs on the same disk. unreadable(why): a reserve config that cannot be read is left out
-    and said, not refused (a way back must not be stopped by another job's half-written file)."""
+    golive.diskReserveConfigs on the same disk (Refused when one cannot be read)."""
     ex = _existing(path)
     total, dev = _total_bytes(ex), _device(ex)
     best, why = cfg.free_floor_mb * MB, f'floor {cfg.free_floor_mb} MB'
@@ -2126,13 +2303,7 @@ def floor_bytes(cfg, path, unreadable=None):
             parts = ([f'{spct:g}%'] if spct else []) + ([f'{sgb:g} GB'] if sgb else [])
             best, why = shared_b, f'machine disk reserve {"/".join(parts)} ({shared_b // MB} MB)'
     for reserve_path in getattr(cfg, 'disk_reserve_configs', ()):
-        try:
-            ext_b, ext_why = _reserve_from_config(reserve_path, total, dev)
-        except journal.Refused as e:
-            if unreadable is None:
-                raise
-            unreadable(str(e).removesuffix('; nothing was changed'))
-            continue
+        ext_b, ext_why = _reserve_from_config(reserve_path, total, dev)
         if ext_b > best:
             best, why = ext_b, f'{ext_why} ({ext_b // MB} MB)'
     return best, why
@@ -2175,8 +2346,9 @@ def _room_note(incomplete, kept):
                  f'{sum(b for _, b in incomplete) // MB} MB and may be removed by hand: '
                  f'{", ".join(f for f, _ in incomplete)}')
     if kept:
-        note += (f'; {len(kept)} file(s) earlier restores kept (old data) hold {sum(b for _, b in kept) // MB} MB '
-                 f'and may be removed by hand once no longer needed: {", ".join(f for f, _ in kept)}')
+        note += (f'; {len(kept)} file(s) earlier restores kept hold {_sized(kept)}. Look first, at scratch copies: a '
+                 'T3 may have run between two stopped restores, so a kept file can be the only copy of older data. To '
+                 f'clear them: mv -n -- {shlex.join(f for f, _ in kept)} <folder on another disk>')
     return note
 
 
@@ -2358,9 +2530,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
             say(_room_note(incomplete, kept)[2:])
         _free_check(cfg, _plan_total(cfg), incomplete, kept)  # before the wait: no use waiting hours for no room
         with_barrier = barrier.usable(cfg, server, owner_says_go, say)
-        if cfg.quiet_command is None and not owner_says_go and not with_barrier:
-            raise journal.Refused(barrier.NO_QUIET)
-        if not owner_says_go and not with_barrier:
+        if barrier.needs_quiet(cfg, with_barrier, owner_says_go):
             wait_quiet(cfg, server['version'], say)
             _free_check(cfg, _plan_total(cfg), incomplete, kept)  # and again after it: the wait may have taken hours
         # the wait may have taken hours: all of it again
@@ -2374,13 +2544,10 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
         # the folder is the run's copy, kept (dropped_if_unused), once the copy at the stop began, and from the stop
         # until T3 is verified running again: never a home-sized delete while T3 may be down
         keep = {'stopped': False, 'copying': False, 'runsAgain': False, 'manifest': False}
-        with dropped_if_unused(
-            run, cfg.backup_dir, dest,
-            lambda: ((keep['copying'] and (not rollout_copy or keep['manifest']))
-                     or (keep['stopped'] and not keep['runsAgain'])),
-        ) as made:
+
+        def prepare(made):
             with run.step('pre-copy', dest=dest, throwaway=True) as facts:
-                held = precopy(run, cfg.home, dest, made, rollout_copy=rollout_copy)
+                held = precopy(run, cfg.home, dest, made, rollout_copy=rollout_copy, facts=facts)
                 facts['files'] = sum(h[0] == 'file' for h in held.values())
             with run.step('guard', throwaway=True) as facts:
                 unit = facts['unit'] = f't3-golive-guard-{os.getpid()}-{os.urandom(3).hex()}'
@@ -2394,33 +2561,32 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
                 raise journal.Refused(f'the guard {unit} did not come up within {GUARD_WAIT} s'
                                       f'{": " + facts["error"] if "error" in facts else ""}; T3 was not stopped; '
                                       f'{look}')
-            busy = barrier.hold(run, cfg, server, owner_says_go, say) if with_barrier else None
-            if busy is not None:  # no pre hook ran, so no post hook does
-                raise barrier.refusal(run, cfg, adapter, busy, say)
-            failed_hook = _hooks(run, 'pre-hooks', cfg.pre_hooks, cfg.home)
-            if failed_hook is None and not owner_says_go:
-                failed_hook = barrier.changed(run, cfg, server, with_barrier, lambda: quiet_now(cfg, server['version']))
-            if failed_hook is None:  # the last look before the stop
-                failed_hook = _server_changed(cfg, adapter, server) or _home_problem(cfg)
-            if failed_hook is None and not _guard_alive(adapter, unit):
-                failed_hook = f'the guard {unit} is not running any more ({look})'
-            # before the marker: a run refused here leaves none behind for SSH launches to wait on
-            failed_hook = failed_hook or _blind(cfg, adapter, server) or open_gap(cfg.home)
-            if failed_hook is not None:
-                again = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
-                if again:  # jobs may stay paused: not a clean refusal, the owner must look (settle)
-                    raise RuntimeError(f'{failed_hook}; T3 was not stopped; then a post hook failed: {again}')
-                raise barrier.refusal(run, cfg, adapter, failed_hook, say)
-            say(f'stopping {osadapter.UNIT} (t3 {server["version"]}, pid {server["pid"]}) for the copy')
+            return held, unit, look
+
+        with dropped_if_unused(
+            run,
+            cfg.backup_dir,
+            dest,
+            lambda: (
+                (keep['copying'] and (not rollout_copy or keep['manifest']))
+                or (keep['stopped'] and not keep['runsAgain'])
+            ),
+        ) as made:
+            held, unit, look = prepare(made)
+            before_stop(
+                run, cfg, adapter, server, with_barrier, owner_says_go, say,
+                lambda: _home_problem(cfg) or _blind(cfg, adapter, server), unit,
+                f'stopping {osadapter.UNIT} (t3 {server["version"]}, pid {server["pid"]}) for the copy',
+                guard_detail=f' ({look})',
+            )
             error, lock, stopping, watch = None, None, False, None
             try:
                 # From before the stop until T3 runs again: a server a desktop app's SSH launch starts on the home is
                 # stopped (strays.py); one that ran while the copy was made fails the copy (it may miss its writes).
                 watch = strays.Watch(cfg.home, adapter.own_unit())
-                keep['stopped'] = True
                 with run.step('stop-service', version=server['version'], pid=server['pid'], ownerSaysGo=owner_says_go,
                               marker=handoff.marker_path(cfg.home)):
-                    stopping = True
+                    stopping = keep['stopped'] = True
                     adapter.stop()
                     _wait_stopped(adapter, server['pid'])
                     lock = hold_owner_lock(os.path.join(cfg.home, 'userdata'), STOP_WAIT)
@@ -2448,6 +2614,8 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
                     facts['manifest'] = os.path.join(dest, MANIFEST)
                     facts['reportCounts'] = result.get('counts')  # read by check before the wait; `back` compares
             except BaseException as e:
+                if not stopping:
+                    raise stop_refusal(run, cfg, adapter, e, say, watch)
                 error = e
             finally:
                 if lock is not None:
@@ -2492,8 +2660,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
 
 def _guard_checks(run):
     steps = {(s['step'], s['phase']) for s in run['steps']}
-    paused = ('pre-hooks', 'started') in steps and ('post-hooks', 'done') not in steps
-    return ('stop-service', 'started') in steps, paused
+    return ('stop-service', 'started') in steps, pause.hooks_pending(steps)
 
 
 def guard(cfg, adapter, run_id):
@@ -2546,10 +2713,16 @@ def guard(cfg, adapter, run_id):
             except osadapter.AdapterError as e:
                 did.append(f'could not start {osadapter.UNIT}: {e}')
         if raised:
-            did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id))) else []
+            did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id, command='copy'))) else []
         if paused:
-            did += pause.run_post_hooks(cfg.state_dir, cfg.post_hooks,
-                                        lambda p: _run_command(p, cfg.home, HOOK_TIMEOUT))
+            cleanup = pending_cleanup(mine[0]) if mine else None
+            paths = () if cleanup and cleanup['markerOnly'] else cfg.post_hooks
+            did += pause.run_post_hooks(
+                cfg.state_dir,
+                paths,
+                lambda p: _run_command(p, cfg.home, HOOK_TIMEOUT),
+                unless=lambda: cleanup and _not_ours(cfg.state_dir, run_id, 'copy'),
+            )
         return _guard_done(cfg.state_dir, run_id, bool(mine), did)
 
 

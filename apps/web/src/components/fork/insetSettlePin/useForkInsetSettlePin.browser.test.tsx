@@ -10,6 +10,7 @@ import { expect, it, vi } from "vite-plus/test";
 import "~/index.css";
 import { act, render } from "../../../../test/render";
 import { MessagesTimeline } from "../../chat/MessagesTimeline";
+import { endDistance, recordEndDistances } from "./endDistance.testkit";
 
 type TimelineProps = ComponentProps<typeof MessagesTimeline>;
 type Entry = TimelineProps["timelineEntries"][number];
@@ -93,7 +94,7 @@ it("keeps the end when the question shrinks during a smooth follow", async () =>
   );
   await using screen = await render(timeline(ENTRIES, 500));
   const viewport = listRef.current!.getScrollableNode()!;
-  const distance = () => viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
+  const distance = () => endDistance(viewport);
   await vi.waitFor(() => {
     expect(screen.container.textContent).toContain("Still working.");
     expect(viewport.scrollTop).toBeGreaterThan(0);
@@ -104,16 +105,7 @@ it("keeps the end when the question shrinks during a smooth follow", async () =>
   // finished initial scroll) so maintainScrollAtEnd is smooth before the next reply lands.
   await act(() => {});
 
-  // What each frame showed: scroll events come early in a frame, before Legend's pins in its
-  // resize observer, so a task queued from one reads the frame after its layout and paint.
-  const shown: number[] = [];
-  viewport.addEventListener("scroll", () => {
-    const channel = new MessageChannel();
-    channel.port1.onmessage = () => {
-      if (viewport.textContent?.includes("Previous result.")) shown.push(distance());
-    };
-    channel.port2.postMessage(null);
-  });
+  const shown = recordEndDistances(viewport, "Previous result.");
 
   // Catch Legend List's non-zero smooth follow right when it calls scrollTo, instead of waiting
   // for a mid-animation scroll event that a busy runner can miss on a ~35 px smooth scroll.

@@ -25,9 +25,10 @@ Config (the `reserve` object of the usage-guard config, ~/.config/usage-guard/co
                         `paths` (or below it; a T3 child always runs in its parent's project: its parent's checkout,
                         worktree or project root), when it names one of `projectIds` as the T3 project of a new
                         thread, or (slot filler) when its parent thread's repository is one of `repos`. Missing or
-                        empty: no project is exempt. Optional `maxUsedPercent` (a percent (0-100] or {account: percent}
+                        empty: no project is exempt. Optional `maxUsedPercent` (a percent [0-100] or {account: percent}
                         map) overrides the usage guard's global hard stop for starts matched to that project; omitted,
-                        the global hard stop still holds.
+                        the global hard stop still holds. 0 closes the account for agents, and no override opens an
+                        account the global limits close (t3_codex_usage.closed_problem).
 Top-level `cacheDir` and `maxAgeMinutes` are the usage guard's own.
 
 A start declares itself important with one line in its text: `[important:<kind>] <reason>`. Read-only work is never
@@ -85,7 +86,8 @@ def _number(v):
 
 
 def valid_percent(v):
-    return _number(v) and 0 < v <= 100
+    """A hard-stop limit; 0 means closed for agents (t3_codex_usage.closed_problem)."""
+    return _number(v) and 0 <= v <= 100
 
 
 def _time(v):
@@ -188,9 +190,9 @@ def _exempt_problem(projects):
             mp = p['maxUsedPercent']
             if isinstance(mp, dict):
                 if not all(isinstance(k, str) and k and valid_percent(v) for k, v in mp.items()):
-                    return f'{where}.maxUsedPercent must be a percent (0-100] or map account names to a percent (0-100]'
+                    return f'{where}.maxUsedPercent must be a percent [0-100] or map account names to a percent [0-100]'
             elif not valid_percent(mp):
-                return f'{where}.maxUsedPercent must be a percent (0-100] or map account names to a percent (0-100]'
+                return f'{where}.maxUsedPercent must be a percent [0-100] or map account names to a percent [0-100]'
     return None
 
 

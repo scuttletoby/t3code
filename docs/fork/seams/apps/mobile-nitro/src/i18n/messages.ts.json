@@ -1,0 +1,4 @@
+{
+  "why": "#3375: the fork's interface texts live in its own files (translations/fork/<area>/), not in upstream's language files: each language's loader adds the fork's texts.",
+  "added": ["import { addForkTexts } from \"./forkTexts.ts\";", "addForkTexts(CATALOGS);"]
+}

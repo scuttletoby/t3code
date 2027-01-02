@@ -1,0 +1,7 @@
+{
+  "why": "The Cursor worker builds its own environment, so it gets the same switch here (#3229).",
+  "added": [
+    "import { withoutCurrentFolderSearch } from \"@t3tools/shared/shell\";",
+    "...withoutCurrentFolderSearch(hostEnvironment, yield* HostProcess.Platform),"
+  ]
+}

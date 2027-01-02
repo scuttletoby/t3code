@@ -256,7 +256,7 @@ describe("assistant keeper", () => {
             threads: { "t3-assistant": top({ deletedAt: "2026-11-01T00:00:00.000Z" }) },
           }),
           outcome: "Made t3-assistant-2",
-          steps: ["pick", "scratch", "create t3-assistant-2", "point"],
+          steps: ["point", "pick", "scratch", "create t3-assistant-2", "point"],
         },
         {
           name: "another process made it at the same moment: that one, no second",

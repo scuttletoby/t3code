@@ -1,0 +1,14 @@
+{
+  "why": "#3240: The fork removes old releases, so an app's own build can be gone. The launcher then uses a newer build that speaks the app's protocol, and names a host the release has no build for. The logic is in src/fork/missingBuild.ts.",
+  "added": [
+    "import { buildToLaunch, protocolCheckScript, withMissingBuild } from \"./fork/missingBuild.ts\";",
+    "/** Fork: the app's own version, when `archiveVersion` takes its place because it is no longer published. */",
+    "readonly standsInFor?: string;",
+    "grep -q \" \\\\*\\\\{0,1\\\\}$T3_ARCHIVE$\" \"$T3_STAGING/SHA256SUMS\" || { printf 't3 %s has no build for this host (%s). Install T3 Code on it, then pair this app with it.\\\\n' \"$T3_ARCHIVE_VERSION\" \"$(uname -s) $(uname -m)\" >&2; exit 1; }",
+    "@@T3_PROTOCOL_CHECK@@",
+    "T3_PROTOCOL_CHECK: protocolCheckScript(input),",
+    "runner = yield* buildToLaunch(runner); // Fork",
+    "runner = yield* buildToLaunch(runner); // Fork",
+    "...withMissingBuild(options.resolveCliRunner, ensureEnvironment), // Fork"
+  ]
+}

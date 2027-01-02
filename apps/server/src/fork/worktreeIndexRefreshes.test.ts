@@ -22,6 +22,7 @@ import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { makeGitVcsDriverCore } from "../vcs/GitVcsDriverCore.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { dropOwnGitArgs } from "../testUtils/forkOwnGit.ts";
 
 const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-fork-index-refreshes-test-",
@@ -107,6 +108,7 @@ const makeHeldRefreshDriver = (
       Effect.gen(function* () {
         if (!ChildProcess.isStandardCommand(command)) return yield* delegate.spawn(command);
         const args = command.args.map(String);
+        dropOwnGitArgs(args);
         if (args.join(" ") === "rev-parse --git-path index") {
           const handle = yield* delegate.spawn(command);
           return ChildProcessSpawner.makeHandle({

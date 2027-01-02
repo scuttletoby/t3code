@@ -8,7 +8,7 @@ import * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
 
 import { EnvironmentAuthorizationError } from "./auth.ts";
-import { ThreadId } from "./baseSchemas.ts";
+import { NonNegativeInt, ThreadId } from "./baseSchemas.ts";
 import {
   GuardApprovalDecideAnswer,
   GuardApprovalDecideInput,
@@ -28,6 +28,7 @@ import {
   RoleQuestionsRead,
 } from "./forkRoleQuestions.ts";
 import { EndUpdatePauseAnswer, UpdatePause } from "./forkUpdatePause.ts";
+import { WaitingFacts } from "./forkWaitingFacts.ts";
 
 /** The method names. Not in upstream's `WS_METHODS`: they are the fork's own. */
 export const FORK_OWNER_READ_METHOD = "fork.ownerRead" as const;
@@ -39,6 +40,7 @@ const NonEmptyId = Schema.String.check(Schema.isNonEmpty());
 
 /** Which view to read. A view an older server does not know fails to decode there: not read. */
 export const ForkOwnerReadInput = Schema.Union([
+  Schema.Struct({ view: Schema.Literal("agentMemory") }),
   /** A thread's cards: its tasks' prompts and the prompt index's (the prompt mirror). */
   Schema.Struct({ view: Schema.Literal("mirror"), threadId: ThreadId }),
   /** Every open prompt with the thread that shows it (the "Waiting on you" rows). */
@@ -53,10 +55,17 @@ export const ForkOwnerReadInput = Schema.Union([
   Schema.Struct({ view: Schema.Literal("machineDrain") }),
   /** Whether the machine still has no newer build for its system, after it answered so. */
   Schema.Struct({ view: Schema.Literal("newestBuild") }),
+  /** Since when things wait here, and which owner questions to check again. */
+  Schema.Struct({ view: Schema.Literal("waitingFacts") }),
 ]);
 export type ForkOwnerReadInput = typeof ForkOwnerReadInput.Type;
 
 export const ForkOwnerReadAnswer = Schema.Union([
+  Schema.Struct({
+    view: Schema.Literal("agentMemory"),
+    takenBytes: NonNegativeInt,
+    floorBytes: NonNegativeInt,
+  }),
   Schema.Struct({ view: Schema.Literal("mirror"), mirror: PromptMirror }),
   Schema.Struct({ view: Schema.Literal("index"), index: PromptIndex }),
   Schema.Struct({ view: Schema.Literal("steps"), steps: NeedsYouSteps }),
@@ -64,6 +73,7 @@ export const ForkOwnerReadAnswer = Schema.Union([
   Schema.Struct({ view: Schema.Literal("guardApprovals"), approvals: GuardApprovals }),
   Schema.Struct({ view: Schema.Literal("machineDrain"), status: MachineDrainStatus }),
   Schema.Struct({ view: Schema.Literal("newestBuild"), read: NewestBuildRead }),
+  Schema.Struct({ view: Schema.Literal("waitingFacts"), facts: WaitingFacts }),
   /**
    * The server cannot answer it: the part does not run there (`not_run`), the thread is not there
    * (`thread_not_here`), or the read failed now (`failed`). Never shown as "nothing waits".

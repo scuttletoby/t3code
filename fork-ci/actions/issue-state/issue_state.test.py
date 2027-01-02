@@ -530,5 +530,87 @@ class CheckRun(unittest.TestCase):
             self.assertEqual(run('Part of #5: done S9', '--pr', '151')[::2], (1, 1))
 
 
+class Machines(unittest.TestCase):
+    KINDS = ['Windows PC', 'Windows Server without a window', 'Mac', 'Linux']
+    GOOD = ('## Machines\n- Windows PC: works: the unit tests passed on windows-2025\n'
+            '- **Windows Server without a window:** refuses: "Sign in on the desktop first."\n'
+            '- Mac: works, the same unit tests passed\n  on macos-15\n- Linux: works (run by hand on Ubuntu 24.04)\n')
+
+    def config(self, **more):
+        return {**st.mc.KEYS, 'kinds': self.KINDS, **more}
+
+    def test_each_kind_says_how_it_was_proven_or_what_the_person_sees(self):
+        self.assertEqual(st.mc.lacking(self.GOOD, self.config()), [])
+        self.assertEqual(st.mc.lacking('No issue: x', self.config()), ['the body has no `## Machines` section'])
+        self.assertEqual(len(st.mc.lacking('## Machines\n' + '\n'.join(f'- {k}:' for k in self.KINDS), self.config())), 4)
+        mac = '- Mac: works, the same unit tests passed\n  on macos-15\n'
+        for line in ('', '- Mac:', '- Mac: not tried', '- Mac: later', '- Mac: works', '- Mac: works: not tried on this one',
+                     '- Mac: works, but not tested yet on it', '- Mac: works: later in a follow-up', '- Mac: works: should be the same',
+                     '- Mac: works: <how it was proven>', '- Mac: refuses', '- Mac: refuses: it says no to them',
+                     '- Mac: refuses: "<the sentence the person sees>"', '- Mac: refuses: "not tried yet"', mac + mac,
+                     '<!-- - Mac: works: the unit tests passed -->', '- macOS: works: the unit tests passed'):
+            with self.subTest(line):
+                lacks = st.mc.lacking(self.GOOD.replace(mac, line + '\n'), self.config())
+                self.assertEqual([x.split(':')[0] for x in lacks], ['Mac'])
+
+    def test_the_changed_files_decide_whether_it_is_needed(self):
+        free = ['README.md', 'docs/user/a.png', '.github/workflows/ci.yml', 'apps/web/src/a.test.ts', 'tests/helper.py',
+                'evals/case.json']
+        config = self.config(free=['evals/*'])
+        self.assertEqual(st.mc.usable([*free, 'apps/web/src/a.ts'], config), ['apps/web/src/a.ts'])
+        self.assertEqual(st.judge_machines('docs only, CI-only', free, 0, config), [])
+        self.assertIn('apps/web/src/a.ts', st.judge_machines('docs only, CI-only', [*free, 'apps/web/src/a.ts'], 0, config)[0])
+        self.assertEqual(len(st.judge_machines('', free, 7, config)), 1)   # files nobody read are not known to be free
+
+    def test_the_check_fails_from_its_first_pull_request_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config, body_file, files = (os.path.join(tmp, n) for n in ('issues.json', 'body.md', 'files'))
+            state = {'mode': 'require', 'requireFrom': 1, 'mergedSince': '2026-12-01', 'exemptBranches': ['import/*']}
+
+            def run(number, body, paths, *more, head='x', machines={'kinds': self.KINDS, 'from': 100}, broken=False):
+                with open(config, 'w') as f:
+                    json.dump({'state': state, 'machines': machines}, f)
+                with open(body_file, 'w') as f:
+                    f.write(body)
+                with open(files, 'w') as f:
+                    f.write(''.join(f'{p}\0' for p in paths))
+
+                def gh(*args, stdin=None):
+                    if broken and 'files(' in args[-1]:
+                        return st.subprocess.CompletedProcess(args, 1, '', 'HTTP 502')
+                    none = {'pageInfo': {'hasNextPage': False}, 'nodes': []}
+                    pr = {**pull(number, body), 'headRefName': head, 'state': 'OPEN', 'changedFiles': len(paths),
+                          'files': {**none, 'nodes': [{'path': p} for p in paths]}}
+                    return st.subprocess.CompletedProcess(args, 0, json.dumps(
+                        {'data': {'repository': {'pullRequest': pr, 'issues': none}}}), '')
+                lines = []
+                code = st.cli(['check', '--repo', REPO, '--config', config, *(['--pr', str(number)] if number else []),
+                               *(x.replace('BODY', body_file).replace('FILES', files) for x in more)], env={}, gh=gh,
+                              out=lines.append)
+                return code, '\n'.join(lines)
+            app, text = ['apps/web/src/a.ts'], 'No issue: a typo\n'
+            code, out = run(100, text, app)
+            self.assertEqual(code, 1)
+            self.assertIn('::error::issue-state: Machines: the body has no `## Machines` section', out)
+            self.assertIn('- Windows Server without a window: works: <how it was proven>', out)
+            self.assertNotIn('the body needs an Issues part', out)
+            self.assertEqual(run(100, text + self.GOOD, app)[0], 0)
+            self.assertEqual(run(100, text, ['README.md'])[0], 0)
+            self.assertEqual(run(99, text, app)[0], 0)   # opened before the check
+            self.assertEqual(run(100, text, app, head='import/1')[0], 0)   # an upstream import
+            self.assertEqual(run(100, text, app, machines=None)[0], 0)
+            self.assertEqual(run(100, text + self.GOOD, app, broken=True)[0], 1)   # could not read: never a pass
+            for wrong in ({}, {'kinds': []}, {'kinds': ['Mac'], 'typo': 1}, {'kinds': ['Mac'], 'from': '9'}):
+                self.assertEqual(run(99, text, app, machines=wrong)[0], 1, wrong)
+            local = ('--body-file', 'BODY')
+            self.assertEqual(run(None, text, app, *local, '--files-from', 'FILES')[0], 1)
+            self.assertEqual(run(None, text, ['README.md'], *local, '--files-from', 'FILES')[0], 0)
+            self.assertEqual(run(100, text, app, *local)[0], 1)
+            self.assertEqual(run(99, text, app, *local)[0], 0)
+            code, out = run(None, text, app, *local)   # its files are not known here: said, and left to CI
+            self.assertEqual(code, 0)
+            self.assertIn('the Machines section was not checked', out)
+
+
 if __name__ == '__main__':
     unittest.main()

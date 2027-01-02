@@ -46,6 +46,7 @@ class FakeEnv:
         self.branch = {'protected': True, 'commit': {'sha': self.tip}}
         self.api_limit = 1
         self.reset = None               # when the anonymous limit is used up: the end of it GitHub gives
+        self.timer = None               # systemctl's answer on the kits timer (kits_timer); None: no systemd
         self.token = ''                 # the App token of this machine; 'refused': GitHub does not take it
 
     def app_token(self, repo):
@@ -123,6 +124,9 @@ class FakeEnv:
             if self.old_tool and '--service' in args:
                 return ok(code=2, err='project.py: error: unrecognized arguments: --service --json')
             return self.pin[APP]
+        if args[0] == 'systemctl':
+            assert args[-2:] == ['fork-align-kits.timer', 'fork-align-kits.service'] and env['TZ'] == 'UTC'
+            return ok(code=127, err='no systemctl') if self.timer is None else ok(self.timer)
         if args[:3] == ['gh', 'pr', 'view']:
             return ok(self.pr_state.get(args[3], 'OPEN') + '\n')
         if args[0] == '/usr/bin/curl':
@@ -176,7 +180,8 @@ class FakeEnv:
 class Base(unittest.TestCase):
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix='align-test-')
+        # the real path: on macOS $TMPDIR is below /var, a link, and machine_file refuses a file reached through a link
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='align-test-'))
         self.env = FakeEnv()
         self.cfg = align.parse({'source': SRC, 'stateDir': os.path.join(self.tmp, 'state'),
                                 'repos': [{'repo': APP}], 'libexec': os.path.join(self.tmp, 'libexec'),
@@ -389,9 +394,11 @@ class Kits(Base):
                                           'selfCheck': ['heavy-install', 'self-check']}]}, 'test')
         self.addCleanup(os.umask, os.umask(0o022))
         self.env.libexec = self.cfg['libexec']
-        owner = mock.patch.object(align, 'OWNER_UID', os.geteuid())
-        owner.start()
-        self.addCleanup(owner.stop)
+        # root's kits run from systemd, so Linux only; MacKits covers the refusal on macOS
+        for patch in (mock.patch.object(align, 'OWNER_UID', os.geteuid()),
+                      mock.patch.object(align, 'PLATFORM', 'linux')):
+            patch.start()
+            self.addCleanup(patch.stop)
         for kit in ('gardener', 'heavy', 'other'):
             self.env.switch(kit, SHA[5])
 
@@ -406,6 +413,18 @@ class Kits(Base):
 
     def downloads(self):
         return [c for c in self.env.calls if c[0] in ('archive', 'raw')]
+
+    def test_kits_requires_root_before_loading_the_machine_file(self):
+        with mock.patch.object(align.os, 'geteuid', return_value=123), mock.patch.object(align, 'load') as load:
+            for args in (['kits'], ['kits', '--apply']):
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(align.main(args), 1)
+                self.assertIn('fork-align-kits.timer', err.getvalue())
+                self.assertIn('Agents must not run installers with sudo', err.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(align.main(['kits', '--help']), 0)
+            self.assertIn('fork-align-kits.timer', out.getvalue())
+            load.assert_not_called()
 
     def test_one_run_downloads_each_release_once_for_every_kit(self):
         """The fake GitHub refuses a second request. Neither of the two rollbacks needs a download."""
@@ -627,6 +646,74 @@ class Kits(Base):
         align.apply_kits(self.cfg, self.env, NOW)
         self.assertEqual(self.boots()[0][1][-3:], ('--sha', SHA[8], '--replace-t3-capacity'))
 
+    def kits_timer(self, last=None, due=None, state='active', service='inactive'):
+        """The kits timer as `systemctl show` tells it; last and due in minutes from NOW."""
+        at = lambda n: '' if n is None else (  # noqa: E731
+            NOW + datetime.timedelta(minutes=n)).strftime('%a %Y-%m-%d %H:%M:%S UTC')
+        self.env.timer = (f'NextElapseUSecRealtime={at(due)}\nLastTriggerUSec={at(last)}\nId=fork-align-kits.timer\n'
+                          f'ActiveState={state}\n\nId=fork-align-kits.service\nActiveState={service}\n')
+
+    def behind(self, minutes=0):
+        """The managed kits the check reports after a tick that many minutes from NOW."""
+        align.run(self.cfg, self.env, now=NOW + datetime.timedelta(minutes=minutes))
+        return [f['where'] for f in self.findings() if f['id'] == 'align.kit-behind' and f['where'] != 'other']
+
+    def release(self, n):
+        self.env.latest, self.env.tip, self.env.branch['commit']['sha'] = n, SHA[n], SHA[n]
+        self.env.api_limit = 1
+        self.env.boot.update({('gardener', SHA[n]): 0, ('heavy', SHA[n]): 0})
+
+    def test_a_kit_behind_is_no_finding_before_the_kits_timer_had_its_turn(self):
+        self.kits_timer(last=-50, due=10)
+        self.assertEqual(self.behind(), [])                          # the first run: no history, no kit record
+        self.assertIn('waits for the kits timer', align.report(align.run(self.cfg, self.env, now=NOW)))
+        self.release(8)
+        align.apply_kits(self.cfg, self.env, NOW)
+        self.release(9)                                              # tagged while that run was still installing
+        self.kits_timer(last=-5, due=-5, service='activating')
+        self.assertEqual(self.behind(), [])
+        self.kits_timer(last=-5, due=55)                             # the run ended without it: the next one's turn
+        self.assertEqual(self.behind(), [])
+        self.env.timer = None                                        # systemd does not answer: the time it gave holds
+        self.assertEqual(self.behind(), [])
+        self.assertEqual([f['where'] for f in self.findings() if f['id'] == 'align.kit-behind'], ['other'])
+        # a result from before this rule has no wait: reported, as it was, until the next tick writes a new one
+        path = os.path.join(self.tmp, 'state', 'latest.json')
+        old = align.read_state(path)
+        for k in old['kits']:
+            k.pop('waitUntil', None)
+        align.write_json(path, old)
+        self.assertEqual(len([f for f in self.findings() if f['id'] == 'align.kit-behind']), 3)
+
+    def test_a_kit_still_behind_after_the_kits_timer_ran_is_a_finding(self):
+        self.kits_timer(last=-65, due=-10)
+        self.assertEqual(self.behind(-20), [])
+        self.kits_timer(last=-10, due=-10, service='activating')     # it runs now
+        self.assertEqual(self.behind(-9), [])
+        self.kits_timer(last=-10, due=50)                            # it ended, and left no record: it failed
+        self.assertEqual(self.behind(-5), ['gardener', 'heavy'])
+        self.release(8)
+        align.apply_kits(self.cfg, self.env, NOW)
+        self.assertEqual(self.behind(), [])
+        self.env.switch('heavy', SHA[5])                             # the run saw the release, the kit is not on it
+        self.assertEqual(self.behind(), ['heavy'])
+
+    def test_a_dead_kits_timer_never_hides_a_kit_behind(self):
+        cache = os.path.join(self.tmp, 'state', 'cache.json')
+        self.assertEqual(self.behind(), ['gardener', 'heavy'])       # no systemd on this machine
+        for state in ('inactive', 'failed'):                         # not installed or off, and failed
+            self.kits_timer(last=-5, due=55, state=state)
+            self.assertEqual(self.behind(), ['gardener', 'heavy'], state)
+        os.unlink(cache)
+        self.kits_timer(last=-100, due=-40)                          # on, but its turn passes and it never runs
+        align.run(self.cfg, self.env, now=NOW - datetime.timedelta(minutes=50))
+        self.release(9)                                              # a newer release does not start the wait again
+        self.kits_timer(last=-100, due=20)
+        self.assertEqual(self.behind(-5), ['gardener', 'heavy'])
+        os.unlink(cache)                                             # and no tick either: the wait in the last
+        self.kits_timer(last=-100, due=-40)                          # result ends by itself
+        self.assertEqual(self.behind(-50), ['gardener', 'heavy'])
+
     def test_an_unmanaged_kit_behind_says_it_needs_setup_first(self):
         self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
         align.apply_kits(self.cfg, self.env, NOW)
@@ -686,6 +773,315 @@ class Kits(Base):
         self.assertEqual(s['kits']['heavy']['result'], 'behind')
         self.assertFalse(os.path.exists(self.cfg['kitsState']))
         self.assertEqual(self.boots(), [])
+
+
+class UserKits(Base):
+    """userKits: the release's real checkout-cleanup installer, run by a tick as this user in a temporary home."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['repos'] = []
+        self.addCleanup(os.umask, os.umask(0o022))
+        home = mock.patch.dict(os.environ, {'HOME': os.path.join(self.tmp, 'home')})
+        home.start()
+        self.addCleanup(home.stop)
+        self.settings = os.path.join(self.tmp, 'home', 'settings.json')
+        self.list_kit('checkout-cleanup', '--config', '~/settings.json')
+        self.good_settings()
+        self.copy = os.path.join(self.tmp, 'home', '.local', 'share', 'fork-kit', 'checkout-cleanup')
+        self.env.api = lambda path: self.env.calls.append(('api', path)) or (
+            self.env.branch if path == f'repos/{SRC}/branches/ci-release' else {'tag_name': 'v1.0.0'})
+        self.env.archive = self.archive
+        fake, self.installs, self.stop = self.env.run, [], False
+        self.text = {}                  # release -> what its files say when that is not its own sha
+        self.common = {}                # release -> what its common/user_kit.py ends with
+
+        def run(args, **kw):
+            if not args[3:4] or not args[3].endswith('-user-install'):
+                return fake(args, **kw)
+            self.installs.append(args[3].split('/fork-kit/')[0][-40:])        # <tmp>/fork-<sha>/fork-kit/...
+            if self.stop:
+                raise KeyboardInterrupt
+            return subprocess.run(args, cwd=kw['cwd'], capture_output=True, text=True)
+        self.env.run = run
+
+    def list_kit(self, name, *args):
+        self.cfg['userKits'] = align.parse({'source': SRC, 'userKits': [{'dir': name, 'args': list(args)}]},
+                                           'test')['userKits']
+
+    def good_settings(self):
+        roots = os.path.join(self.tmp, 'checkouts')
+        os.makedirs(os.path.dirname(self.settings), exist_ok=True)
+        os.makedirs(roots, exist_ok=True)
+        align.write_json(self.settings, {'version': 1, 'checkout-cleanup': {
+            'roots': [{'path': roots, 'depth': 1}], 't3Databases': []}})
+
+    def archive(self, repo, sha, path, mirror):
+        """Each release's checkout-cleanup names that release, or self.text's, in its last line; its tests and README
+        always differ."""
+        self.env.calls.append(('archive', sha))
+        with tarfile.open(path, 'w:gz') as t:
+            for part in ('checkout-cleanup/bin', 'common'):
+                t.add(os.path.join(os.path.dirname(KIT), part), f'fork-{sha}/fork-kit/{part}',
+                      filter=lambda m: None if 'tests' in m.name or '__pycache__' in m.name else m)
+            with open(os.path.join(os.path.dirname(KIT), 'checkout-cleanup', 'bin', 'checkout-cleanup'), 'rb') as f:
+                data = f.read() + f'# {self.text.get(sha, sha)}\n'.encode()
+            with open(os.path.join(os.path.dirname(KIT), 'common', 'user_kit.py'), 'rb') as f:
+                shared = f.read() + self.common.get(sha, '').encode()
+            for name, content in (('checkout-cleanup/bin/checkout-cleanup', data), ('common/user_kit.py', shared),
+                                  ('checkout-cleanup/README.md', sha.encode()),
+                                  ('checkout-cleanup/tests/a.test.py', sha.encode())):
+                info = tarfile.TarInfo(f'fork-{sha}/fork-kit/{name}')
+                info.size = len(content)
+                t.addfile(info, io.BytesIO(content))
+
+    def release(self, n):
+        self.env.latest, self.env.tip = n, SHA[n]
+        self.env.branch = {'protected': True, 'commit': {'sha': SHA[n]}}
+
+    def installed(self):
+        with open(os.path.join(self.copy, 'bin', 'checkout-cleanup')) as f:
+            return f.read().splitlines()[-1].removeprefix('# ')
+
+    def kit(self, result):
+        self.assertEqual(result['errors'], [])
+        return result['userKits'][0]
+
+    def test_a_new_release_reaches_a_listed_kit_in_one_tick_and_runs_once(self):
+        self.release(7)
+        self.assertEqual(self.kit(self.tick())['status'], 'current')      # not there yet: installed
+        self.release(8)
+        self.assertEqual((self.kit(self.tick())['status'], self.installed()), ('current', SHA[8]))
+        calls = len(self.env.calls)
+        self.assertEqual(self.kit(self.tick())['sha'], SHA[8])
+        self.assertEqual(self.installs, [SHA[7], SHA[8]])
+        self.assertNotIn('archive', [c[0] for c in self.env.calls[calls:]])
+        self.assertNotIn(f'repos/{SRC}/branches/ci-release', [c[1] for c in self.env.calls[calls:]])
+        self.assertEqual(sorted(os.listdir(os.path.dirname(self.copy))), ['checkout-cleanup'])
+        # old or empty state, and a copy that is gone: installed once more
+        os.unlink(os.path.join(self.tmp, 'state', 'cache.json'))
+        self.tick()
+        shutil.rmtree(self.copy)
+        self.tick()
+        self.tick()
+        self.assertEqual((self.installs[2:], self.installed()), ([SHA[8], SHA[8]], SHA[8]))
+
+    def test_a_release_that_changes_nothing_in_the_kit_installs_nothing(self):
+        self.release(6)
+        self.tick()
+        self.text = {SHA[n]: SHA[6] for n in (7, 8, 9)}
+        self.release(7)
+        kit = self.kit(self.tick())
+        self.assertEqual((kit['status'], kit['sha'], self.installs), ('current', SHA[7], [SHA[6]]))
+        self.common = {SHA[n]: '# changed\n' for n in (8, 9)}        # a shared file the installer uses
+        self.release(8)
+        self.tick()
+        self.assertEqual(self.installs, [SHA[6], SHA[8]])
+        with open(os.path.join(self.copy, 'bin', 'checkout-cleanup'), 'a') as f:
+            f.write('# by hand\n')                                   # not the copy that install left
+        self.release(9)
+        self.tick()
+        self.assertEqual((self.installs, self.installed()), ([SHA[6], SHA[8], SHA[9]], SHA[6]))
+
+    def test_refused_settings_keep_the_old_copy_and_are_reported_once(self):
+        self.release(7)
+        self.tick()
+        self.release(8)
+        with open(self.settings, 'w') as f:
+            f.write('{"version": 1}')
+        codes = []
+        for _ in range(2):
+            with mock.patch.object(align, 'load', return_value=self.cfg), \
+                    mock.patch.object(align, 'Env', return_value=self.env), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                codes.append(align.main(['tick']))
+            self.assertIn('was not installed: checkout-cleanup-user-install: the new copy refused', out.getvalue())
+        self.assertEqual((codes, self.installs, self.installed()), ([2, 0], [SHA[7], SHA[8]], SHA[7]))
+        self.assertEqual([f['id'] for f in self.findings()], ['align.user-kit-failed'])
+        self.release(9)
+        self.text = {SHA[9]: SHA[8]}         # the same files as the release that failed: tried again all the same
+        self.good_settings()
+        self.assertEqual((self.kit(self.tick())['status'], self.installed()), ('current', SHA[8]))
+        self.assertEqual(self.findings(), [])
+
+    def test_an_install_stopped_half_way_is_done_again(self):
+        self.release(7)
+        self.tick()
+        self.release(8)
+        self.stop = True
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.assertEqual(self.installed(), SHA[7])
+        self.stop = False
+        self.assertEqual((self.kit(self.tick())['status'], self.installed()), ('current', SHA[8]))
+
+    def two_kits(self, *dirs):
+        """Stand-in installers of `dirs`; in every release nightly-audit needs slot-filler. self.broken: releases
+        whose slot-filler does not install."""
+        self.cfg['userKits'] = align.parse({'source': SRC, 'userKits': [{'dir': d} for d in dirs]}, 'test')['userKits']
+        self.broken = set()
+        with open(os.path.join(os.path.dirname(KIT), 'nightly-audit', 'user-kit.json'), 'rb') as f:
+            needs = f.read()
+
+        def archive(repo, sha, path, mirror):
+            self.env.calls.append(('archive', sha))
+            files = {'common/a.py': b'', 'nightly-audit/user-kit.json': needs}
+            for name in ('nightly-audit', 'slot-filler'):
+                fails = name == 'slot-filler' and sha in self.broken
+                files[f'{name}/bin/{name}-user-install'] = (
+                    f'import os, sys\nif {fails}: sys.exit("no room")\n'
+                    f'd = os.path.expanduser("~/.local/share/fork-kit/{name}")\nos.makedirs(d, exist_ok=True)\n'
+                    f'open(os.path.join(d, "tool"), "w").write("{self.text.get((name, sha), sha)}")\n').encode()
+            with tarfile.open(path, 'w:gz') as t:
+                for name, data in files.items():
+                    info = tarfile.TarInfo(f'fork-{sha}/fork-kit/{name}')
+                    info.size = len(data)
+                    t.addfile(info, io.BytesIO(data))
+        self.env.archive = archive
+
+        def run(args, **kw):
+            self.installs.append(os.path.basename(args[3]).removesuffix('-user-install'))
+            return subprocess.run(args, cwd=kw['cwd'], capture_output=True, text=True)
+        self.env.run = run
+
+    def states(self):
+        """({kit: (status, the release it runs)}, why nightly-audit is not installed) after a tick."""
+        result = self.tick()
+        self.assertEqual(result['errors'], [])
+        return {k['kit']: (k['status'], k['sha']) for k in result['userKits']}, \
+            next(k.get('error', '') for k in result['userKits'] if k['kit'] == 'nightly-audit')
+
+    def test_a_kit_is_installed_after_the_one_it_needs_and_waits_while_that_one_is_not_there(self):
+        self.two_kits('nightly-audit', 'slot-filler')
+        self.release(6)
+        self.states()
+        self.assertEqual(self.installs, ['slot-filler', 'nightly-audit'])
+        self.release(7)
+        self.broken = {SHA[7]}
+        for _ in range(2):                                          # told why, tried once, no download per tick
+            states, why = self.states()
+            self.assertEqual(states, {'slot-filler': ('failed', SHA[6]), 'nightly-audit': ('waiting', SHA[6])})
+            self.assertEqual(why, 'it needs slot-filler on this release first, and slot-filler is failed')
+        self.assertEqual(self.installs[2:], ['slot-filler'])
+        self.assertEqual([c[1] for c in self.env.calls if c[0] == 'archive'], [SHA[6], SHA[7]])
+        self.assertEqual(sorted(f['id'] for f in self.findings()), ['align.user-kit-failed', 'align.user-kit-waits'])
+        self.release(8)
+        self.assertEqual(self.states(), ({k: ('current', SHA[8]) for k in ('slot-filler', 'nightly-audit')}, ''))
+        self.assertEqual(self.installs[3:], ['slot-filler', 'nightly-audit'])
+        self.release(9)                                             # only slot-filler changed, and it does not install
+        self.broken, self.text = {SHA[9]}, {('nightly-audit', SHA[9]): SHA[8]}
+        self.assertEqual(self.states()[0], {'slot-filler': ('failed', SHA[8]), 'nightly-audit': ('current', SHA[9])})
+
+    def test_a_waiting_kit_goes_on_when_the_reason_is_gone(self):
+        self.two_kits('nightly-audit')
+        self.release(7)
+        self.assertEqual(self.states(), ({'nightly-audit': ('waiting', '')}, 'it needs slot-filler on this release '
+                                         'first, and slot-filler is not in userKits'))
+        self.assertEqual(self.installs, [])
+        self.two_kits('nightly-audit', 'slot-filler')
+        self.cfg['holds'] = [{'what': 'kit:slot-filler', 'until': day(3), 'why': 'x'}]
+        self.assertIn('slot-filler is held', self.states()[1])
+        self.cfg['holds'] = []
+        self.assertEqual(self.states()[0], {k: ('current', SHA[7]) for k in ('slot-filler', 'nightly-audit')})
+        self.assertEqual(self.installs, ['slot-filler', 'nightly-audit'])
+
+    def test_only_the_protected_tip_runs_never_as_root_or_on_hold(self):
+        self.env.branch = {'protected': False, 'commit': {'sha': SHA[8]}}
+        self.assertIn('not the protected ci-release tip', self.tick()['errors'][0])
+        self.env.branch = {'protected': True, 'commit': {'sha': SHA[7]}}     # the API is a release behind git
+        self.assertEqual(self.kit(self.tick())['status'], 'behind')
+        self.env.branch['commit']['sha'], self.env.tip = SHA[8], SHA[7]      # the tag is there before the branch
+        self.assertEqual(self.kit(self.tick())['status'], 'behind')
+        self.env.tip = SHA[8]
+        with mock.patch.object(align.os, 'geteuid', return_value=0):
+            self.assertIn('root installs no kit of a user', self.tick()['errors'][0])
+        self.cfg['holds'] = [{'what': 'kit:checkout-cleanup', 'until': day(3), 'why': 'x'}]
+        self.assertEqual(self.kit(self.tick())['status'], 'held')
+        self.cfg['holds'] = []
+        self.assertEqual(self.kit(align.run(self.cfg, self.env, now=NOW))['status'], 'behind')   # check only reads
+        self.assertEqual(self.installs, [])
+        self.list_kit('no-such-kit')
+        self.assertIn('ci/v8 has no fork-kit/no-such-kit/', self.kit(self.tick())['error'])
+
+
+class MacKits(Base):
+    """userKits on a Mac: the release's real heavy-user-install, run by a tick, in a temporary home that already has a
+    heavy installed by hand."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg.update(repos=[], userKits=align.parse({'source': SRC, 'userKits': [{'dir': 'heavy'}]},
+                                                       'test')['userKits'])
+        home = os.path.join(self.tmp, 'home')
+        for patch in (mock.patch.dict(os.environ, {'HOME': home}), mock.patch.object(align, 'PLATFORM', 'darwin')):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(os.umask, os.umask(0o022))
+        self.base = os.path.join(home, '.local', 'libexec', 'heavy')
+        self.env.api = lambda path: self.env.branch if path.endswith('/branches/ci-release') else {'tag_name': 'v1.0.0'}
+        self.env.archive = self.archive
+        self.rule, self.installs = {}, []       # rule: release -> what ends its capacity rule's folder
+        fake = self.env.run
+
+        def run(args, **kw):
+            return self.as_mac(args[3:], kw['cwd']) if args[3:4] and args[3].endswith('-user-install') else fake(args, **kw)
+        self.env.run = run
+
+    def as_mac(self, argv, cwd):
+        self.installs.append(os.path.basename(argv[0]))
+        mac = ('import runpy, sys; sys.platform = "darwin"; sys.argv = sys.argv[1:]; '
+               'runpy.run_path(sys.argv[0], run_name="__main__")')
+        return subprocess.run([sys.executable, '-I', '-B', '-c', mac, *argv], cwd=cwd, capture_output=True, text=True)
+
+    def archive(self, repo, sha, path, mirror):
+        repository = os.path.dirname(os.path.dirname(KIT))
+        with tarfile.open(path, 'w:gz') as t:
+            for part in ('fork-kit/heavy', 'fork-kit/common', 'packages/shared/src/capacity'):
+                t.add(os.path.join(repository, part), f'fork-{sha}/{part}',
+                      filter=lambda m: None if '/tests' in m.name or '__pycache__' in m.name else m)
+            data = self.rule.get(sha, '').encode()
+            info = tarfile.TarInfo(f'fork-{sha}/packages/shared/src/capacity/note.json')
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+
+    def release(self, n):
+        self.env.latest, self.env.tip = n, SHA[n]
+        self.env.branch = {'protected': True, 'commit': {'sha': SHA[n]}}
+        result = self.tick()
+        self.assertEqual(result['errors'], [])
+        return result['userKits'][0]
+
+    def in_use(self):
+        return os.path.basename(os.readlink(os.path.join(self.base, 'current')))
+
+    def test_a_heavy_installed_by_hand_follows_releases_and_a_hold_stops_it(self):
+        repository = os.path.dirname(os.path.dirname(KIT))
+        by_hand = self.as_mac([os.path.join(repository, 'fork-kit/heavy/bin/heavy-user-install'), '--sha', SHA[1]], '/')
+        self.assertEqual((by_hand.returncode, self.in_use()), (0, SHA[1]), by_hand.stderr)
+        self.cfg['holds'] = [{'what': 'kit:heavy', 'until': day(3), 'why': 'the T3 server here is too old for it'}]
+        self.assertEqual((self.release(5)['status'], self.in_use(), len(self.installs)), ('held', SHA[1], 1))
+        self.cfg['holds'][0]['until'] = day(-1)                     # the hold ended
+        self.assertEqual((self.release(5)['status'], self.in_use()), ('current', SHA[5]))
+        self.assertEqual(sorted(os.listdir(os.path.join(self.base, 'versions'))), [SHA[1], SHA[5]])    # the way back
+        self.assertEqual((self.release(6)['sha'], self.in_use(), len(self.installs)), (SHA[6], SHA[5], 2))   # no change
+        self.rule = {SHA[7]: 'x'}                                   # only the capacity rule, outside the kit's folder
+        self.assertEqual((self.release(7)['status'], self.in_use()), ('current', SHA[7]))
+        os.unlink(os.path.join(self.base, 'current'))               # the copy in use is gone
+        self.assertEqual((self.release(7)['status'], self.in_use()), ('current', SHA[7]))
+
+    def test_settings_that_leave_a_mac_behind_are_refused(self):
+        both = [{'dir': 'heavy'}, {'dir': 'gardener'}]
+        for more, words in (({'userKits': both[:1]}, 'must list "gardener"'),
+                            ({'userKits': both, 'kits': [{'dir': 'heavy'}]}, 'on macOS list each kit in "userKits"'),
+                            ({'userKits': both, 'gh': '/no/such/gh'}, '/no/such/gh is not found on PATH'),
+                            ({'userKits': both, 'gh': sys.executable, 'git': sys.executable}, '')):
+            with self.subTest(words=words):
+                problem = align.settings_problem(align.parse({'source': SRC, **more}, 'test'))
+                self.assertIn(words, problem)
+                self.assertEqual(bool(problem), bool(words))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(align.main(['kits', '--apply']), 1)
+        self.assertIn('list it in "userKits"', err.getvalue())
 
 
 class Mirror(unittest.TestCase):
@@ -766,11 +1162,21 @@ class Config(unittest.TestCase):
                           ({'source': SRC, 'holds': [{'what': APP, 'why': 'x'}]}, '"until" is missing'),
                           ({'source': SRC, 'kits': [{'dir': 'heavy', 'args': ['--sha']}]}, 'set by fork-align'),
                           ({'source': SRC, 'repos': [{'repo': APP}, {'repo': APP}]}, 'given twice'),
+                          ({'source': SRC, 'userKits': [{'dir': 'gh-cache'}] * 2}, 'given twice'),
+                          ({'source': SRC, 'userKits': [{'dir': 'gh-cache', 'args': ['--uninstall']}]}, 'not uninstall'),
                           ({'source': 'nope'}, 'OWNER/NAME')):
             with self.subTest(text=text):
                 with self.assertRaises(align.MachineFileError) as e:
                     align.parse(bad, 'test')
                 self.assertIn(text, str(e.exception))
+
+    def test_windows_is_refused_in_plain_words(self):
+        as_windows = ('import os, runpy, sys; os.name = "nt"; sys.argv = sys.argv[1:]; '
+                      'runpy.run_path(sys.argv[0], run_name="__main__")')
+        r = subprocess.run([sys.executable, '-I', '-B', '-c', as_windows, os.path.join(KIT, 'bin', 'fork-align'), 'tick'],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (1, ''))
+        self.assertRegex(r.stderr, r'\Afork-align: it does not run on Windows yet\. Nothing was changed\. .*\n\Z')
 
 
 if __name__ == '__main__':

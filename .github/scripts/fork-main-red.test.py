@@ -3,7 +3,7 @@
 flake from a clash, files one issue per clash and closes it on the next verified push. Against a fake GitHub API and
 throwaway git repositories whose test files really run (the bisect's own checkout). Plus the jobs' wiring in
 fork-tests.yml. Run: python3 <this>."""
-import importlib.util, json, os, pathlib, subprocess, sys, tempfile, unittest
+import contextlib, importlib.util, io, json, os, pathlib, subprocess, sys, tempfile, unittest
 
 import yaml
 
@@ -63,13 +63,18 @@ def verified_job(passed=True):
 class Fake:
     """GitHub's API: the run list and job lists, this run's jobs and their annotations, and the issues."""
 
-    def __init__(self, runs=(), jobs=None, annotations=None, issues=None):
+    def __init__(self, runs=(), jobs=None, annotations=None, issues=None, logs=None):
         self.runs, self.jobs, self.annotations = list(runs), jobs or {}, annotations or {}
-        self.issues = list(issues or [])
+        self.issues, self.logs = list(issues or []), logs or {}
         self.calls = []
 
     def get(self, path):
         return self.call('GET', path)
+
+    def log(self, job_id):
+        if isinstance(self.logs.get(job_id), Exception):
+            raise self.logs[job_id]
+        return self.logs.get(job_id, '')
 
     def call(self, method, path, body=None):
         self.calls.append((method, path, body))
@@ -187,6 +192,54 @@ class Range(unittest.TestCase):
         self.assertIsNone(mr.valid_verdict(verdict))
         mr.issues({'RESULT': 'failure', 'VERDICT': json.dumps(verdict)}, self.api, {})
         self.assertEqual(self.api.made('POST'), [])
+
+    def find_line(self):
+        """The line `find` prints, and its plan."""
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
+            env = {**self.env, 'PLAN': os.path.join(d, 'plan.json')}
+            mr.find_main(env, self.api, rev_parse=self.repo.rev_parse)
+            return out.getvalue(), json.loads(pathlib.Path(env['PLAN']).read_text())
+
+    def test_a_failure_annotated_on_a_helper_is_found_in_the_log(self):
+        # Run 52400933541 (#3448): packages tested at the same time, the annotation on the top stack frame, a helper.
+        file, both = 'packages/ssh/src/tunnel.test.ts', 'src/server/driver.test.ts'
+        self.env['SHA'] = self.repo.commit('test: ssh (#14)', {
+            file: '', f'packages/a/{both}': '', f'packages/b/{both}': '', 'packages/ssh/src/harness.ts': ''})
+        fail = ('2026-12-28T22:44:36.4806260Z \x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m src/tunnel.test.ts'
+                '\x1b[2m > \x1b[22mlaunch\x1b[2m > \x1b[22mwaits for a server\n')
+        log = ''.join(f'2026-12-28T22:42:33.0000000Z \x1b[1m\x1b[30m\x1b[46m RUN \x1b[49m\x1b[39m\x1b[22m '
+                      f'\x1b[36mv5.1.2 \x1b[39m\x1b[90m/home/runner/work/r/r/packages/{p}\x1b[39m\n' for p in ('ssh', 'a', 'b')) + fail
+        job = {**red_job(7, 'Test 1'), 'steps': [{'name': 'Test', 'conclusion': 'failure'}]}
+        self.api.jobs[RUN_ID] = [job]
+        self.api.annotations = {7: [{'annotation_level': 'failure', 'path': 'packages/ssh/src/harness.ts',
+                                     'title': 'src/tunnel.test.ts > launch > waits for a server', 'message': 'Error'}]}
+        self.api.logs = {7: log}
+        line, plan = self.find_line()
+        self.assertEqual(plan['files'], {file: ['launch > waits for a server']})
+        self.assertEqual(plan['unknown'], [])
+        self.assertIn(f'1 failing test files (`{file}`)', line)
+        # A file that two of the packages have is told apart by its annotation only, never guessed.
+        self.api.logs = {7: log.replace('src/tunnel.test.ts', both)}
+        self.assertIn(f'`Test 1` failed in `{both}`, which is in several packages', self.find_line()[0])
+        self.api.annotations[7].append({'annotation_level': 'failure', 'path': 'packages/b/src/x.ts',
+                                        'title': f'{both} > y'})
+        self.assertEqual(list(self.find_line()[1]['files']), [f'packages/b/{both}'])
+        # No file named, an empty log, an unreadable one: each says so, and not that no test failed.
+        for text, why in (('Error: boom\n', 'its log names no test file'), ('', 'its log is empty'),
+                          (OSError('gone'), 'its log could not be read (OSError: gone)')):
+            self.api.annotations, self.api.logs = {}, {7: text}
+            line, plan = self.find_line()
+            self.assertEqual(plan['files'], {})
+            self.assertIn(f'`Test 1` failed in its step `Test` and {why}.', line)
+            self.assertNotIn('no failing test file in this run', line)
+
+    def test_a_run_with_only_a_lost_runner_has_no_failing_test_file(self):
+        self.api.jobs[RUN_ID] = [{**red_job(7, 'Test 1'), 'steps': [{'name': 'Test', 'conclusion': 'failure'}]}]
+        self.api.annotations = {7: [{'annotation_level': 'failure', 'path': '.github', 'message':
+                                     'The hosted runner lost communication with the server.'}]}
+        self.api.logs = {7: OSError('no log')}
+        self.assertEqual(self.find_line()[0], 'Main red: 0 failing test files (); no failing test file in this run (a '
+                                              'build or setup step failed, or a runner was lost), so no merge is named.\n')
 
     def test_a_failed_fork_test_record_is_a_failing_file(self):
         self.api.annotations = {}

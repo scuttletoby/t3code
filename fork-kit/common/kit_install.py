@@ -21,10 +21,28 @@ the process list and the runtime folder (tests only, all four).
 """
 import argparse, contextlib, ctypes, errno, fcntl, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile
 
+ROOT_HELP = ('On hosts without full sudo, the root timer (fork-align-kits.timer) installs '
+             'configured kit upgrades. Agents must not run installers with sudo.')
+
 SHA_RE = re.compile(r'^[0-9a-f]{40}\Z')
 ENGINE = os.path.abspath(__file__)      # this file: install compares it with the release's common/kit_install.py
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 AT_FDCWD, RENAME_EXCHANGE = -100, 2
+
+
+def keep_two_versions(folder, used, before):
+    """A user's own kit that follows each release: of the version folders in `folder` only `used` and the one in use
+    before it stay (an install that changed nothing: the newest other one), and any that another link beside `folder`
+    names: somebody kept it. What a stopped run left goes too."""
+    folder, used, before = (os.path.realpath(p) for p in (folder, used, before))
+    beside = os.path.dirname(folder)
+    links = [p for p in (os.path.join(beside, name) for name in os.listdir(beside)) if os.path.islink(p)]
+    others = [p for p in (os.path.join(folder, name) for name in os.listdir(folder)) if p != used]
+    whole = sorted((p for p in others if not os.path.basename(p).startswith('.')), key=os.path.getmtime)
+    keep = {before if before in whole else whole[-1] if whole else None, *map(os.path.realpath, links)}
+    for path in others:
+        if path not in keep:
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def _no_constant(name):
@@ -579,7 +597,7 @@ class Installer:
                 raise SystemExit(f'stopped after {step} (test)')
 
         if os.geteuid() != self.ROOT_UID:
-            raise Refused('run this as root')
+            raise Refused('run this as root. ' + ROOT_HELP)
         self.check_options(a)
         self.check_old_state()
         with self.install_lock():
@@ -783,7 +801,7 @@ class Installer:
 
     def prune_versions(self, a, locked=False):
         if os.geteuid() != self.ROOT_UID or a.keep_newest < 1:
-            raise Refused('run as root with --keep-newest N (N >= 1)')
+            raise Refused('run as root with --keep-newest N (N >= 1). ' + ROOT_HELP)
         try:
             # Preview never creates the lock or changes permissions. Apply always computes its own plan.
             self._check_prune_folders()
@@ -813,7 +831,7 @@ class Installer:
 
     def uninstall(self):
         if os.geteuid() != self.ROOT_UID:
-            raise Refused('run this as root')
+            raise Refused('run this as root. ' + ROOT_HELP)
         with self.install_lock():           # never from under a running install
             return self._uninstall()
 
@@ -1091,9 +1109,10 @@ class Installer:
         return 0 if not problems else 1
 
     def main(self, argv, stop_after=None, doc=''):
-        ap = argparse.ArgumentParser(prog=self.PROG, description=(doc or self.__doc__ or '').split('\n\n')[0])
+        ap = argparse.ArgumentParser(prog=self.PROG, description=(doc or self.__doc__ or '').split('\n\n')[0],
+                                     epilog=ROOT_HELP)
         sub = ap.add_subparsers(dest='cmd', required=True)
-        i = sub.add_parser('install')
+        i = sub.add_parser('install', epilog=ROOT_HELP)
         i.add_argument('--source', required=True)
         i.add_argument('--sha', required=True)
         self.add_install_options(i)

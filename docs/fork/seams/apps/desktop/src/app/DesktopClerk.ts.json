@@ -1,0 +1,7 @@
+{
+  "why": "Use separate Clerk storage so a fork release never resumes a stock desktop login.",
+  "added": [
+    "import { isForkRelease } from \"@t3tools/shared/forkReleases\";",
+    "if (isForkRelease) tokenDirectory += \"-fork\"; // Never reuse a stock desktop login."
+  ]
+}

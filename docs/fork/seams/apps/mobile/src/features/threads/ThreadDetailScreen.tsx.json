@@ -1,0 +1,11 @@
+{
+  "why": "A thread that waits for its turn to resume after a usage reset says for which account (#3169): one import and one element under the usage limit card (fork/limitTurn/ForkLimitTurnNote.tsx). #3116: A message sent while its account is known to be out of usage waits in the queue; the note stands above the composer. #3377: A step an agent needs a person for (needs_you_step) showed only on web; it stands above the composer too, with the asking thread and since when.",
+  "added": [
+    "import { ForkLimitTurnNote } from \"../../fork/limitTurn/ForkLimitTurnNote\"; // Fork (limit turn)",
+    "<ForkLimitTurnNote screen={props} />",
+    "import { ForkUsageHoldNote } from \"../../fork/usageHold/ForkUsageHoldNote\"; // Fork (usage hold)",
+    "<ForkUsageHoldNote screen={props} />",
+    "import { ForkStepCards } from \"../../fork/stepCards/ForkStepCards\"; // Fork (step cards)",
+    "<ForkStepCards threadRef={props.selectedThreadDetailRef} />"
+  ]
+}

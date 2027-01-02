@@ -5,7 +5,7 @@ delete itself. A path may go only when every check here passes; a check that can
 "could not read". Nothing here follows a symbolic link, and nothing here changes a file. The in-use checks
 (processes, units, locks) come last, after the slow walk and git, so they see the machine as late as possible.
 """
-import fnmatch, os, stat
+import errno, fnmatch, os, stat
 
 from .config import REGENERABLE, must_keep_match
 from .facts import (GITHUB_URL, Processes, Unreadable, elsewhere, git, git_code, github_commit, local_tags, mount_id_of,
@@ -248,10 +248,9 @@ def above_refusal(path, mounts, layered=False, gits=None):
     still sees the files there. Those are read where another mount of the same filesystem (`mounts.lines`) shows
     them. When no mount here shows them, it refuses ("could not read"), except above a whole btrfs subvolume
     (`mounts.whole`) that sits directly in the btrfs top folder (its path has one part: `/@`, `/@home`): that top
-    folder holds the subvolumes, not a user's files. A subvolume deeper down (`/@/home`, `/srv/repo/data`) has
-    ordinary folders above it, which are read like any other or refuse. A folder above that cannot be read refuses
-    too, and so does a place the mount list names that is not a folder now (the list is old, or another mount
-    covers it): its markers cannot be read there.
+    folder may be unmounted or deny permission to look up its markers. Readable markers still count. A deeper
+    subvolume (`/@/home`, `/srv/repo/data`) needs all its folders above. Any other read error or a place that is
+    no longer a folder refuses.
 
     Every folder the walk passes must be on a local filesystem whose mount root tells the whole story (LOCAL); on
     any other type (an overlay, a FUSE or network share, an unknown type) the folders above what it shows are not
@@ -268,12 +267,14 @@ def above_refusal(path, mounts, layered=False, gits=None):
 
     With `gits` (a list), a git folder above is not a refusal: each folder above that holds one is added to it, and
     the caller judges what git holds there (the idle rule: only what git ignores may go). A KEEP file still refuses."""
-    stack, seen, used = [(path, False)], set(), []
+    stack, seen, used = [(path, False, False)], set(), []
     while stack:
-        here, look = stack.pop()
-        if (here, look) in seen:
+        visit = stack.pop()
+        # A mount point reached again as an ordinary parent still needs a strict check.
+        if visit in seen:
             continue
-        seen.add((here, look))
+        seen.add(visit)
+        here, look, optional_top = visit
         if len(seen) > ABOVE_LIMIT:
             return Refusal('could not read', f'more than {ABOVE_LIMIT} folders above {path} through its mounts')
         index = mounts.held(here)
@@ -296,7 +297,7 @@ def above_refusal(path, mounts, layered=False, gits=None):
             if not stat.S_ISDIR(hst.st_mode):
                 return Refusal('could not read', f'{here} is a link or not a folder now, where '
                                                  f'the mount list shows a folder above {path}')
-        refusal = _read_folder(path, here, mounts, index, look, gits)
+        refusal = _read_folder(path, here, mounts, index, look, optional_top, gits)
         if refusal is not None:
             return refusal
         if here == point and root != '/':
@@ -305,17 +306,18 @@ def above_refusal(path, mounts, layered=False, gits=None):
                 return Refusal('could not read', f'{here} shows {root} of {device}, not a folder')
             up = os.path.dirname(root)
             places = mounts.shown_at(device, up)
-            if not places and not ((device, root) in mounts.whole and up == '/'):
+            optional_top = (device, root) in mounts.whole and up == '/'
+            if not places and not optional_top:
                 return Refusal('could not read', f'{here} shows the folder {root} of its filesystem ({device}), and no '
                                                  f'mount here shows the folder above it ({up}): a KEEP file or a git '
                                                  'folder there could not be seen')
-            stack.extend((place, True) for place in reversed(places))
+            stack.extend((place, True, optional_top) for place in reversed(places))
         if here != '/':
-            stack.append((os.path.dirname(here), True))
+            stack.append((os.path.dirname(here), True, False))
     return _still_true(path, mounts, used)
 
 
-def _read_folder(path, here, mounts, index, look, gits=None):
+def _read_folder(path, here, mounts, index, look, optional_top, gits=None):
     """The kernel check of one folder of the walk (`_mount_refusal`) and, for a folder above (`look`), its markers,
     read through the folder that check opened, then the check again by its path: the refusal, or None. A git folder
     there is added to `gits` when that is a list (above_refusal)."""
@@ -332,7 +334,9 @@ def _read_folder(path, here, mounts, index, look, gits=None):
         try:
             found = marker(here, fd)
         except OSError as ex:
-            return Refusal('could not read', f'{here}: {ex.strerror}')
+            if not optional_top or ex.errno != errno.EACCES:
+                return Refusal('could not read', f'{here}: {ex.strerror}')
+            found = None
         if found is not None and found[0] == 'KEEP file':
             return Refusal('KEEP file', f'{found[1]} ({here}, above {path})')
         if found is not None and gits is None:

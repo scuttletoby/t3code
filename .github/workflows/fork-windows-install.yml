@@ -1,0 +1,158 @@
+name: Fork Windows install
+
+# Fork only. After each release: the published Windows installer, used as a new user does on a clean hosted Windows
+# machine (.github/scripts/fork-windows-install.mjs has the scenarios). It only reports: it starts when the release is
+# out, nothing waits for it, and a failure is a red run and one issue. A release made with GITHUB_TOKEN sends no
+# `release` event, so it follows the end of the workflows that publish; a run that published nothing tests nothing.
+# Not on pull requests. By hand: any tag, also a second time.
+on:
+  workflow_run:
+    workflows: [Fork release, Fork follow upstream]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to test (empty for the newest)
+        type: string
+        default: ""
+
+permissions: {}
+
+# Never cut off; of the releases that arrive meanwhile GitHub keeps the newest waiting.
+concurrency:
+  group: fork-windows-install
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Pick the release
+    if: >-
+      ${{ github.repository_id == '1455037189' && (github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      old: ${{ steps.pick.outputs.old }}
+      stock: ${{ steps.pick.outputs.stock }}
+      tag_sha256: ${{ steps.pick.outputs.tag_sha256 }}
+      old_sha256: ${{ steps.pick.outputs.old_sha256 }}
+      stock_sha256: ${{ steps.pick.outputs.stock_sha256 }}
+    steps:
+      - name: Pick this release, the one before it and stock T3 Code's newest
+        id: pick
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          SINCE: ${{ github.event.workflow_run.created_at }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" --jq '[.[] | select((.draft or .prerelease) | not) |
+            select(any(.assets[]; .name | endswith("-x64.exe"))) | {tag: .tag_name, at: .published_at}] |
+            sort_by(.at) | reverse' > releases.json
+          tag="${TAG:-$(jq -r --arg since "$SINCE" '.[0] | select(.at >= $since) | .tag' releases.json)}"
+          if [ -z "$tag" ]; then echo "Nothing was published: nothing to test."; exit 0; fi
+          old="$(jq -r --arg tag "$tag" '(map(.tag) | index($tag)) as $i | .[$i + 1].tag' releases.json)"
+          stock="$(gh api repos/pingdotgg/t3code/releases/latest --jq .tag_name)"
+          # The checksum GitHub took of each installer when it was uploaded; without one nothing is tested.
+          pick() { # OUTPUT REPOSITORY TAG
+            local sha
+            [[ "$3" =~ ^v[0-9][0-9A-Za-z.-]+$ ]] || { echo "::error::not a release tag: $3"; exit 1; }
+            sha="$(gh api "repos/$2/releases/tags/$3" \
+              --jq ".assets[] | select(.name == \"T3-Code-${3#v}-x64.exe\") | .digest")"
+            [[ "$sha" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no checksum for the installer of $3"; exit 1; }
+            printf '%s=%s\n%s_sha256=%s\n' "$1" "$3" "$1" "${sha#sha256:}" | tee -a "$GITHUB_OUTPUT"
+          }
+          pick tag "$GITHUB_REPOSITORY" "$tag"
+          pick old "$GITHUB_REPOSITORY" "$old"
+          pick stock pingdotgg/t3code "$stock"
+
+  install:
+    name: Install on clean Windows
+    needs: plan
+    if: needs.plan.outputs.tag
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions: {}
+    steps:
+      # The release under test, not a pinned tool: its checksum is the one the plan job read (fork-release-downloads.test.py).
+      - name: Download the installers under test
+        shell: bash
+        env:
+          NEW: ${{ needs.plan.outputs.tag }}
+          NEW_SHA256: ${{ needs.plan.outputs.tag_sha256 }}
+          OLD: ${{ needs.plan.outputs.old }}
+          OLD_SHA256: ${{ needs.plan.outputs.old_sha256 }}
+          STOCK: ${{ needs.plan.outputs.stock }}
+          STOCK_SHA256: ${{ needs.plan.outputs.stock_sha256 }}
+        run: |
+          set -euo pipefail
+          installer() { # FILE REPOSITORY TAG SHA256
+            [[ "$4" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no checksum for the installer of $3"; exit 1; }
+            curl -fsSL --retry 5 --retry-all-errors --retry-max-time 120 --connect-timeout 20 --max-time 600 \
+              -o "$1" \
+              "https://github.com/$2/releases/download/$3/T3-Code-${3#v}-x64.exe"
+            echo "$4  $1" | sha256sum -c -
+          }
+          installer new.exe "$GITHUB_REPOSITORY" "$NEW" "$NEW_SHA256"
+          installer old.exe "$GITHUB_REPOSITORY" "$OLD" "$OLD_SHA256"
+          installer stock.exe pingdotgg/t3code "$STOCK" "$STOCK_SHA256"
+
+      # The scripts are this workflow's own commit.
+      - name: Install and use the release
+        shell: bash
+        env:
+          NEW: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          get() {
+            curl -fsSL --retry 5 --retry-all-errors --retry-max-time 120 --connect-timeout 20 --max-time 120 \
+              -o "$1" "$2"
+          }
+          raw="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA"
+          get check.mjs "$raw/.github/scripts/fork-windows-install.mjs"
+          get fixture.sqlite "$raw/scripts/fixtures/desktop-launch/statev2.sqlite"
+          export NEW_EXE=.\\new.exe OLD_EXE=.\\old.exe STOCK_EXE=.\\stock.exe NEW_VERSION="${NEW#v}"
+          export FIXTURE_DB=fixture.sqlite REPORT_DIR=report
+          node check.mjs
+
+      - name: Keep the report, window pictures and logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-install
+          path: report
+          retention-days: 14
+
+  report:
+    name: Report
+    needs: [plan, install]
+    if: ${{ github.repository_id == '1455037189' && !cancelled() && (needs.plan.result == 'failure' || needs.plan.outputs.tag) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout the alert script
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: |
+            /.github/scripts/fork-gh-guard.sh
+            /.github/scripts/fork-run-alert.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Open, update or close the issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.install.result }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          bash .github/scripts/fork-run-alert.sh --title "The published Windows installer failed its clean-machine test"
+          --result "$RESULT" --message "Installing or using ${TAG:-the newest release} on a clean Windows machine failed.
+          The run's summary names the step, its files hold pictures and logs. The release stays published."

@@ -7,7 +7,8 @@
 Copies bin/gh-cache to ~/.local/share/fork-kit/gh-cache/, links ~/.local/bin/gh and ~/.local/bin/gh-cache to it,
 writes ~/.config/gh-cache/config.json when there is none (an existing one keeps its settings; only a missing or
 broken "real_gh" is set) and, on Linux with systemd, ~/.config/environment.d/995-gh-cache.conf so the user's systemd
-units find ~/.local/bin first too. Run again: updates the copy. --uninstall takes the links, the copy and the
+units find ~/.local/bin first too. The new copy must answer `where` before anything changes, and an error puts every
+file and link back. Run again: updates the copy. --uninstall takes the links, the copy and the
 drop-in away and leaves the config and the cache. Refuses to replace a ~/.local/bin/gh that is not its own. No root.
 Exit 0 done, 2 an error.
 """
@@ -15,6 +16,9 @@ import argparse, json, os, shutil, subprocess, sys
 
 sys.dont_write_bytecode = True
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common'))
+import user_kit  # noqa: E402
+
 SOURCE = os.path.join(KIT, 'bin', 'gh-cache')
 MARKER = b'GH_CACHE_WRAPPER_MARKER'
 # sorts after 99-environment.conf (Ubuntu: /etc/environment, which sets PATH outright) and 990-snapd.conf
@@ -30,15 +34,6 @@ def paths(home):
             'bin': os.path.join(home, '.local', 'bin'),
             'config': os.path.join(home, '.config', 'gh-cache', 'config.json'),
             'drop_in': os.path.join(home, '.config', 'environment.d', DROP_IN)}
-
-
-def write(path, data, mode=0o644):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    part = path + '.part'
-    with open(part, 'wb') as f:
-        f.write(data)
-    os.chmod(part, mode)
-    os.replace(part, path)
 
 
 def is_wrapper(path):
@@ -61,14 +56,10 @@ def find_real_gh(given, search_path):
     raise Refused('no gh on PATH: install GitHub CLI first, or pass --real-gh')
 
 
-def link(target, name):
-    """`name` -> `target`; refuses to replace anything that is not a link to a gh-cache wrapper."""
-    if os.path.lexists(name):
-        if not (os.path.islink(name) and is_wrapper(name)) and not (os.path.islink(name) and not os.path.exists(name)):
-            raise Refused(f'{name} exists and is not gh-cache: move it away first')
-        os.unlink(name)
-    os.makedirs(os.path.dirname(name), exist_ok=True)
-    os.symlink(target, name)
+def may_replace(name):
+    """Refuses to replace anything that is not a link to a gh-cache wrapper, or a link to nothing."""
+    if os.path.lexists(name) and not (os.path.islink(name) and (is_wrapper(name) or not os.path.exists(name))):
+        raise Refused(f'{name} exists and is not gh-cache: move it away first')
 
 
 def install(home, given=None, platform=sys.platform, search_path=None, run=subprocess.run):
@@ -81,9 +72,10 @@ def install(home, given=None, platform=sys.platform, search_path=None, run=subpr
         code = f.read()
     # -IB as one word: Linux passes the rest of a #! line as one argument
     shebang = f'#!{getattr(sys, "_base_executable", None) or sys.executable} -IB\n'.encode()
-    write(p['copy'], shebang + code.split(b'\n', 1)[1], 0o755)
-    for name in ('gh', 'gh-cache'):
-        link(p['copy'], os.path.join(p['bin'], name))
+    code = shebang + code.split(b'\n', 1)[1]
+    links = [os.path.join(p['bin'], name) for name in ('gh', 'gh-cache')]
+    for name in links:
+        may_replace(name)
     try:
         with open(p['config'], 'rb') as f:
             conf = json.loads(f.read())
@@ -94,14 +86,28 @@ def install(home, given=None, platform=sys.platform, search_path=None, run=subpr
     except ValueError:
         raise Refused(f'{p["config"]} is not a JSON object: fix or remove it') from None
     named = conf.get('real_gh')
-    if not (isinstance(named, str) and os.path.isabs(named) and os.access(named, os.X_OK) and not is_wrapper(named)):
+    set_real = not (isinstance(named, str) and os.path.isabs(named) and os.access(named, os.X_OK)
+                    and not is_wrapper(named))
+    if set_real:
         conf['real_gh'] = real
-        write(p['config'], (json.dumps(conf, indent=2) + '\n').encode())
-    if platform.startswith('linux') and shutil.which('systemctl'):
-        write(p['drop_in'], (f'# gh-cache (fork-kit/gh-cache): user units find the cached gh first\n'
-                             f'PATH={p["bin"]}:${{PATH}}\n').encode())
+    with user_kit.Install(os.path.dirname(p['copy'])) as kit:
+        tried = os.path.join(kit.stage({'gh-cache': code}), 'gh-cache')
+        done = run([sys.executable, '-I', '-B', tried, 'where'], stdin=subprocess.DEVNULL, capture_output=True,
+                   text=True, env={**os.environ, 'HOME': home})
+        if done.returncode:
+            raise Refused(f'the new copy does not run, nothing changed: {(done.stderr or done.stdout).strip()[-500:]}')
+        kit.write(p['copy'], code, 0o755)        # one file, in one step; what else is in the folder stays
+        if set_real:
+            kit.write(p['config'], (json.dumps(conf, indent=2) + '\n').encode())
+        for name in links:
+            kit.link(p['copy'], name)
+        if platform.startswith('linux') and shutil.which('systemctl'):
+            kit.write(p['drop_in'], (f'# gh-cache (fork-kit/gh-cache): user units find the cached gh first\n'
+                                     f'PATH={p["bin"]}:${{PATH}}\n').encode(), 0o644)
     print(f'installed: {os.path.join(p["bin"], "gh")} -> {p["copy"]} (real gh {conf["real_gh"]})')
     print(f'rollback: rm {os.path.join(p["bin"], "gh")} {p["drop_in"]}')
+    if user_kit.follows(home, platform):
+        print(user_kit.follows(home, platform))
 
 
 def uninstall(home):
@@ -122,6 +128,8 @@ def main(argv):
     parser.add_argument('--uninstall', action='store_true')
     args = parser.parse_args(argv)
     try:
+        if os.name == 'nt':
+            raise Refused('gh-cache does not run on Windows. Nothing was installed.')
         if os.geteuid() == 0:
             raise Refused('run it as the user whose gh calls it caches, not as root')
         home = os.path.expanduser('~')

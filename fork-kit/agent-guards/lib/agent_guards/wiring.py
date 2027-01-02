@@ -39,7 +39,7 @@ is wired for Bash only. Claude Code still runs the Bash entries for a Monitor ca
 poll-loop-guard tells a Monitor apart by its tool_use_id in the transcript and lets its local waits through.
 leak-guard has a second entry for the fork's own MCP tools that post to GitHub (leak.POST_TOOLS_MATCHER), and rule-guard
 one for the tool that makes an issue (issuedup.TOOL_MATCHER, #1769) and one for the tools that start or schedule a child
-(loadGate, #2387).
+(loadGate, #2387). issues-named-guard has one for the tool that makes an issue too, and one at Stop (#3435).
 """
 import json
 
@@ -88,7 +88,7 @@ WHAT_IS_LOST = {
     'budgeted-files-guard': 'hook skipped, the budgeted files are NOT checked',
     'review-guard': 'hook skipped, daytime review starts are NOT refused',
     'usage-guard': 'every child agent start is refused until it is back',
-    'issues-named-guard': 'hook skipped, pull request bodies are checked only by CI',
+    'issues-named-guard': 'hook skipped, pull request bodies are checked only by CI, pictures of visual questions NOT',
 }
 # No hook's work is cut off because a machine is slow (#1891). Claude Code needs a number, so it is one that no working
 # hook reaches: CLOSED_SECONDS for the hooks that refuse when they are cut off, OPEN_SECONDS for the ones that are
@@ -112,6 +112,7 @@ ENTRIES = (
     ('PreToolUse', LOAD_GATE_MATCHER, ['rule-guard']),    # loadGate: the briefs of child starts (#2387)
     ('PreToolUse', 'Bash|Monitor', ['issues-named-guard']),   # `gh pr create|edit` with a body (#2484)
     ('PreToolUse', PR_BODY_MATCHER, ['issues-named-guard']),
+    ('PreToolUse', CREATE_ISSUE_MATCHER, ['issues-named-guard']),   # a visual question has its picture (#3435)
     ('PreToolUse', REVIEW_START_MATCHER, ['review-guard']),   # daytime review starts (owner 12-19)
     ('PreToolUse', USAGE_GUARD_MATCHER, ['usage-guard']),     # usage limits + reserve mode (Agent|Task + T3 MCP)
     ('PreToolUse', None, ['overseer-guard']),
@@ -120,8 +121,14 @@ ENTRIES = (
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', ['budgeted-files-guard']),
     ('PostToolUse', None, ['overseer-guard']),
     ('PostToolUseFailure', None, ['overseer-guard']),
+    ('PostToolUseFailure', 'Write|Edit|MultiEdit|Bash|Monitor', ['budgeted-files-guard']),
+    ('PermissionDenied', 'Write|Edit|MultiEdit|Bash|Monitor', ['budgeted-files-guard']),
+    ('PostToolBatch', None, ['budgeted-files-guard']),
     ('UserPromptSubmit', None, ['agent-slots', 'overseer-guard']),
     ('Stop', None, ['agent-slots', 'bg-guard', 'overseer-guard']),
+    ('Stop', None, ['budgeted-files-guard']),
+    ('Stop', None, ['issues-named-guard']),   # a reply that links a visual question shows its picture (#3435)
+    ('SessionEnd', None, ['budgeted-files-guard']),
     ('SessionStart', None, ['facts-hook', 'budgeted-files-guard']),
     ('SessionStart', None, ['overseer-guard']),   # its own entry: provider-hooks carries it (Antigravity's role note)
     ('PreCompact', None, ['facts-hook']),

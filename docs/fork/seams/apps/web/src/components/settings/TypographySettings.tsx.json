@@ -1,0 +1,16 @@
+{
+  "why": "Reveal Prompt font and Terminal font from a search jump without writing Separate fonts to localStorage until the user actually edits one of them (#3239 slice 1).",
+  "added": [
+    "import { useForkTypographyReveal } from \"./fork/useForkTypographyReveal\"; // Fork",
+    "const forkReveal = useForkTypographyReveal(advanced, setAdvanced, searchTargetId); // Fork",
+    "if (forkReveal.active)",
+    "return forkReveal.render(",
+    "gt`Typography`,",
+    "<FontSettingsGroup />,",
+    "<WordWrapRow />,",
+    "<SeparateFontsRow checked={advanced} onCheckedChange={forkReveal.onSeparateFontsChange} />,",
+    "<FontSmoothingRow />,",
+    "[searchableSetting(\"separate-fonts\").id, searchableSetting(\"font-smoothing\").id],",
+    "); // Fork"
+  ]
+}

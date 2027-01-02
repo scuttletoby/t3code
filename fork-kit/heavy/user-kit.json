@@ -1,0 +1,5 @@
+{
+  "needs": [],
+  "reads": ["packages/shared/src/capacity"],
+  "folder": ".local/libexec/heavy/current"
+}

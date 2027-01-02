@@ -44,6 +44,7 @@ import {
 } from "./handoff/handoffAccount.ts";
 import * as HandoffAccountMoves from "./handoff/handoffAccountMoves.ts";
 import { handoffInstanceBlocked, threadHandoff } from "./handoff/handoffOwner.ts";
+import * as LimitResumeTurn from "./limitResumeTurn.ts";
 
 /** Upstream's resume text; the move's line follows it. */
 export const RESUME_TEXT = "Continue where you left off.";
@@ -226,8 +227,12 @@ export function limitMoveCommand(
 }
 
 const anyOrder = (
-  current: Pick<ServerSettingsValue, "accountOrder" | "projectSettingsOverrides">,
+  current: Pick<
+    ServerSettingsValue,
+    "accountFailover" | "accountOrder" | "projectSettingsOverrides"
+  >,
 ) =>
+  current.accountFailover ||
   current.accountOrder.length > 0 ||
   Object.values(current.projectSettingsOverrides).some(
     (override) => (override?.accountOrder?.length ?? 0) > 0,
@@ -243,6 +248,7 @@ export const make = Effect.gen(function* () {
   const pacer = yield* Effect.serviceOption(UsagePacer.UsagePacer);
   const moves = yield* Effect.serviceOption(HandoffAccountMoves.HandoffAccountMoves);
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
+  const turns = yield* LimitResumeTurn.LimitResumeTurn;
   let lastCheckMs = Number.NEGATIVE_INFINITY;
   // The last cause logged per thread, and each thread's resume whose send failed (left to
   // upstream). Both drop a thread once upstream no longer lists it as an armed resume.
@@ -286,14 +292,16 @@ export const make = Effect.gen(function* () {
     const handoff = yield* threadHandoff(current, thread, profileFor);
     // The handoff service moves a handoff thread that stopped at the limit (docs/fork/handoff.md).
     if (handoff.mode === "handoff" && handoff.blocked === null) return;
-    const order = AccountOrder.orderThatApplies(current, thread.projectId);
-    if (order === undefined || order.length === 0) return;
+    const providers = yield* providerRegistry.getProviders;
+    const resolved = AccountOrder.effectiveOrder(current, thread.projectId, providers);
+    if (resolved === undefined) return;
+    const { order, automatic } = resolved;
     // The run that stopped, on the account that stopped it (a pick made since is not spent).
     const selection: ModelSelection = { ...run.modelSelection, instanceId: run.providerInstanceId };
     const states = new Map(
       yield* Effect.forEach(order, (id) =>
         pacer.value.paceOf(id).pipe(
-          Effect.map(AccountOrder.accountStateOf),
+          Effect.map((pace) => AccountOrder.accountStateOf(pace, { allowNoLimits: !automatic })),
           Effect.orElseSucceed(() => AccountOrder.accountStateOf(undefined)),
           Effect.map((state) => [id, state] as const),
         ),
@@ -308,7 +316,7 @@ export const make = Effect.gen(function* () {
       order,
       selection,
       resetAt: due.resetAt,
-      providers: yield* providerRegistry.getProviders,
+      providers,
       // The thread's own account stopped at its limit, whatever its reading says.
       stateOf: (id) =>
         id === selection.instanceId
@@ -322,6 +330,14 @@ export const make = Effect.gen(function* () {
     if (plan.type === "stay") return yield* tellOnce(thread.id, plan.why);
     const command = limitMoveCommand(thread.id, due, plan);
     if (failed.get(thread.id) === command.commandId) return;
+    // A few at a time on the next account too, or they would empty it together.
+    const turn = yield* turns.take(thread.id, plan.selection.instanceId);
+    if (turn.type === "wait")
+      return yield* tellOnce(
+        thread.id,
+        `${plan.selection.instanceId} has ${turn.live} live agents, and ${turn.max} resume at a time`,
+      );
+    const giveBack = turns.giveBack(thread.id);
     const slot = yield* admitSend(gate, {
       callerThreadId: thread.id,
       threadId: thread.id,
@@ -329,9 +345,10 @@ export const make = Effect.gen(function* () {
       keepsHeld: true,
       place: limitMovePlace(command.commandId, candidate),
     });
-    if (slot.type === "refuse") return yield* tellOnce(thread.id, reasonHere(slot.refusal));
+    if (slot.type === "refuse")
+      return yield* giveBack.pipe(Effect.andThen(tellOnce(thread.id, reasonHere(slot.refusal))));
     // Read again last: a message the person sent since the first read already started a run.
-    if ((yield* stoppedRun(thread.id, due.runId)) === null) return;
+    if ((yield* stoppedRun(thread.id, due.runId)) === null) return yield* giveBack;
     const sent = yield* threads.dispatch(command).pipe(
       Effect.as(true),
       Effect.catchCause((cause) =>
@@ -349,7 +366,7 @@ export const make = Effect.gen(function* () {
         ),
       ),
     );
-    if (!sent) return;
+    if (!sent) return yield* giveBack;
     told.delete(thread.id);
     yield* Effect.logInfo("usage-limit resume moved to the next account", {
       threadId: thread.id,
@@ -386,7 +403,7 @@ export const make = Effect.gen(function* () {
       const listed = new Set(candidates.map((candidate) => candidate.id));
       for (const threadId of told.keys()) if (!listed.has(threadId)) told.delete(threadId);
       for (const threadId of failed.keys()) if (!listed.has(threadId)) failed.delete(threadId);
-      for (const candidate of candidates) {
+      for (const candidate of yield* turns.order(candidates)) {
         yield* checkThread(current, candidate, nowMs).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("usage-limit resume: the account order was not read", {
@@ -414,6 +431,7 @@ export const layer = Layer.effectDiscard(
   Layer.provide(ProjectionStore.layer),
   Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
   Layer.provide(SlotGate.layer),
+  Layer.provide(LimitResumeTurn.layer),
   Layer.provide(UsagePacer.layer.pipe(Layer.provide(UsageReadingsHistory.layer))),
   // The server's one scheduler (as HeadlessUsageRefresher.ts has it): held under --hold-work.
   Layer.provide(Scheduler.layer),

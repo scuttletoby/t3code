@@ -1,0 +1,9 @@
+{
+  "why": "#3227: Explain account requirements on the initial and additional agent rows.",
+  "added": [
+    "import { AgentAccount, CompactAgentAccount } from \"../fork/firstStart/AgentAccount\";",
+    "{compact && <CompactAgentAccount provider={provider} />}",
+    ") : !provider.installed ? (",
+    "<AgentAccount provider={provider} />"
+  ]
+}

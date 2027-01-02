@@ -61,12 +61,27 @@ The command gets the same folder, environment, stdin, stdout, stderr and open fi
 exit code, or dies of the same signal (a shell sees `128+N`), so scripts and `make` see what they saw before. The
 environment is exactly the caller's (Python's own locale change is not passed on), plus `HEAVY_SCOPE`, the name of
 the scope (a test can label what it starts with it), and `HEAVY_MARKS`, which folders heavy reads the notes of
-`heavy docker-label` from (as device:inode). **pnpm's store off tmpfs:** for a command started in a folder on tmpfs
-(a worktree in `/dev/shm`), heavy also sets `pnpm_config_store_dir` to pnpm's usual store on disk
+`heavy docker-label` from (as device:inode).
+For commands started on tmpfs or btrfs, heavy sets `pnpm_config_store_dir` to pnpm's usual store on disk
 (`$PNPM_HOME/store`, else `$XDG_DATA_HOME/pnpm/store`, else `~/.local/share/pnpm/store`), unless the caller chose a
-store. Without it pnpm puts its store at the root of that filesystem (`/dev/shm/.pnpm-store`, gigabytes of memory
+store in the environment. Without it pnpm can put its store at the root of a tmpfs (`/dev/shm/.pnpm-store`, gigabytes of memory
 that removing the worktree leaves behind, later swapped out); with it pnpm copies into the worktree's
 `node_modules`, which go with the worktree. A stray store that is already there is the leftover sweep's (below).
+
+On btrfs, pnpm's hard link probe can put a separate store inside each checkout's `node_modules`. Heavy also sets
+`pnpm_config_package_import_method=clone-or-copy` there unless the caller chose a store or import method in the
+environment. Reflinks work across subvolumes on the same filesystem. A failed clone falls back to copying.
+Heavy only passes settings. The installer creates a missing store and can rebuild `node_modules` on a store change.
+
+For installs outside heavy (including automatic worktree setup and `fork-clone`), set the same defaults once per
+btrfs user with pnpm 11 or later. Check existing settings first. To keep a different shared store, export
+`pnpm_config_store_dir` with that absolute path in the environment that starts both kinds of installs.
+
+```sh
+pnpm config set --global store-dir "${PNPM_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/pnpm}/store"
+pnpm config set --global package-import-method clone-or-copy
+```
+
 Signal settings are the caller's too: SIGPIPE and SIGXFSZ are
 back to the default, so a writer into a closed pipe ends as before. Only `HEAVY_KEEP=1` makes a `heavy-keep-*`
 scope (a command named `keep` gets `heavy-keep_-<random>.scope`), so the leftover sweep can tell kept ones apart.
@@ -97,7 +112,8 @@ of the user's: kept fail-closed) of the user's that no one else can write; an ol
 (heavy then skips it and says so):
 `sudo chown "$USER:" ~/.local && sudo chown -R "$USER:" ~/.local/state && chmod go-w ~/.local` gives them back;
 heavy tells `docker-label` which folders it reads in `HEAVY_MARKS`; without either folder heavy asks after every
-run), so a run with no containers costs no `docker ps`. No Docker, or none this user can reach (a
+run), so a run with no containers costs no `docker ps`. Before heavy starts a stopped job again (`--restartable`) it
+always asks: a missing note proves nothing. No Docker, or none this user can reach (a
 rootless Docker through `docker context use` counts as reachable): nothing to do, nothing said. Docker down: one
 line (`could not remove the containers of ...`); the leftover sweep looks again. `HEAVY_KEEP=1` keeps the scope's
 containers with it, unless heavy was stopped by a signal. When systemd cannot stop the scope, heavy stops what is
@@ -114,7 +130,9 @@ that waits for heavy. Its environment is the caller's without `RUNNER_TRACKING_I
 unit (an agent's stop kills what is left after 10 s) nor a CI runner's end-of-job kill of every process with that
 variable takes it down with heavy (#2605, #2624). Where its unit cannot be made it runs in heavy's cgroup as before.
 When heavy's own unit is being stopped, heavy passes the signal on and leaves the scope's stop to the guard at once
-(TERM now, KILL after the grace time), so the caller stops in time. It is not heavy's child (a double fork), so a
+(TERM now, KILL after the grace time), so the caller stops in time. When the command outlives that time, the guard
+kills it, sends the other processes in the scope one TERM and kills what is left a second later. If the guard is
+gone, heavy keeps the grace time and the clean-up itself. It is not heavy's child (a double fork), so a
 kill of heavy's process tree (`pkill -9 -P`, a tool that walks children) misses it. The command refuses to start
 when heavy is already gone. heavy tells the guard
 "done" after its own clean-up, and ends only once the guard has ended. When heavy goes away without that (`kill -9`,
@@ -136,7 +154,9 @@ nested heavy (the outer one holds the room). Anything but a clear "free" (busy, 
 answer) is not free. It is one check with `t3-capacity`'s (`lib/heavy_facts.py` `checked`), so a NOT OK holds 20 s
 for the same question in heavy too, whichever of them read it (below). Two waiters without `--kind` are admitted one
 at a time: each asks under the user's queue lock, and one told free keeps the lock until `heavy facts` can count
-its new scope (at most 5 s), so both never take the same room. While it runs, a job without `--kind` owes
+its new scope (at most 5 s), so both never take the same room. Until that scope is there, a note in the queue folder
+(`s-<scope>`, live while its heavy holds it) makes `heavy facts` count the job with its whole cost, so an agent start
+or `t3-capacity` asked in that moment does not take its room either (#3367). While it runs, a job without `--kind` owes
 `unknownKinds.job`'s whole cost (3072 MB with the shipped rule) less what it uses, and that debt refuses other
 callers: a wrapper that runs tests or builds passes its kind (`heavy --kind test ...`, a sub-kind like `test.unit`
 too), and its command does not gate itself on `t3-capacity` again (`until t3-capacity N; do sleep ...; done` inside
@@ -194,7 +214,7 @@ its scope as a job).
   raised by what the kind has used. While a queued job runs, heavy samples its scope's memory every second and once
   more when the command ends; the highest sample of every run (or, when higher, its need from the kernel's
   `memory.peak`) goes into the kind's history (`peaks.json`, last 20 runs), failed and OOM-killed runs too (they
-  often peak highest). The reservation is the highest of those peaks x 1.15, rounded up to 128 MB, never below the
+  often peak highest). The reservation is the **booked peak** of those (next point) x 1.15, rounded up to 128 MB, never below the
   start value, at most the capacity rule's `learnedBounds.maxPercent` of it (400 %: 4x; `heavy` says when this
   clips a run's value, pass `--mb` then), and a learned value at most the budget minus `vmReserveMb`. That last cap
   keeps one run that leaked (and hit the slice's `memory.high`) from learning a value at or above the budget, which
@@ -208,6 +228,17 @@ its scope as a job).
   capacity-rule kind's start cost, whatever its `--mb` (`--mb` only raises it), and a kind the rule does not know (nor a dotted `A.B` of one) as
   `unknownKinds.job`, 3072 MB, on purpose (unknown kinds fail closed). `heavy` says so in one line when `--mb` is below
   that floor; a project that measured a light job names its kind after a known one (`test.pitest`, not `pitest`).
+- **Booked peak (#2850):** the highest of the last 5 runs, or the 90th percentile (nearest rank) of the last 20 if that
+  is more. One outlier no longer holds its memory for 20 runs, only for the next 5. A need that really grows is
+  booked from the next run on. A size that at least 3 of the last 20 runs reach stays booked. With fewer than 10 runs
+  the percentile is the highest run, so a young history books as before. A failed or stopped run counts like any
+  other. The queue and the capacity rule use one function (`heavy_queue.booked_peak`).
+  - The price: a kind with no steps that mixes small and big commands (`test`, `test.unit`) books too little for a
+    big one that comes less than about once in 10 runs. Give the big one its own `--step`.
+  - To go back: `"booking": "highest"` in `heavy.queue` books the highest of all 20, as before. It counts from the
+    next job on, for the queue and the capacity rule, and changes no history file.
+  - Not covered: a hold's starts (`--hold --containers`) still book the highest of their last 20, and what a running
+    job can still grow ("Giving back") is still judged by its whole measured history.
 - **Dotted sub-kinds (`A.B`):** a queue kind may have dot-separated segments (lower-case letters, digits, `_`, `-`,
   each segment starting with a letter or digit, at most 40 chars; leading/trailing dots and empty segments are
   refused). It keeps its own peak history in `peaks.json` (and `measured.jsonl` / `waits.log`) under its full name
@@ -222,7 +253,7 @@ its scope as a job).
   arguments. A step keeps its own last 20 peaks in `peaks.json`, next
   to its kind's (every run still goes into the kind's history too). A step's peak is the job's need from the
   kernel's `memory.peak` (a new high can reveal a spike between samples), at least the highest sample.
-  Once one of a step's last 20 runs exited 0 by itself with such a figure, that step reserves its own highest peak
+  Once one of a step's last 20 runs exited 0 by itself with such a figure, that step reserves its own booked peak
   x 1.15, rounded up to 128 MB, **below the start value too**, with the same `maxPercent` and budget caps; a new step, or one
   with only failed or stopped runs (they may have ended before their real peak) or runs without `memory.peak` (an
   older kernel, a `HEAVY_KEEP=1` job), gets the kind's reservation as its first-run default. Those runs still raise a
@@ -235,8 +266,8 @@ its scope as a job).
     history with different arguments too, so a `file:` step counts only from 4 runs on. Inline code (`sh -c ...`), a
     command with no script and a script outside every checkout have no step: the kind's value. A caller that runs such
     a job again and again names it: `heavy --kind build --step app:jar -- ./gradlew jar --deadline 1767000000`.
-  - The highest of the last 20 runs decides, so a step that is usually small and sometimes big (a cache hit vs a
-    cold run) drops to its small value after 20 small runs, and its next big run reserves too little. Give the big
+  - A step that is usually small and sometimes big (a cache hit vs a cold run) drops to its small value after 5
+    small runs, unless 3 of its last 20 were big, and its next big run reserves too little. Give the big
     case its own `--step` (for example `build:cold`).
   - A step that has learned a value ignores a later, higher `--mb` (that only moves its `maxPercent` cap). To start
     one step over (after an out-of-memory kill, or a raised start value), give it a new `--step` key (`engine:2`):
@@ -244,8 +275,8 @@ its scope as a job).
 - **Sampling limits:** a spike shorter than a second can be missed, and a job that is killed for memory is seen at its
   last sample, not at the moment it was killed. That is why a kind's reservation keeps a margin and never drops
   under the start value: set the start value from a real peak, not a typical run. A step may drop under it because
-  it learns only from a successful run with a kernel high-water mark. The highest of the last 20 runs covers a
-  spike once one run sees it. See [Measured need](#measured-need-and-the-capacity-front) for the sampling limits.
+  it learns only from a successful run with a kernel high-water mark. The booked peak covers a
+  spike for 5 runs once one run sees it. See [Measured need](#measured-need-and-the-capacity-front) for the sampling limits.
 - **When it fits:** reservation <= budget - used - owed, and <= MemAvailable - `vmReserveMb` - owed, the slice is
   not under memory pressure, and swap free is at least `swapFreeMinMb` or, short of that, the machine's memory
   pressure level is ok by the capacity rule (the level `heavy facts` and t3-capacity give, with its hold-down: one
@@ -266,8 +297,8 @@ its scope as a job).
   (`heavy facts --kind <kind> --step <step> --mb <reservation> --fresh`; a fresh reading, so a job admitted a second
   ago counts). Not free is not now, as for the admit command (below: the job keeps its place, the jobs behind it keep
   no room for it). `capacityCheck: false` turns it off. The rule charges a job its kind's start value, raised to the
-  kind's learned peak (the highest of the kind's last 20 runs x 1.15). A job whose step has learned (#2650: the
-  queue's own rule above, one function, `heavy_queue.step_runs`) is charged its step's own highest peak x 1.15
+  kind's learned peak (the kind's booked peak x 1.15). A job whose step has learned (#2650: the
+  queue's own rule above, one function, `heavy_queue.step_runs`) is charged its step's own booked peak x 1.15
   instead, never under the kind's start value (the floor the queue may go under, the rule does not), at most
   `learnedBounds.maxPercent` of it: when it asks, and while it runs (its ticket names its step), so later asks count
   it the same way. A build kind that one 3458 MB run taught 4096 MB charges its usual 615 MB step the start value
@@ -325,7 +356,8 @@ its scope as a job).
   - Heavy writes the requests together under the queue lock. Each job's own heavy sees its ticket, scope and
     start time, sends TERM, gives the command its normal grace period and cleans up as usual. A command already
     ending finishes its cleanup. Only exact scope labels permit container removal. A process label is for
-    accounting only. If cleanup cannot be confirmed, heavy fails instead of starting another copy.
+    accounting only. With a Docker client, heavy always asks it before the new start. If cleanup cannot be
+    confirmed, heavy fails instead of starting another copy.
   - After cleanup the same heavy takes a fresh ticket, waits again (including any `--wait` or `--stall` limit)
     and runs the command from the beginning in a new scope. `HEAVY_RESTART_COUNT` is `0` initially, then `1`
     and `2`. After two stops the job runs to completion. An external stop cancels the restart.
@@ -435,6 +467,7 @@ The optional `queue` object in the machine file's `heavy` section; without the f
       "passLimitSeconds": 600,
       "passLimitJobs": 10,
       "tinyPass": "off",
+      "booking": "recent",
       "firstKinds": [],
       "nextKinds": [],
       "restartableKinds": [],
@@ -567,8 +600,9 @@ Containers started any other way (a script, a test, a compose file: `docker comp
 | Case                                                                 | What happens                                                                                                    |
 | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | a container without the label, or with another scope's               | not the job's: counted as before (its memory in the machine's reading, the job owes all)                        |
-| a job without containers                                             | no note, no Docker call                                                                                         |
+| a job without containers                                             | no note, no Docker call (one stopped to start again: a check before the new start)                              |
 | a container that outlives its job (`HEAVY_KEEP=1`, a failed removal) | the job's note goes when it ends: the container's memory is in the machine's reading only, counted once         |
+| a `--hold` job's containers named with `--containers` (below)        | what those started since use comes off the hold; they run on when it ends, heavy never removes them             |
 | `heavy docker run --rm`, its docker CLI killed (container runs on)   | labelled by heavy: removed when the job ends, or by heavy's guard after a `kill -9` of heavy                    |
 | `HEAVY_KEEP=1 heavy docker run --rm ...`; Docker missing for heavy   | not labelled by heavy (a kept scope's containers are not the job's; no Docker: nothing to count)                |
 | Docker missing, stopped or slow (5 s per call)                       | only previously seen scope labels keep their credit until the next successful lookup                            |
@@ -1142,8 +1176,9 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   `sysctl kern.memorystatus_vm_pressure_level` (normal ok, warn elevated, critical severe), swap not counted (its
   files grow on demand). This user's T3 agents come from `ps -A -E` (T3 starts each agent with `T3CODE_THREAD_ID`
   and all it starts inherit it): one writer per thread id, its demand the RSS of its processes added up. Other
-  users' work and reservations cannot be seen there (a single-user Mac has none). When `vm_stat`, the pressure
-  level or `ps` gives no answer (a hang is cut off after 2 s), the tier is Basic: never free. Installed per user,
+  users' work and reservations cannot be seen there (a single-user Mac has none). CPU load comes from
+  `os.getloadavg()` and the core count from `os.cpu_count()`. When `vm_stat`, the pressure level, `ps`, CPU load
+  or core count gives no answer (a hang is cut off after 2 s), the tier is Basic: never free. Installed per user,
   without root ([macOS, per user](#macos-per-user-install-user)); heavy jobs need systemd and do not run there.
 
   Without cgroup v2, or without both a user manager and `user.slice` (Basic), agents and other users' work cannot
@@ -1175,17 +1210,22 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   their peak; neither learning nor the rule reads it). It is as fine as the readings are frequent; a
   scope a kit before it followed keeps none unless its peak rises again. **Growth at once (#1816 item 6):** a reading also writes,
   at most every 15 s, one line to `agent-growth.jsonl` beside it: `{"atS", "agents", "tagged", "growMb", "untagged",
-  "otherGrowMb", "agentsMb", "availableMb", "level", "waiting", "usedMb"}`, the live agents, the tagged ones, how far each tagged one is above its
+  "otherGrowMb", "agentsMb", "availableMb", "level", "waiting", "usedMb", "starting"}`, the live agents, the tagged ones, how far each tagged one is above its
   kind's usual use (largest first, at most 8), the same for the untagged ones (lines before them have neither: their
   growth was not seen), the demand of the agents' slices and the machine's MemAvailable. The log covers every
   user's agents counted by capacity. Each slice counts once, with scope demand for agents outside it or when
-  the slice reading is missing. Only this user's own agents teach the kit their costs. An incomplete reading
+  the slice reading is missing. Only this user's own agents teach the kit their costs. When one exceeds its
+  charge, `overshoots` lists up to eight of this user's agents by excess, with `tagged`, `demandMb`, `chargeMb`
+  and `top`. The latter lists up to three processes by anonymous, shared-memory and swapped MB combined.
+  Each has a short kernel name, `mb` and `child` (its parent was in the same scope). Shared pages can count
+  more than once. Exited or unreadable processes can leave an empty list. No arguments or paths are logged.
+  Older rows and samples without an overshoot omit the field. An incomplete reading
   has an `agentError` and null measurements, so it breaks the growth history until readings resume. A successful
   scan with no agents records zero. What agents start outside
   their scope (Docker containers, `systemd-run` units) is in none of these (kept 30 days: [The log files](#the-log-files)). A run's peak has no duration, so the runs cannot show how many agents are above their
   usual use at the same time; these lines do, and that number is what `growthRoom.agentsPerKeptGrowth` should
   follow. `usedMb` is what all agents use, each counted up to its charge: `heavy.capacity.mode` (below) measures
-  their growth together from it. Each run also keeps `ranS`, how long it ran (#2850). **Per project (#882):** each run also
+  their growth together from it. `starting` is how many of the agents were younger than 10 minutes. Each run also keeps `ranS`, how long it ran (#2850). **Per project (#882):** each run also
   keeps its agent's `project`, an opaque key (a hash, never a path) of the working folder of the scope's first
   process (the agent; T3 starts it in its thread's folder), a git worktree counted as its main checkout. A project with at least 10 runs in
   the window costs what its own runs give (the same rule); any other project, an agent whose folder cannot be read
@@ -1370,13 +1410,16 @@ either caller.
 CPU pressure (`some avg10`) is at least `pressureSomeAvg10Pct` (80). The pressure is the machine's
 (`/proc/pressure/cpu`), or in a container with a CPU limit (the cgroup root's `cpu.max`) the container's own
 (`cpu.pressure` there): the host can be busy while the container's share is free. Only where no pressure is read
-does the 1-minute load decide, at `loadPerCorePercent` (150) of the host's online CPUs (the load is the host's; it
-counts tasks waiting for I/O too, so it never overrides a pressure reading). A hold-down keeps it on while the
+does the 1-minute load decide, at `loadPerCorePercent` (150) of the host's online CPUs (from `/proc/loadavg` and
+`/sys/devices/system/cpu/online` on Linux, or `os.getloadavg()` and the machine's CPU count where those files do not
+exist, as on macOS; the load is the host's; it counts tasks waiting for I/O too, so it never overrides a pressure
+reading). A hold-down keeps it on while the
 slower `some avg60` stands at `pressureSomeAvg60Pct` (60) or more, so one calm moment in a busy minute does not
 release it (stateless: both averages come from the same read). It brakes every start (#882 S7: CPU is its own
 signal, and the busy part of this machine was its CPU, not memory): jobs, MB alone and agents; every `fits` is then 0,
 and the reason names the reading (`NOT OK: cpu pressure 93% (some avg10; the brake is 80%)`). A missing or
-broken CPU PSI or load brakes nothing (the memory rule still decides). The shared TypeScript evaluator does not read
+broken CPU PSI or load brakes nothing on Linux (the memory rule still decides); on macOS a missing or unreadable CPU
+load or core count drops the tier to Basic (never free). The shared TypeScript evaluator does not read
 `cpu`: it brakes the kit's callers (`heavy`, `t3-capacity`) only. A cache from an older
 kit is not read (cache version 5), so the first call after an update starts "elevated", as after any update.
 
@@ -1529,6 +1572,10 @@ The setting is read at every check, so the way back is `reserve` (or `shadow`): 
 the kit's answer (`agentGrowth` in `heavy facts`) within about a minute, and never starts what the kit refuses. The
 slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
 
+- **What is held back** (#3427): `memory.owedParts` in `heavy facts` splits `owedMb`: `agentsMb` (of which
+  `unreadAgentsMb` for agents not read yet), `newAgents` (how many are younger than 10 minutes), `jobsMb` and the 8
+  largest `jobs` (`kind`, `mb`, `useMb`). `availableMb` = `marginMb` + `agentsMb` + `jobsMb` + `holdMb` + free; it is null
+  when the machine could not be read. `t3-capacity --long` prints the same as `held back: ...`.
 - **Zero shared growth.** `heavy.capacity.zeroAgentGrowth` defaults to false. Literal `true` replaces the measured
   curve with `[{"agents":1,"mb":0}]`, even with no history. Only `mode: "real"` decides by it. Shadow compares
   it and reserve ignores it. The job limit and this setting are independent. Unread agents still owe their
@@ -1544,6 +1591,25 @@ slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
   20 minutes and even with past successful runs. The holder's own size never trains the history. This needs
   an outer, non-kept scope without `--step`, `--measure` or `--restartable`. Older readers ignore the ticket
   flag, so use a dedicated kind with no successful measurements while updating the kit.
+  **Name the containers a hold is for** (#2467), for example servers that start and stay up:
+  `heavy --hold --containers com.docker.compose.project=NAME --kind server.wake --mb 9100 -- command` (any
+  `LABEL=VALUE` the containers carry). Without it heavy cannot know what runs for the hold, so the memory the servers
+  already use is counted a second time until the command ends: heavy says so when the job starts, and `heavy queue`
+  and the notes of `heavy facts` and `t3-capacity --long` while it runs. With it, every 10 s, what those containers
+  use comes off the hold. Only containers started after the hold began count: `--mb` is for what still has to start.
+  A start that is half up keeps the rest, a container that stops gives its part back to the hold, and the end of
+  the command (a crash too) frees it. Two holds with the same label never both count one container. Docker out of
+  reach, or no such container: the whole amount stays held. The label must not be heavy's own (`heavy docker-label`):
+  heavy removes those containers when the command ends. Ask `heavy --help` for `--containers` first where an older
+  kit may be installed: it refuses the option.
+  **What such a hold books** (#3427): `--mb` until five of its last 20 starts ended with exit 0, then the most the
+  containers of any of those 20 needed (their use, and the kernel's `memory.peak` for a spike between two looks) x 1.15
+  rounded up to 128 MB, at least half of `--mb` (`learnedBounds.minPercent`) and raised at most to the budget less
+  `vmReserveMb`. heavy says so when it starts. The label and `--mb` name the history (`hold:...` in `peaks.json`), so
+  another size or label learns anew. A start that stopped half-way used too little and can still exit 0: the other
+  starts and the floor cover it. Without Docker, containers, or a readable history it stays at `--mb`.
+  The capacity rule adds 512 MB to every server kind (`job-server`'s `startMb`, for what a server uses beside its
+  declared size), so a hold of 8588 MB asks for 9100.
   At age A the job can still reach the highest peak (`needMb`) of the runs whose peak came after A (`peakAtS` where a
   row has it, else the run's whole length, since a peak never comes after the end), x 1.15 rounded up to 128 MB as
   every learned charge, less what it uses now. With 1 to 4 successful runs, the job holds its whole charge for
@@ -1562,6 +1628,13 @@ slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
   the count: were each further agent to grow like the measured ones, all at once, that is what they would need.
   Proportion is the safe side (growth that is not all at once adds up to less), and it ends by itself once the
   machine has run that many agents for 2 hours.
+- **While agents start** (`byStarting` in the answer and in the kept file, #2523): the p99 of the same growth over the
+  readings of the last 7 days with at least that many agents younger than 10 minutes, for each number with 2 hours of
+  such readings. New agents then share the one amount, which is at least that much. With more new
+  agents than the highest measured number it is that number's amount in proportion, never above what the further ones
+  owe whole (#3427). Those not read yet owe their whole cost, as all new ones do before there is a measurement. Lines of a kit before `starting` take the number from the runs still on file (`ranS`); a run no longer
+  there makes it too low, which only raises the amount of fewer. So an update counts at once. Linux only, like the
+  recorder: on macOS and Windows nothing is measured and new agents owe their whole cost.
 - **No amount, so today's rule:** less than a day of readings with agents in them, a recorder that sees no agents
   (#2841), or agents that never grew. Each user reads their own log. `heavy facts`
   and `t3-capacity --long` say so in a note.
@@ -1726,11 +1799,15 @@ A job launched through the `heavy` link can keep every version until the job exi
 ## macOS, per user (`install-user`)
 
 A Mac has no systemd, so it gets `heavy facts` and `t3-capacity` only (the macos tier, Facts above), installed by
-the user who runs T3 there, without root or sudo, from a release commit's tree (`RELEASE_SHA` as above):
+the user who runs T3 there, without root or sudo. List it in fork-align's `userKits` (`{ "dir": "heavy" }`, [gardener,
+macOS](../gardener/README.md#macos-per-user-gardener-user-install)) and it is installed and follows each release. By
+hand, from a release commit's tree (`RELEASE_SHA` as above), it stays on that release:
 
 ```
-sha=RELEASE_SHA; d=$(mktemp -d) && curl -fsSL "https://codeload.github.com/FORK_OWNER/FORK/tar.gz/$sha" | tar -xz -C "$d" && python3 -I -B "$d"/*/fork-kit/heavy/sbin/heavy-install install-user --source "$d"/*/fork-kit/heavy --sha "$sha"; rm -rf "${d:?}"
+sha=RELEASE_SHA; d=$(mktemp -d) && curl -fsSL "https://codeload.github.com/FORK_OWNER/FORK/tar.gz/$sha" | tar -xz -C "$d" && python3 -I -B "$d"/*/fork-kit/heavy/bin/heavy-user-install; rm -rf "${d:?}"
 ```
+
+`bin/heavy-user-install` is `heavy-install install-user` with the release taken from the tree's folder name.
 
 It copies the release into `~/.local/libexec/heavy/versions/<sha>/` (this user's files, writable by no one else;
 the same manifest and self-test as root's install), switches `~/.local/libexec/heavy/current` to it and links
@@ -1739,9 +1816,18 @@ the kit did not make is refused: move it away first. T3 on macOS reads the kit a
 `~/.local/libexec/heavy/current/bin/heavy` (its `capacityTier`, so a slot filler elsewhere sends writers there).
 Check: `heavy-install self-check-user`. Remove: `heavy-install uninstall-user`. Runs again: the same release is
 kept as it is, a newer one is copied beside it and switched to; a run that stopped half-way leaves a `.tmp-*`
-folder the next run removes, and the old release stays in use until the switch. Old or missing: no kit there is
+folder the next run removes, and the old release stays in use until the switch. The new copy is started by its own `#!`
+line first, as T3 starts it. The release used before stays for a way back (`ln -sfn` the link `current` to its folder,
+with a hold on `kit:heavy` or the next release switches forward again), and so does one that another link beside
+`current` names; older ones are removed. Linux and Windows are refused. Old or missing: no kit there is
 tier `none` (no writer goes there); an older kit answers `basic` (never free) or, from #2181 until #2656's fix,
 dies on load (T3 reads tier `unknown`): no writer goes there either way until this one replaces it.
+
+**Rule: the job rules stay off on a machine whose `heavy` runs no jobs.** That is a Mac (`heavy facts` only), Windows
+and a Linux host without systemd. `ruleGuard.testJobs`, `typecheckJobs` and `renderJobs` send an agent's command to
+`heavy`; here `heavy` cannot run it, so with such a rule on every test would be refused and none could run. The
+agent-guards kit asks `heavy` (`heavy reservation --json`) and refuses the setting there, without blocking a test
+([Job rules](../agent-guards/README.md#job-rules-and-the-machine), #3444).
 
 ## One file (`sbin/t3-capacity-pack`)
 

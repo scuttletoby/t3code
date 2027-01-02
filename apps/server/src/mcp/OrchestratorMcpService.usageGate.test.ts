@@ -1,7 +1,7 @@
 /**
  * Fork (usage pacing part 4): the gate as `delegate_task` applies it. The rules themselves are in
  * `usage/UsagePacingGate.test.ts`; here: what reaches the dispatched command, what the caller gets
- * back, and that nothing is read while the gate is off.
+ * back, and that no pace is read when both pacing and account switching are off.
  */
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -196,6 +196,7 @@ const delegate = (input: {
       | "usagePacingGate"
       | "usagePacingLowerEffort"
       | "modelPolicy"
+      | "accountFailover"
       | "accountOrder"
       | "projectSettingsOverrides"
     >
@@ -542,10 +543,10 @@ const textOf = (
 ) => (result._tag === "Failure" ? result.failure.message : (result.success.usagePacingNote ?? ""));
 
 describe("OrchestratorMcpService usage pacing gate", () => {
-  it.effect("off: no pace is read, even when the account is full", () =>
+  it.effect("pacing and failover off: no pace is read, even when the account is full", () =>
     Effect.gen(function* () {
       const { result, dispatched } = yield* delegate({
-        settings: { usagePacingGate: "off" },
+        settings: { usagePacingGate: "off", accountFailover: false },
         providers: [main(100), second(10)],
         pacer: "untouched",
       });
@@ -1863,14 +1864,17 @@ describe("OrchestratorMcpService account order, create_threads", () => {
     }),
   );
 
-  it.effect("account with room, or no order: the thread starts where it would have", () =>
+  it.effect("account with room or failover off: the thread stays on the requested account", () =>
     Effect.gen(function* () {
       const room = yield* create({
         settings: order(MAIN, SECOND),
         providers: [main(90), second(10)],
       });
       assert.deepStrictEqual(created(room.dispatched), { instanceId: MAIN, model: MODEL });
-      const none = yield* create({ providers: [main(100), second(10)] });
+      const none = yield* create({
+        settings: { accountFailover: false },
+        providers: [main(100), second(10)],
+      });
       assert.deepStrictEqual(created(none.dispatched), { instanceId: MAIN, model: MODEL });
     }),
   );
@@ -1940,10 +1944,13 @@ describe("OrchestratorMcpService account order, create_threads", () => {
 
   // The whole-batch slot check counts every thread with a prompt on the account the order moves
   // it to, decided once before the check (per-account slot limits; the parent's account is spent).
-  it.effect("a batch the order moves fits its slots there: every thread is created", () =>
+  it.effect.each([
+    { name: "explicit order", settings: order(MAIN, SECOND) },
+    { name: "default failover without an order", settings: {} },
+  ])("$name: a batch that fits on the second account starts there in full", ({ settings }) =>
     Effect.gen(function* () {
       const { result, dispatched } = yield* create({
-        settings: order(MAIN, SECOND),
+        settings,
         providers: [main(100), second(10)],
         threads: 2,
         accountSlots: { [SECOND]: 2 },
@@ -1970,9 +1977,10 @@ describe("OrchestratorMcpService account order, create_threads", () => {
     }),
   );
 
-  it.effect("no order: a batch is counted where it asks to run, as before", () =>
+  it.effect("failover off and no order: a batch is counted where it asks to run", () =>
     Effect.gen(function* () {
       const fits = yield* create({
+        settings: { accountFailover: false },
         providers: [main(100), second(10)],
         threads: 2,
         accountSlots: { [MAIN]: 2 },
@@ -1983,6 +1991,7 @@ describe("OrchestratorMcpService account order, create_threads", () => {
         [MAIN, MAIN],
       );
       const full = yield* create({
+        settings: { accountFailover: false },
         providers: [main(100), second(10)],
         threads: 2,
         accountSlots: { [MAIN]: 1, [SECOND]: 2 },

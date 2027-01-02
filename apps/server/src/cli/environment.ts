@@ -30,6 +30,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ForkLinkCards from "../fork/linkCards.ts";
 import { expandHomePath } from "../os-jank.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import {
@@ -52,7 +53,9 @@ const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A,
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, options);
   return yield* PeerLinks.PeerLinks.pipe(
+    Effect.tap((links) => ForkLinkCards.notifyServer(links.linkCards, config.dbPath)),
     Effect.flatMap(run),
+    Effect.scoped,
     // A refused or unreachable link is an expected outcome: print its message, not a stack.
     Effect.catchIf(Schema.is(PeerLinkError), (error) =>
       Effect.fail(new CliError.UserError({ cause: error, userMessage: error.message })),

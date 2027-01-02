@@ -299,7 +299,7 @@ take_prepared() {
     tip="$(as_fork commit-tree -p "$tip" -m "fork-follow: merged outside the checkout" "$net_tree")"
   done < "$logs/missing"
   if [[ -n "$conflicts" ]]; then
-    local next_head="Then approve the new head with the series commit it is now up to date with ($approval_file, by a pull request), and start the follow workflow with it again:"
+    local next_head="Then approve the new head with the series commit it is now up to date with ($approval_file, by a pull request). The merge starts the landing. To retry:"
     [[ -z "$branch_wide" ]] || next_head="Push them as plain commits on top (no rebase, no merge): the approval of ${approved_head:0:12} (branch=$SERIES_REF) covers the new head, so start the follow workflow with it again, no new approval:"
     files_to_resolve "Conflicting files (all files to resolve;" "${conflicts%$'\n'}"
     fail "Bringing the prepared series $SERIES_REF up to date with the series stopped at: $first" "" \
@@ -378,11 +378,11 @@ approved_series() {
   [[ -n "$at_run" ]] || fail "No review approved the prepared series $SERIES_REF at ${prepared:0:12}: $approval_file at this run's commit (${run_sha:0:12}) does not name it." \
     "A prepared series lands only once a review has read it. Add the line \`$prepared <series commit the branch is up to date with> branch=$SERIES_REF <note>\` to $approval_file by a pull request" \
     "(\`branch=\` lets later fix commits pushed on top of that head land without another approval);" \
-    "once it has merged, start the follow workflow again with the same series_ref and series_sha. Nothing was moved."
+    "the merge starts the landing. Nothing was moved by this run."
   approval_at "$main_head" "the series head"
   [[ -n "$approved" ]] || fail "The approval of the prepared series $SERIES_REF (${prepared:0:12}) was withdrawn: $approval_file names it at this run's commit (${run_sha:0:12}), but not at the series head (${main_head:0:12}), which this run would move." \
     "A re-run, or a run queued before that change, keeps its own older commit; the series head decides. Nothing was moved." \
-    "If the branch should still land, approve it again by a pull request; once that has merged, start a new run (not a re-run):" \
+    "If the branch should still land, approve it again by a pull request; the merge starts a new run (not a re-run). To retry:" \
     "\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=$SERIES_REF -f series_sha=$prepared\`"
   [[ "$approved" == "$at_run" ]] || fail "The approval of the prepared series $SERIES_REF (${prepared:0:12}) changed: at this run's commit (${run_sha:0:12}) it is \"$at_run\" (approved head, series commit), at the series head (${main_head:0:12}) \"$approved\"." \
     "A re-run, or a run queued before that change, keeps its own older commit; the series head decides. Nothing was moved. Start a new run (not a re-run), which reads both at the series head:" \
@@ -484,7 +484,7 @@ fi
 schema_refusal="Fork changes must not change the database schema"
 schema_check() { # schema_check BASE WHAT: fails with the check's output, a refusal or a crash
   local status=0
-  node "$tools/fork-schema-check.cjs" "$1" HEAD > "$logs/schema-check.log" 2>&1 || status=$?
+  node "$tools/fork-schema-check.cjs" --config-ref "$main_head" "$1" HEAD > "$logs/schema-check.log" 2>&1 || status=$?
   ((status != 0)) || return 0
   if ((status == 1)) && grep -qF "$schema_refusal" "$logs/schema-check.log"; then
     fail "$2 changes the database schema:" "$(quoted "$(cat "$logs/schema-check.log")")"
@@ -1071,7 +1071,7 @@ if ((!rebase_ok)); then
     "and, if the report below says this run kept $target_tag's commit on the fork, the fetch it names (your push then sends only the series' own commits)," \
     "\`git rebase --onto $target_tag $base_tag <a new branch at the series>\`, resolve, run the tests, push that branch (not the series branch)," \
     "get its head approved (a pull request adds \`<head> <series commit it is up to date with> <note>\` to $approval_file)," \
-    "and once that merged start the follow workflow with it (\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=<that branch> -f series_sha=<its head>\`):" \
+    "and the merge starts the landing. To retry, start the follow workflow with it (\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=<that branch> -f series_sha=<its head>\`):" \
     "it adds what the series gained meanwhile, tests and releases the result, then moves the series to it and keeps the old one as a tag."
 fi
 # Each file resolved from the net merge must end as that merge has it, mode and content: a later
@@ -1086,7 +1086,7 @@ if ((${#differs[@]})); then
     "$(quoted "$(printf '%s\0' "${differs[@]}" | LC_ALL=C sort -zu | tr '\0' '\n')")" "" \
     "The series was left as it is. To follow by hand: \`git fetch https://github.com/$UPSTREAM.git tag $target_tag\`," \
     "\`git rebase --onto $target_tag $base_tag <a new branch at the series>\`, resolve, run the tests, push that branch (not the series branch)," \
-    "get its head approved in $approval_file by a pull request, and start the follow workflow with it (\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=<that branch> -f series_sha=<its head>\`)."
+    "get its head approved in $approval_file by a pull request. The merge starts the landing. To retry, start the follow workflow with it (\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=<that branch> -f series_sha=<its head>\`)."
 fi
 # Upstream brought back a listed file where no fork patch deletes it any more (the deleting patch
 # became empty and was dropped once upstream had deleted the file itself): delete it again.

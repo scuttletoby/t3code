@@ -38,9 +38,11 @@ export const FORK_DEFAULT_TEXT = {
   usagePacingAccount: `${pacingAccount.reservePercent}% kept, ${
     pacingAccount.burnFirst ? "use this account first" : "no account first"
   }`,
+  accountFailover: onOff(D.accountFailover),
   accountOrder: textOrEmpty(D.accountOrder.join(", ")),
   // No entry: every thread follows the order.
   accountThreadRules: Object.keys(D.accountThreadRules).length === 0 ? "none" : "set",
+  proactiveDelegation: onOff(D.proactiveDelegation),
   waitFor: onOff(D.waitFor.enabled),
   agentSlots: onOff(D.agentSlots.enabled),
   // No account named: every account's limit is 0, no limit.

@@ -1,6 +1,7 @@
 // Shared with the client settings form; keep schema code browser-safe.
 import {
   CustomModelSetting,
+  LocalModelMode,
   makeBinaryPathSetting,
   makeProviderSettingsSchema,
 } from "@t3tools/contracts";
@@ -13,6 +14,9 @@ export const PiSettings = makeProviderSettingsSchema(
       Schema.withDecodingDefault(Effect.succeed(false)),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
+    managedLocal: Schema.optionalKey(
+      Schema.Struct({ mode: LocalModelMode, model: Schema.String }),
+    ).pipe(Schema.annotateKey({ providerSettingsForm: { hidden: true } })),
     binaryPath: makeBinaryPathSetting("pi").pipe(
       Schema.annotateKey({
         title: "Binary path",

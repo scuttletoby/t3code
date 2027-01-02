@@ -40,6 +40,7 @@ import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActiveRunShells from "./ActiveRunShells.ts";
 import * as AgentPeaksFile from "./AgentPeaksFile.ts";
+import type { KitBooking } from "./kitBookings.ts";
 import * as KitFacts from "./KitFacts.ts";
 import * as SlotGate from "./SlotGate.ts";
 import {
@@ -2740,7 +2741,8 @@ describe("SlotGate enforce mode", () => {
         of: (read: number) => Record<string, number> | null;
         tier: (read: number) => string;
         growth: () => KitFacts.KitReading["agentGrowth"];
-      } = { of: () => ({}), tier: () => "full", growth: () => undefined };
+        starts: KitFacts.KitReading["startGrowth"];
+      } = { of: () => ({}), tier: () => "full", growth: () => undefined, starts: undefined };
       const layer = Layer.succeed(
         KitFacts.KitFacts,
         KitFacts.KitFacts.of({
@@ -2761,6 +2763,7 @@ describe("SlotGate enforce mode", () => {
                     costs: read,
                     tier,
                     ...(agentGrowth === undefined ? {} : { agentGrowth }),
+                    ...(costs.starts === undefined ? {} : { startGrowth: costs.starts }),
                   });
             }),
         }),
@@ -3516,16 +3519,18 @@ describe("SlotGate enforce mode", () => {
 
     it.effect("an agent's age is its scope's, so a restarted server knows it at once", () =>
       Effect.gen(function* () {
-        const owed = (madeAtMs: number) =>
+        const owed = (ageMs: number, starts?: KitFacts.KitReading["startGrowth"]) =>
           Effect.gen(function* () {
             const world = enforceWorld(12_000);
             const units = [1, 2].map((n) => `t3code-claude-writer-0000000${n}.scope`);
             world.threads = units.map((unit, index) => ({ id: `t${index}`, unit }));
             for (const unit of units) scopeFiles(world, unit, 150);
+            const madeAtMs = (yield* Clock.currentTimeMillis) - ageMs;
             world.madeAtMs = Object.fromEntries(units.map((unit) => [unit, madeAtMs]));
             const kit = kitSaying({ type: "free" });
             kit.costs.of = () => ({ [WRITER_KIND]: 1664 });
             kit.costs.growth = () => [{ agents: 2, mb: 500 }];
+            kit.costs.starts = starts;
             return yield* run(
               world,
               {},
@@ -3542,8 +3547,383 @@ describe("SlotGate enforce mode", () => {
             );
           });
         assert.deepStrictEqual(yield* owed(0), [2 * (1664 - 150), 500]);
-        assert.deepStrictEqual(yield* owed(-AGENT_SETTLE_MS), [500, 500]);
+        assert.deepStrictEqual(yield* owed(AGENT_SETTLE_MS), [500, 500]);
+        // The kit measured all agents while that many started; measured for one, two owe it in proportion.
+        assert.deepStrictEqual(yield* owed(0, [{ agents: 2, mb: 900 }]), [900, 500]);
+        assert.deepStrictEqual(yield* owed(0, [{ agents: 1, mb: 900 }]), [1800, 500]);
       }),
+    );
+
+    // A projection for writers alone can overstate room. Only the exact ask is binding.
+    const hostBudget = (room: () => number) =>
+      Layer.succeed(
+        KitFacts.KitFacts,
+        KitFacts.KitFacts.of({
+          ask: ({ pending }) =>
+            Effect.sync(() =>
+              (pending ?? []).reduce((n, item) => n + item.count, 1) <= room()
+                ? { type: "free", fits: 3 }
+                : BUSY,
+            ),
+          reading: () => Effect.succeed({ costs: {}, tier: "full" }),
+        }),
+      );
+
+    it.effect("a slot wake and the start it promises must fit the same host budget", () =>
+      Effect.gen(function* () {
+        const world = enforceWorld(12_000);
+        world.threads = TWO_RUNNING;
+        const holder = ThreadId.make("slot-holder");
+        let room = 1;
+        const kit = hostBudget(() => room);
+        yield* run(
+          world,
+          { waitFor: { enabled: true } },
+          Effect.gen(function* () {
+            const gate = yield* SlotGate.SlotGate;
+            yield* warmUp;
+            const grant = gate.grant([{ key: "slot", threadId: holder }]);
+            assert.strictEqual((yield* grant)[0]?.type, "full");
+            assert.isNull(yield* gate.heldUntil("slot"));
+            assert.deepInclude((yield* gate.observed)?.last, {
+              today: "refuse",
+              rule: "refuse",
+              reason: "kit",
+            });
+            room = 2;
+            assert.strictEqual((yield* grant)[0]?.type, "granted");
+            yield* gate.keep(["slot"]);
+            const deliver = gate.acquire({
+              callerThreadId: holder,
+              intoThreadId: holder,
+              targetInstanceId: MAIN,
+              keepsHeld: true,
+            });
+            room = 1;
+            assert.strictEqual((yield* deliver).type, "refuse");
+            yield* TestClock.adjust(SlotGate.KIT_BUSY_HOLD);
+            room = 2;
+            assert.strictEqual((yield* deliver).type, "allow");
+            assert.strictEqual((yield* ask()).type, "refuse");
+            assert.strictEqual(
+              (yield* gate.acquire({ callerThreadId: holder, targetInstanceId: MAIN })).type,
+              "allow",
+            );
+          }),
+          null,
+          kit,
+        );
+      }),
+    );
+
+    /**
+     * A host whose own queue starts jobs beside the gate: `freeMb` before anything booked. The kit
+     * keeps every booking from an ask, except the one the ask is made for.
+     */
+    const sharedHost = (freeMb: number) => {
+      const host = {
+        freeMb,
+        level: "ok",
+        bookings: [] as ReadonlyArray<KitBooking>,
+        /** Runs once the next answer was given: what happens on the host right after it. */
+        afterAnswer: () => {},
+        /** A job of heavy's queue, which knows nothing of the gate: whether it started. */
+        job: (mb: number) => {
+          const fits = host.freeMb - host.bookings.reduce((sum, each) => sum + each.mb, 0) >= mb;
+          if (fits) host.freeMb -= mb;
+          return fits;
+        },
+      };
+      const layer = Layer.succeed(
+        KitFacts.KitFacts,
+        KitFacts.KitFacts.of({
+          ask: ({ mb, pending, bookedFor }) =>
+            Effect.sync((): KitFacts.KitAnswer => {
+              const kept = host.bookings.filter((each) => each.holder !== bookedFor);
+              const spareMb =
+                host.freeMb -
+                kept.reduce((sum, each) => sum + each.mb, 0) -
+                (pending ?? []).reduce((sum, each) => sum + each.count * each.mb, 0);
+              const answer: KitFacts.KitAnswer =
+                host.level !== "ok"
+                  ? { type: "busy", reason: "agent-writer: pressure" }
+                  : spareMb >= mb
+                    ? { type: "free" }
+                    : { type: "busy", reason: "agent-writer: budget (short)", spareMb };
+              const after = host.afterAnswer;
+              host.afterAnswer = () => {};
+              after();
+              return answer;
+            }),
+          reading: () => Effect.succeed({ costs: {}, tier: "full" }),
+          book: (bookings) =>
+            Effect.sync(() => {
+              host.bookings = bookings;
+              return true;
+            }),
+        }),
+      );
+      return { host, layer };
+    };
+    const slotHolder = ThreadId.make("slot-holder");
+    const grantSlot = SlotGate.SlotGate.pipe(
+      Effect.flatMap((gate) =>
+        gate
+          .grant([{ key: "slot", threadId: slotHolder }])
+          .pipe(
+            Effect.tap((grants) =>
+              grants[0]?.type === "granted" ? gate.keep(["slot"]) : Effect.void,
+            ),
+          ),
+      ),
+      Effect.map((grants) => grants[0]?.type),
+    );
+    /** The wait's own wake-up, as its delivery asks. */
+    const wakeHolder = SlotGate.SlotGate.pipe(
+      Effect.flatMap((gate) =>
+        gate.acquire({
+          callerThreadId: slotHolder,
+          intoThreadId: slotHolder,
+          targetInstanceId: MAIN,
+          keepsHeld: true,
+        }),
+      ),
+      Effect.map((answer) => answer.type),
+    );
+    /** The `t3_thread_send` the woken thread makes. */
+    const sendAsHolder = SlotGate.SlotGate.pipe(
+      Effect.flatMap((gate) =>
+        gate.acquire({
+          callerThreadId: slotHolder,
+          intoThreadId: ThreadId.make("send-target"),
+          targetInstanceId: MAIN,
+        }),
+      ),
+      Effect.map((answer) => answer.type),
+    );
+    const withWaits = { waitFor: { enabled: true }, agentSlots: { reserveSeconds: 120 } } as const;
+
+    it.effect("a job in the host's own queue cannot take a held slot's memory (#3057)", () =>
+      Effect.gen(function* () {
+        const world = enforceWorld(12_000);
+        world.threads = TWO_RUNNING;
+        const { host, layer } = sharedHost(2 * WRITER_MB + 100);
+        yield* run(
+          world,
+          withWaits,
+          Effect.gen(function* () {
+            yield* warmUp;
+            assert.strictEqual(yield* grantSlot, "granted");
+            // The wake-up and the start it promised are both kept from the queue.
+            assert.isFalse(host.job(WRITER_MB), "a job before the wake-up");
+            assert.strictEqual(yield* wakeHolder, "allow");
+            assert.isFalse(host.job(WRITER_MB), "a job before the wake-up shows");
+            assert.strictEqual(yield* sendAsHolder, "allow");
+            // Used once: nothing stays booked.
+            assert.deepStrictEqual(host.bookings, []);
+            assert.isTrue(host.job(WRITER_MB));
+          }),
+          null,
+          layer,
+        );
+      }),
+    );
+
+    it.effect("a held slot survives a wobble of free memory, never more than that (#3057)", () =>
+      Effect.gen(function* () {
+        const world = enforceWorld(12_000);
+        world.threads = TWO_RUNNING;
+        const { host, layer } = sharedHost(2 * WRITER_MB);
+        yield* run(
+          world,
+          withWaits,
+          Effect.gen(function* () {
+            yield* warmUp;
+            assert.strictEqual(yield* grantSlot, "granted");
+            // 81 MB less between the promise and the start, as measured.
+            host.freeMb -= 81;
+            assert.strictEqual(yield* wakeHolder, "allow");
+            host.freeMb = WRITER_MB - 81;
+            yield* TestClock.adjust(SlotGate.KIT_BUSY_HOLD);
+            // Another thread's start is refused, and that answer is not the holder's.
+            assert.strictEqual((yield* ask()).type, "refuse");
+            // Pressure and a budget overdrawn without this start still refuse it.
+            host.level = "elevated";
+            assert.strictEqual(yield* sendAsHolder, "refuse");
+            host.level = "ok";
+            host.freeMb = -1;
+            assert.strictEqual(yield* sendAsHolder, "refuse");
+            host.freeMb = 2 * WRITER_MB - 81;
+            assert.strictEqual(yield* sendAsHolder, "allow");
+            // One start for one promise.
+            host.freeMb = WRITER_MB - 81;
+            assert.strictEqual(yield* sendAsHolder, "refuse");
+          }),
+          null,
+          layer,
+        );
+      }),
+    );
+
+    it.effect("a job that starts before the booking is written ends no slot wait (#3057)", () =>
+      Effect.gen(function* () {
+        const world = enforceWorld(12_000);
+        world.threads = TWO_RUNNING;
+        const { host, layer } = sharedHost(2 * WRITER_MB);
+        yield* run(
+          world,
+          withWaits,
+          Effect.gen(function* () {
+            const gate = yield* SlotGate.SlotGate;
+            yield* warmUp;
+            host.afterAnswer = () => void host.job(WRITER_MB);
+            assert.strictEqual(yield* grantSlot, "full");
+            assert.deepStrictEqual(host.bookings, []);
+            assert.isNull(yield* gate.heldUntil("slot"));
+            host.freeMb = 2 * WRITER_MB;
+            assert.strictEqual(yield* grantSlot, "granted");
+            // A dropped hold leaves the host with the next reading.
+            yield* gate.drop(["slot"]);
+            yield* gate.attachReservations({ read: Effect.succeed([]), used: () => Effect.void });
+            yield* TestClock.adjust("30 seconds");
+            assert.deepStrictEqual(host.bookings, []);
+          }),
+          null,
+          layer,
+        );
+      }),
+    );
+
+    it.effect("after a restart the stored holds are booked and the last server's rest goes", () =>
+      Effect.gen(function* () {
+        const world = enforceWorld(12_000);
+        world.threads = TWO_RUNNING;
+        const { host, layer } = sharedHost(2 * WRITER_MB);
+        const left = [{ holder: "gone", mb: WRITER_MB, untilMs: 90_000 }];
+        host.bookings = left;
+        yield* run(
+          world,
+          withWaits,
+          Effect.gen(function* () {
+            const gate = yield* SlotGate.SlotGate;
+            // Until the wait store is there, no one knows which holds still live.
+            yield* TestClock.adjust("30 seconds");
+            assert.deepStrictEqual(host.bookings, left);
+            yield* gate.attachReservations({
+              read: Effect.succeed([{ key: "stored", threadId: slotHolder, untilMs: 85_000 }]),
+              used: () => Effect.void,
+            });
+            yield* TestClock.adjust("30 seconds");
+            // Its wait was delivered before the restart: no wake-up is booked.
+            assert.deepStrictEqual(
+              host.bookings.map(({ holder, untilMs }) => ({ holder, untilMs })),
+              [{ holder: slotHolder, untilMs: 85_000 }],
+            );
+            yield* TestClock.adjust("30 seconds");
+            assert.deepStrictEqual(host.bookings, []);
+          }),
+          null,
+          layer,
+        );
+      }),
+    );
+
+    it.effect("without a host command a held slot survives the same wobble (#3057)", () =>
+      Effect.gen(function* () {
+        const world = enforceWorld(12_000);
+        world.threads = TWO_RUNNING;
+        const availableMb = (mb: number) => {
+          const meminfo = enforceWorld(mb).files.get("/proc/meminfo")!;
+          world.files.set("/proc/meminfo", meminfo);
+        };
+        yield* run(
+          world,
+          withWaits,
+          Effect.gen(function* () {
+            yield* warmUp;
+            yield* release(yield* ask());
+            const last = (yield* status)?.last;
+            const paid = last!.marginMb! + last!.owedMb!;
+            assert.strictEqual(yield* grantSlot, "granted");
+            assert.strictEqual(yield* wakeHolder, "allow");
+            // The woken run owes a writer too; a little less than one more is free beside it.
+            availableMb(paid + 2 * WRITER_MB - 81);
+            assert.strictEqual((yield* ask()).type, "refuse");
+            availableMb(paid + WRITER_MB - 200);
+            assert.strictEqual(yield* sendAsHolder, "refuse");
+            availableMb(paid + 2 * WRITER_MB - 81);
+            assert.strictEqual(yield* sendAsHolder, "allow");
+            assert.strictEqual(yield* sendAsHolder, "refuse");
+          }),
+        );
+      }),
+    );
+
+    it.effect(
+      "a memory-refused external wake keeps one writer through a handoff and a newer delegate",
+      () =>
+        Effect.gen(function* () {
+          const receiver = ThreadId.make("waiting-parent");
+          const world = enforceWorld(12_000);
+          world.threads = [...TWO_RUNNING];
+          let room = 0;
+          const kit = hostBudget(() => room);
+          yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              const wake = gate.acquire({
+                callerThreadId: null,
+                targetInstanceId: MAIN,
+                intoThreadId: receiver,
+                place: {
+                  key: "external-send:parent",
+                  staleAfter: "6 minutes",
+                  retryHoldFor: "6 minutes",
+                  reserveMemory: true,
+                },
+              });
+              assert.strictEqual((yield* wake).type, "refuse");
+              yield* TestClock.adjust("5 minutes");
+              assert.strictEqual((yield* wake).type, "refuse");
+              world.threads.push({ id: receiver });
+              room = 1;
+              yield* TestClock.adjust("2 minutes");
+              assert.strictEqual((yield* ask(WRITER_KIND)).type, "refuse");
+              assert.strictEqual((yield* ask(LIGHT_KIND)).type, "refuse");
+              world.threads.pop();
+              yield* TestClock.adjust("1 minute");
+              assert.strictEqual(
+                (yield* gate.acquire({ callerThreadId: receiver, targetInstanceId: MAIN })).type,
+                "refuse",
+              );
+              // The wake alone fits. It can take that room immediately.
+              const first = yield* wake;
+              assert.strictEqual(first.type, "allow");
+              yield* release(first);
+              yield* TestClock.adjust("1 minute");
+              room = 0;
+              assert.strictEqual((yield* wake).type, "refuse");
+              room = 2;
+              yield* TestClock.adjust(SlotGate.KIT_BUSY_HOLD);
+              const spare = yield* ask();
+              const resumed = yield* wake;
+              assert.strictEqual(spare.type, "allow");
+              assert.strictEqual(resumed.type, "allow");
+              yield* release(spare);
+              yield* release(resumed);
+              room = 0;
+              assert.strictEqual((yield* wake).type, "refuse");
+              yield* TestClock.adjust("7 minutes");
+              room = 1;
+              assert.strictEqual((yield* ask()).type, "allow");
+            }),
+            null,
+            kit,
+          );
+        }),
     );
 
     it.effect("a refused writer keeps its turn before and after a local refusal on retry", () =>
@@ -3620,7 +4000,7 @@ describe("SlotGate enforce mode", () => {
             grants.map((grant) => grant.type),
             waits.map((wait) => (wait === awake ? "granted" : "full")),
           );
-          assert.strictEqual(asked, 1);
+          assert.strictEqual(asked, 2);
         }
       }),
     );
@@ -3790,11 +4170,11 @@ describe("SlotGate enforce mode", () => {
             ["granted"],
           );
           assert.strictEqual(singleFreeKit.asked.length, 1);
-          // 1 idle waiter = 2 writers, which `fits` allows.
+          // The wake and its promised writer go to the host together.
           assert.deepStrictEqual(singleFreeKit.asked[0], {
             kind: WRITER_KIND,
             mb: WRITER_MB,
-            pending: [],
+            pending: [{ kind: WRITER_KIND, mb: WRITER_MB, count: 1 }],
           });
 
           // Partial grant: three writers fit, one idle waiter (2 writers) and not a second.
@@ -3829,7 +4209,10 @@ describe("SlotGate enforce mode", () => {
             partial.map((g) => g.type),
             ["granted", "full"],
           );
-          assert.strictEqual(partialAsked.length, 1);
+          assert.deepStrictEqual(
+            partialAsked.map((ask) => ask.pending?.[0]?.count),
+            [1, 3],
+          );
 
           // Kit-refused slotWait in line must also not block a light agent.
           const lightAfterKitRefusedWait = yield* run(

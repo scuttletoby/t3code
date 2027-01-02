@@ -1,0 +1,5 @@
+- Change: agent-guards and model-guard kits: a refused command or start no longer files a request for the owner. The refusal goes to the agent alone, with an id; the agent asks the owner with `needs_you_step` only when its work cannot go on without exactly that command. The `[owner-asked-model]` line and the "is another route open" check of `usage-guard` are gone: one rule decides about cards, in the T3 server. `codex features list` passes, as it starts no session.
+- Why: the owner got cards for commands nobody waited for (a helper was refused, went on another way and finished).
+- Setting: none
+- Default: on. Install the T3 server with #3377 first: with an older one a refusal makes no card at all, and the agent can still ask with a plain step card
+- PR: part of [#3377](https://github.com/scuttletoby/t3code/issues/3377)

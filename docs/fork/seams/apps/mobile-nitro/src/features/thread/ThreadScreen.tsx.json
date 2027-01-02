@@ -1,0 +1,9 @@
+{
+  "why": "#3116: A message sent while its account is known to be out of usage waits in the queue; the note stands above the composer. #3377: A step an agent needs a person for (needs_you_step) showed only on web; it stands above the composer too, with the asking thread and since when.",
+  "added": [
+    "import { ForkUsageHoldNote } from \"../../fork/usageHold/ForkUsageHoldNote.tsx\"; // Fork (usage hold)",
+    "<ForkUsageHoldNote threadRef={threadRef} />",
+    "import { ForkStepCards } from \"../../fork/stepCards/ForkStepCards.tsx\"; // Fork (step cards)",
+    "<ForkStepCards threadRef={threadRef} />"
+  ]
+}

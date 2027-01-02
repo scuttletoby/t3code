@@ -111,7 +111,7 @@ const gateOf = (world: World) =>
     leave: (keys) => Effect.sync(() => world.left.push(...keys)),
   });
 
-const QUESTION_PLACE = { key: `question-wake:${WAKE_COMMAND}` };
+const QUESTION_PLACE = { key: `question-wake:${WAKE_COMMAND}`, reserveMemory: true };
 
 const logsOf = (world: World) =>
   Logger.layer(

@@ -1,3 +1,5 @@
+import { ProjectFoldersButton } from "../fork/ProjectFoldersButton";
+import { showSetupHint } from "../fork/firstStart/setupHint";
 import { copySnapshot } from "./copySnapshot";
 import { composerRequiresModifier } from "@t3tools/client-runtime/composer-shortcut-context";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
@@ -324,6 +326,7 @@ import { Button } from "../ui/button";
 import { closeOpenPopups } from "../ui/open-popups";
 import { Spinner } from "../ui/spinner";
 import { useManagedPolicy } from "../../state/managedPolicy";
+import { needsInstallation } from "../settings/providerStatus";
 import { hasProviderSetup } from "./ProviderStatusBanner";
 import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
@@ -1319,6 +1322,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         ? providerInstanceEntries.find((entry) => hasProviderSetup(entry.snapshot))?.instanceId
         : undefined))
     : undefined;
+  const needsAgentSetup =
+    showProviderUnavailable ||
+    (multipleModelSelections === null &&
+      needsInstallation(selectedProviderEntry?.snapshot) &&
+      !providerInstanceEntries.some((entry) => entry.enabled && entry.installed));
+  const setupHint = needsAgentSetup ? gt`Set up an agent to send a message` : null;
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   // One object per open, so a late close from an earlier wizard cannot clear a newer one.
   const [addProviderRequest, setAddProviderRequest] = useState<{
@@ -1368,6 +1377,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   );
   const sendDisabledReason =
     externalSendDisabledReason ??
+    (activePendingProgress ? null : setupHint) ??
     (multipleModelSelections?.length === 0 ? gt`Select at least one model.` : null) ??
     (activePendingProgress
       ? attachmentBlockReason
@@ -2511,6 +2521,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     [...composerImages, ...composerFiles].map((attachment) => attachment.id),
   );
   // The pending Submit button follows the answer's own blockers, matching submitComposer.
+  const showSetupPlaceholder =
+    setupHint !== null &&
+    !(activePendingProgress || isComposerApprovalState || projectSelectionRequired);
   const primaryActionSendDisabledReason =
     (activePendingProgress ? attachmentBlockReason : sendDisabledReason) ??
     (speechInput.preparing ? gt`Preparing voice input` : null);
@@ -2966,6 +2979,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       readonly ctrlEnter?: boolean;
     },
   ) => {
+    const setupTarget = selectedProviderEntry?.instanceId ?? providerSetupInstanceId;
+    const openSetup = () =>
+      setupTarget
+        ? onOpenProviderSetup(setupTarget)
+        : void navigate({ to: "/settings/providers", search: { environmentId } });
+    if (setupHint && !activePendingProgress && hasMessageToSend)
+      return showSetupHint(event, setupHint, gt`Set up`, openSetup);
     if (voiceInputActive && !options?.afterDictation) {
       event?.preventDefault();
       const queuedOwnerKey = attachmentTargetKey;
@@ -3428,6 +3448,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       : expandedControlsIconOnlyBlockCount;
   const composerControls = (
     <RuntimeModeLimitsTargetContext value={runtimeModeLimitsFor}>
+      <ProjectFoldersButton env={environmentId} id={activeProjectId} cwd={gitCwd} />
       <ComposerControlsBar
         environmentId={environmentId}
         workspaceCwd={gitCwd}
@@ -5139,6 +5160,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       contextRecords={composerContextRecords}
                       theme={resolvedTheme}
                     />
+                  ) : setupHint ? (
+                    setupHint
                   ) : showProviderUnavailable ? (
                     gt`Enable a provider in Settings`
                   ) : prompt.length === 0 && offeredPromptSuggestion !== null ? (
@@ -5351,6 +5374,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               ? gt`Enable a provider in Settings to send a message`
                               : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
                     }
+                    {...(showSetupPlaceholder ? { placeholder: setupHint } : {})}
                     placeholderSuffix={
                       offeredPromptSuggestion !== null ? (
                         // The placeholder ignores pointer events so clicks reach the editor; only this hint opts back in.

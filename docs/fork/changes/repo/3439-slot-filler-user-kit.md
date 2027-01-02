@@ -1,0 +1,5 @@
+- Change: slot-filler kit: `slot-filler-user-install`, so fork-align's `userKits` can keep the slot filler on each release. It only reads the settings and changes no job. A user kit can name kits it needs (`user-kit.json`): fork-align installs those first, and the kit waits with a reason while one is not on the release. nightly-audit needs slot-filler.
+- Why: the slot filler was updated by hand, so a host ran a new nightly-audit with an old slot filler, and a plain install could undo live settings (#3439).
+- Setting: fork-align `userKits` (`{ "dir": "slot-filler" }`)
+- Default: off; installed by hand or listed per machine. A listed nightly-audit now waits until slot-filler is listed too
+- PR: [#3439](https://github.com/scuttletoby/t3code/issues/3439)

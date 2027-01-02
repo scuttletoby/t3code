@@ -91,7 +91,13 @@ case "$method $path" in
   "POST repos/me/t3code/releases") # a new draft, id 50, 51, ...
     tag="${fields[0]#tag_name=}" id=$((50 + $(cat "$api/drafts" 2> /dev/null || echo 0)))
     echo $((id - 49)) > "$api/drafts"
-    for f in "${fields[@]}"; do [[ "$f" != body=@* ]] || cp "${f#body=@}" "$api/notes"; done
+    for f in "${fields[@]}"; do
+      case "$f" in
+        body=@*) cp "${f#body=@}" "$api/notes" ;;
+        name=*) echo "${f#name=}" > "$api/title" ;;
+      esac
+    done
+    [[ " ${fields[*]} " == *" prerelease=false "* ]] || exit 2
     jq --argjson id "$id" --arg tag "$tag" '. + [{id: $id, draft: true, tag_name: $tag}]' "$api/releases.json" > "$api/r.tmp"
     mv "$api/r.tmp" "$api/releases.json"
     echo "$id" > "$api/rel/$tag"
@@ -162,6 +168,9 @@ case "$method $path" in
     mv "$api/r.tmp" "$api/releases.json"
     echo "deleted $id" >> "$api/writes"; exit 0 ;;
   "PATCH repos/me/t3code/releases/"*)
+    if [[ "${fields[*]}" == "draft=false make_latest=true" ]]; then
+      jq -r --argjson id "${path##*/}" '.[] | select(.id == $id) | .tag_name' "$api/releases.json" > "$api/latest"
+    fi
     echo "patched ${path##*/} ${fields[*]}" >> "$api/writes"; exit 0 ;;
   *) echo "fake gh: no route for $method $path" >&2; exit 1 ;;
 esac
@@ -594,6 +603,8 @@ mk_published() {
     mk_asset "$tag" "$name.blockmap" "map $name"
     sums+="$(sum_of "$name")  $name"$'\n'
   done
+  mk_asset "$tag" T3-Code-Mac.dmg "T3-Code-$mac-arm64.dmg"
+  sums+="$(sum_of "T3-Code-$mac-arm64.dmg")  T3-Code-Mac.dmg"$'\n'
   mk_asset "$tag" latest-mac.yml "$(feed "$mac")"
   mk_asset "$tag" SHA256SUMS "${sums%$'\n'}"
   jq --arg tag "$tag" --argjson id "$2" --arg at "${4:-2026-12-2${2}T00:00:00Z}" \
@@ -636,11 +647,13 @@ feed_ok() { # feed_ok TAG VERSION
 mac_whole() { # mac_whole TAG VERSION
   local name left
   feed_ok "$1" "$2" || return 1
-  for name in "T3-Code-$2-arm64.zip" "T3-Code-$2-arm64.dmg"; do
+  [[ "$(body_of "$1" T3-Code-Mac.dmg)" == "$(body_of "$1" "T3-Code-$2-arm64.dmg")" ]] || return 1
+  [[ "$(grep -c '  T3-Code-Mac.dmg$' <<< "$(body_of "$1" SHA256SUMS)")" == 1 ]] || return 1
+  for name in T3-Code-Mac.dmg "T3-Code-$2-arm64.zip" "T3-Code-$2-arm64.dmg"; do
     grep -qx "$(body_of "$1" "$name" | sha256sum | cut -d' ' -f1)  $name" <<< "$(body_of "$1" SHA256SUMS)" || return 1
   done
   grep -q "  t3-${1#v}-linux-x64.tar.gz$" <<< "$(body_of "$1" SHA256SUMS)" || return 1
-  left="$(assets_of "$1" | grep -E '\.new$|^T3-Code-' | grep -v -- "-$2-arm64\." || true)"
+  left="$(assets_of "$1" | grep -E '\.new$|^T3-Code-' | grep -vE -- "-$2-arm64\.|^T3-Code-Mac\.dmg$" || true)"
   [[ -z "$left" ]]
 }
 # Runs the follow-up's two steps: mac-sums, then mac-add.
@@ -763,6 +776,20 @@ else
   fail "mac-add: stopped inside the swap (no feed), the next run renames the waiting feed without a build"
 fi
 
+# The fixed Mac download is swapped last. A stop here must not trigger a second build
+# or leave a stale download after the updater feed has already advanced.
+carried_release
+mk_build "$root/mac/b1" 0.1.9-fork.2 one
+printf '%s\n' "PATCH repos/me/t3code/releases/assets/*" 2 > "$root/api/stop_at"
+mac_follow "$new" "$root/mac/b1" || true
+if feed_ok "$new" 0.1.9-fork.2 && grep -qx T3-Code-Mac.dmg.new <<< "$(assets_of "$new")" \
+  && run "$root/work" mac-state "$new" && grep -qx macos=finish "$root/out" \
+  && run "$root/work" mac-add "$new" 0.1.9-fork.2 "$root/mac/empty" && mac_whole "$new" 0.1.9-fork.2; then
+  pass "mac-add: a stop after the feed moves is repaired for the download page without rebuilding"
+else
+  fail "mac-add: a stop after the feed moves is repaired for the download page without rebuilding"
+fi
+
 # A newer release first: at the start nothing is written; during the run, the old feed stays.
 carried_release
 mk_build "$root/mac/b1" 0.1.9-fork.2 one
@@ -773,6 +800,13 @@ if run "$root/work" mac-state "$new" && grep -qx macos=done "$root/out" && run "
   pass "mac-add: a follow-up for a release that is no longer the latest does nothing"
 else
   fail "mac-add: a follow-up for a release that is no longer the latest does nothing"
+fi
+# tidy may have removed that release by the time its Mac build is done.
+rm "$root/api/rel/$new"
+if mac_follow "$new" "$root/mac/b1" && [[ ! -e "$root/api/writes" ]] && ! grep -qv -- '-arm64\.\|T3-Code-Mac\.dmg$' "$root/mac/b1/SHA256SUMS"; then
+  pass "mac-sums: a late Mac build of a release that is gone ends well and writes nothing"
+else
+  fail "mac-sums: a late Mac build of a release that is gone ends well and writes nothing"
 fi
 carried_release
 mk_build "$root/mac/b1" 0.1.9-fork.2 one
@@ -789,6 +823,119 @@ carried_release
 (cd "$root/work" && git commit -q --allow-empty -m "fork: later")
 expect_refused "mac-state: a follow-up must build the tag's own commit" "not $new's commit" "$root/work" mac-state "$new"
 rm -rf "$root/api/asset" "$root/api/rel" "$root/mac"
+
+# --- tidy (#3240) ------------------------------------------------------------------------------
+# Newest first: 13 builds of today (now = 12:00Z), one every half hour, then older days and an older base.
+export FORK_RELEASE_NOW; FORK_RELEASE_NOW="$(date -ud 2027-01-02T12:00:00Z +%s)"
+nb=v0.1.10-nightly.20261222.6600 ob=v0.1.9-nightly.20261219.6478
+tidy_list() { # lines "ID TAG PUBLISHED [COMMIT]" on stdin
+  reset_api
+  jq -Rn '[inputs | split(" ") | {id: (.[0] | tonumber), tag_name: .[1], published_at: .[2], draft: false,
+    prerelease: false, target_commitish: (.[3] // "c\(.[0])")}]' > "$root/api/releases.json"
+  jq -r '.[0].tag_name' "$root/api/releases.json" > "$root/api/latest"
+}
+# The oldest one is the floor here, so the rules above it show; the floor has its own tests below.
+export FORK_RELEASE_TIDY_CONFIG="$root/tidy.json"
+tidy_floor() { jq -n --arg floor "$1" '{floor: $floor}' > "$FORK_RELEASE_TIDY_CONFIG"; }
+tidy_floor "$ob.fork.0"
+tidy_day() {
+  local i
+  for ((i = 13; i >= 1; i--)); do
+    echo "$((100 + i)) $nb.fork.$((20 + i)) $(date -ud "@$((FORK_RELEASE_NOW - (13 - i) * 1800))" +%FT%TZ)"
+  done
+  echo "20 $nb.fork.20 2027-01-01T20:00:00Z"
+  echo "19 $nb.fork.19 2027-01-01T19:00:00Z"
+  for i in 18 17 16 15; do echo "$i $nb.fork.$i 2026-12-$((i + 7))T10:00:00Z"; done
+  echo "14 $nb.fork.14 2026-12-20T10:00:00Z"
+  echo "13 $nb.fork.13 2026-12-20T09:00:00Z"
+  echo "6 $ob.fork.2 2026-12-19T10:00:00Z"
+  echo "5 $ob.fork.1 2026-12-19T09:00:00Z"
+  echo "1 $ob.fork.0 2026-12-18T09:00:00Z"
+}
+left() { jq -r 'map(.id) | sort | join(" ")' "$root/api/releases.json"; }
+# Today: 107 (replaced at 09:30Z) is the oldest one replaced less than 3 hours ago, 106 was replaced at 09:00Z.
+# Then the last build of each of the 7 newest days (to 12-20), and 6, older but the last on its upstream version.
+keep="1 6 14 15 16 17 18 20 107 108 109 110 111 112 113"
+tidy_day | tidy_list
+if run "$root/work" tidy list && [[ ! -e "$root/api/writes" ]] && grep -q "15 stay (0 of them only for the floor, $ob.fork.0), 9 can go (mode: list" "$root/out" \
+  && grep -q "^remove 106 $nb.fork.26 .* -$" "$root/out" && grep -q "^keep 107 .* replaced less than 3 hours ago$" "$root/out" \
+  && grep -q "^keep 6 .* the last on its upstream version$" "$root/out"; then
+  pass "tidy: list names the old builds and removes nothing"
+else fail "tidy: list names the old builds and removes nothing"; fi
+if run "$root/work" tidy delete && [[ "$(left)" == "$keep" && "$(head -n 1 "$root/api/writes")" == "deleted 5" ]]; then
+  pass "tidy: delete keeps the newest, the last 3 hours, each day's last and each upstream version's last, oldest first"
+else fail "tidy: delete keeps the newest, the last 3 hours, each day's last and each upstream version's last, oldest first"; fi
+if run "$root/work" tidy delete && [[ "$(left)" == "$keep" && "$(wc -l < "$root/api/writes")" == 9 ]]; then
+  pass "tidy: a second run finds nothing to do"
+else fail "tidy: a second run finds nothing to do"; fi
+
+# A stop half-way: what is gone stays gone, and the next run ends the same as a whole one.
+tidy_day | tidy_list
+printf '%s\n4\n' "DELETE repos/me/t3code/releases/*" > "$root/api/stop_at"
+if ! run "$root/work" tidy delete && grep -q "::error::Could not remove the release of .* after 4" "$root/out" \
+  && run "$root/work" tidy delete && [[ "$(left)" == "$keep" ]]; then
+  pass "tidy: a stopped run is finished by the next one"
+else fail "tidy: a stopped run is finished by the next one"; fi
+
+# Drafts (a release being made), pre-releases and tags of another form are not its business.
+tidy_day | tidy_list
+jq 'map(if .id == 5 then .draft = true elif .id == 13 then .prerelease = true elif .id == 19 then .tag_name = "tools-v1" else . end)' \
+  "$root/api/releases.json" > "$root/api/r.tmp" && mv "$root/api/r.tmp" "$root/api/releases.json"
+if run "$root/work" tidy delete && [[ "$(left)" == "1 5 6 13 14 15 16 17 18 19 20 107 108 109 110 111 112 113" ]]; then
+  pass "tidy: leaves drafts, pre-releases and other tags alone"
+else fail "tidy: leaves drafts, pre-releases and other tags alone"; fi
+
+# Two releases of one commit: a tag without a release there would turn fork-follow's report red.
+tidy_day | sed -e '1s/$/ same/' -e '/^102 /s/$/ same/' | tidy_list
+if run "$root/work" tidy list && grep -q "^keep 102 .* the commit of the latest$" "$root/out"; then
+  pass "tidy: keeps a build of the latest one's commit"
+else fail "tidy: keeps a build of the latest one's commit"; fi
+
+tidy_day | tidy_list
+echo "$nb.fork.20" > "$root/api/latest"
+if run "$root/work" tidy delete && [[ ! -e "$root/api/writes" ]] && grep -q "::notice::.*nothing was removed" "$root/out"; then
+  pass "tidy: removes nothing while someone has made an older build the latest"
+else fail "tidy: removes nothing while someone has made an older build the latest"; fi
+tidy_day | tidy_list
+expect_refused "tidy: an unknown mode is refused" "not list or delete" "$root/work" tidy yes
+touch "$root/api/fail_list"
+expect_refused "tidy: a failed release listing removes nothing" "Could not list the releases" "$root/work" tidy delete
+[[ ! -e "$root/api/writes" ]] || fail "tidy: nothing written after a failure"
+echo '[]' > "$root/api/releases.json"; rm "$root/api/fail_list"
+if run "$root/work" tidy delete && [[ ! -e "$root/api/writes" ]]; then pass "tidy: an empty list is no error"; else fail "tidy: an empty list is no error"; fi
+
+# The floor: 104. 105 and 106 may go; 101-103, 19, 13 and 5 are what only the floor keeps.
+floored="1 5 6 13 14 15 16 17 18 19 20 101 102 103 104 107 108 109 110 111 112 113"
+tidy_floor "$nb.fork.24"
+tidy_day | tidy_list
+if run "$root/work" tidy delete && [[ "$(left)" == "$floored" ]] && grep -q "^keep 104 .* the floor$" "$root/out" \
+  && grep -q "^keep 103 .* older than the floor$" "$root/out" && grep -q "^remove 105 " "$root/out" \
+  && grep -q "22 stay (7 of them only for the floor" "$root/out"; then
+  pass "tidy: the floor and everything older stay"
+else fail "tidy: the floor and everything older stay"; fi
+tidy_day | tidy_list
+printf '%s\n1\n' "DELETE repos/me/t3code/releases/*" > "$root/api/stop_at"
+if ! run "$root/work" tidy delete && [[ "$(left)" == "${floored/104 /104 106 }" ]] \
+  && run "$root/work" tidy delete && [[ "$(left)" == "$floored" ]] && run "$root/work" tidy delete && [[ "$(left)" == "$floored" ]]; then
+  pass "tidy: after a stop half-way the next runs end at the same floor"
+else fail "tidy: after a stop half-way the next runs end at the same floor"; fi
+
+tidy_day | tidy_list
+tidy_floor ""
+if run "$root/work" tidy delete && [[ ! -e "$root/api/writes" ]] && grep -q "::notice::.*no floor: nothing was removed" "$root/out" \
+  && grep -q "^keep 106 .* no floor is set$" "$root/out" && grep -q ", 0 can go" "$root/out"; then
+  pass "tidy: without a floor nothing goes"
+else fail "tidy: without a floor nothing goes"; fi
+tidy_floor "$nb.fork.99"
+expect_refused "tidy: a floor that is not in the list removes nothing" "is not in the list of releases; nothing was removed" "$root/work" tidy delete
+tidy_floor main
+expect_refused "tidy: a floor that is no release tag removes nothing" "is not a fork release tag; nothing was removed" "$root/work" tidy delete
+echo '{"flor": ' > "$FORK_RELEASE_TIDY_CONFIG"
+expect_refused "tidy: a config that cannot be read removes nothing" "could not read the floor" "$root/work" tidy delete
+rm "$FORK_RELEASE_TIDY_CONFIG"
+expect_refused "tidy: a missing config removes nothing" "could not read the floor" "$root/work" tidy delete
+[[ ! -e "$root/api/writes" ]] || fail "tidy: nothing written without a usable floor"
+unset FORK_RELEASE_NOW FORK_RELEASE_TIDY_CONFIG
 
 # --- remove-drafts -----------------------------------------------------------------------------
 new_upstream
@@ -823,11 +970,16 @@ reset_api
 echo '[{"id":5,"draft":false,"prerelease":false,"tag_name":"v0.1.9-fork.1"},
        {"id":9,"draft":true,"prerelease":false,"tag_name":"v0.1.9-fork.2"}]' > "$root/api/releases.json"
 draft_9 v0.1.9-fork.2
-if run "$root/work" publish 9 v0.1.9-fork.2 0.1.9-fork.2 && grep -qx "patched 9 draft=false make_latest=true" "$root/api/writes" \
+# Direct downloads and updater discovery both read Latest. Stop immediately before
+# the single publication, then retry with the previous version still visible.
+echo "$old" > "$root/api/latest"
+echo "PATCH repos/me/t3code/releases/9" > "$root/api/stop_at"
+if ! run "$root/work" publish 9 "$new" "${new#v}" && [[ "$(cat "$root/api/latest")" == "$old" ]] \
+  && run "$root/work" publish 9 "$new" "${new#v}" && [[ "$(cat "$root/api/latest")" == "$new" ]] \
   && grep -qx "published=true" "$root/out"; then
-  pass "publish: a version above every release is marked latest"
+  pass "publish: a stop leaves both pages on the old version, retry advances both together"
 else
-  fail "publish: a version above every release is marked latest"
+  fail "publish: a stop leaves both pages on the old version, retry advances both together"
 fi
 
 reset_api
@@ -929,11 +1081,48 @@ if ! RELEASE_FILES="$RELEASE_FILES$root/files/*.dmg" new_draft && grep -q "no fi
 else
   fail "draft: a pattern that matches no file fails before anything is written"
 fi
+# fork.97 had both files in the build directory but only published the AppImage.
+echo app > "$root/files/T3-Code-x86_64.AppImage"
+echo deb > "$root/files/extra.deb"
+printf '%s\n' 'files:' '  - url: T3-Code-x86_64.AppImage' '  - url: extra.deb' 'path: T3-Code-x86_64.AppImage' > "$root/files/latest-linux.yml"
+linux_files="$RELEASE_FILES$root/files/*.AppImage
+$root/files/latest-linux.yml"
+if ! RELEASE_FILES="$linux_files" new_draft && grep -q 'unpublished file: extra.deb' "$root/out" && [[ ! -e "$root/api/calls" ]] \
+  && sed -i '/extra.deb/d' "$root/files/latest-linux.yml" && RELEASE_FILES="$linux_files" new_draft; then
+  pass "draft: rejects a feed advertising an unshipped package and accepts the AppImage alone"
+else
+  fail "draft: rejects a feed advertising an unshipped package and accepts the AppImage alone"
+fi
+
 for _ in {1..3000}; do echo "- one of many changes, long enough to pass the limit"; done > "$root/notes.md"
 if new_draft && (($(wc -c < "$root/api/notes") < 125000)) && [[ "$(tail -n 2 "$root/api/notes")" == "- one of many changes, long enough to pass the limit"$'\n'"(The list is cut"* ]]; then
   pass "draft: notes over GitHub's limit are cut at a whole line"
 else
   fail "draft: notes over GitHub's limit are cut at a whole line"
+fi
+
+# A missed tag and a draft above the previous release, then a rebase replaying its change.
+new_upstream
+new_fork v0.1.8
+fork_tag v0.1.8-fork.1
+new_fork v0.1.9
+fork_tag v0.1.9-fork.1
+(cd "$root/work" && git commit -q --allow-empty -m "fix(web): show the account" \
+  && git commit -q --allow-empty -m "perf(ci): cache builds" && git push -q origin main)
+reset_api
+mkdir -p "$root/api/asset" "$root/api/rel"
+echo 100 > "$root/api/next_asset"
+echo '[{"draft":true,"prerelease":false,"tag_name":"v0.1.9-fork.2"},
+       {"draft":false,"prerelease":false,"tag_name":"v0.1.8-fork.1","published_at":"2026-01-01"}]' > "$root/api/releases.json"
+echo "Install" > "$root/notes.md"
+if run "$root/work" draft v0.1.9-fork.3 "$(git -C "$root/work" rev-parse HEAD)" "$root/notes.md" \
+  && grep -Fxq 'Update files — show the account (v0.1.9-fork.3)' "$root/api/title" \
+  && grep -q 'since v0.1.8-fork.1' "$root/api/notes" && ! grep -q 'own change' "$root/api/notes" \
+  && grep -qx -- '- show the account' <<< "$(grep -A2 '^### In the app' "$root/api/notes")" \
+  && grep -qx -- '- cache builds' <<< "$(grep -A4 'Other changes' "$root/api/notes")"; then
+  pass "draft: shows app changes since the last publication across a rebase, missing release and draft"
+else
+  fail "draft: shows app changes since the last publication across a rebase, missing release and draft"
 fi
 
 # --- on-main -----------------------------------------------------------------------------------

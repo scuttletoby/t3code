@@ -1,10 +1,14 @@
 import { sha256 } from "@noble/hashes/sha2";
 
+export * from "./forkPipeProof.ts"; // Fork
+
 export const MACOS_SOCKET_RECLAIM_INTERVAL_MS = 1_000;
 
 export interface DesktopAppControlAddress {
   readonly address: string;
   readonly directory: string | null;
+  /** Fork: where the app keeps the key it proves itself with (forkPipeProof.ts). */
+  readonly stateDir?: string;
 }
 
 function shortHash(value: string): string {
@@ -26,6 +30,7 @@ export function resolveDesktopAppControlAddress(input: {
     return {
       address: `\\\\.\\pipe\\t3code-app-${stateHash}`,
       directory: null,
+      stateDir: input.stateDir, // Fork
     };
   }
 
@@ -39,6 +44,7 @@ export function resolveDesktopAppControlAddress(input: {
   }
   return {
     address: input.joinPath(directory, socketName),
+    stateDir: input.stateDir, // Fork
     directory,
   };
 }

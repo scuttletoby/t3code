@@ -1,0 +1,194 @@
+{
+  "015b51f934e60310": [["lines"], " rader"],
+  "01f9121ad52ab43b": ["Mappen med vakternas begäranden kan inte läsas: ", ["issue"]],
+  "0b9a93d21198711a": "Annat som agenten har provat:",
+  "0cb03483611df67c": [
+    "Tills dess väntar ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "0d26efcabffbdbd7": "Inte publicerat: ärendet kunde inte läsas igen precis före publiceringen.",
+  "0ff17971984a61cf": ["Publicera ", ["count"], " svar"],
+  "13392ea7d64b130b": ["Uppdatera T3 Code på ", ["machine"]],
+  "15b7e31118a2590f": "Granska",
+  "16c952133b1fd8d6": "Godkänt.",
+  "19884893263f6260": "Klart",
+  "1c4cf36e84ec0acd": "Vissa frågor är dolda eftersom deras svar inte kunde kontrolleras.",
+  "1cff88cbf420853d": "1 rad",
+  "1efc61a645ea0350": "Behöver din eftertanke",
+  "1f0eb2e84a18bdcc": "Skäl som angavs i agentens session (ej kontrollerat):",
+  "202cfadb0401fa4e": [
+    "verktyg ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "2295be695ed3f96a": ["Kör det här kommandot på ", ["machine"], "."],
+  "26e0357aa9504bdc": ["Logga in på ", ["provider"], " på ", ["machine"]],
+  "27a2c1602e02eb04": "Beslutet kom inte fram",
+  "2809aeaf6482b9b8": "Ditt svar",
+  "2829882e67967ff5": [
+    "Tråd ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "291c3278cfa3fb79": "1 stoppar arbete nu",
+  "2b7d5234a4f581de": "har väntat i 1 dag",
+  "2e53db20632e7978": "Vakternas begäranden kunde inte läsas (datorn är offline eller kör ett äldre T3).",
+  "311a221cf60bf4d2": ["Godta ", ["count"], " rekommendationer"],
+  "31d9cdd3f3f84140": "Inte sparat. Försök igen.",
+  "32b9a8aee18479fd": "Publicerar …",
+  "39e74f726b08b618": "Kontrollera igen: frågan nämner för många ärenden och filer för att kontrollera alla.",
+  "3d1757e5e1c71f86": ["Bara de ", ["limit"], " senaste öppna ärendena kontrollerades."],
+  "3d9a5f0a58c2fd27": "Öppna dess tråd",
+  "3e74c12894ffde9d": "Tills dess står den tråden still",
+  "408f0e91cab12625": "Begäranden från agentvakter",
+  "4455d983c5e30646": "1 sak väntar på dig",
+  "45db3d4cf1bfa911": "Den här begäran är borta eller för gammal: inget beslutades.",
+  "465605451a7e4c05": "Den här begäran var redan avslutad",
+  "46b74bcce05937c2": "Kontrollera igen: en fil som nämns ändrades efter den här frågan.",
+  "47e42d183b693f86": "Tillåt en gång",
+  "498d057c6253632d": [
+    "I ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "4bfe603b7dcac995": "Anslutningar",
+  "4cb26c09e00b1cc2": "Det här publiceras, men frågan ligger kvar på listan tills du säger när den ska ställas igen.",
+  "4d6c49f0ab3aaf10": ["Godkänn den här enheten på ", ["machine"]],
+  "52d590ff488562ab": ["Allt kunde inte kontrolleras på ", ["machines"], "."],
+  "560a4b6f36799c09": "Publicerar …",
+  "568c188684c6cfc8": "En annan enhet som är inloggad där fungerar också.",
+  "57d10acda9f5499a": "Sökväg för Väntar på dig",
+  "5a236fd01fc685eb": "Godkändes tidigare: det beslutet gäller.",
+  "5a4cbabc65786024": ["Öppna Inställningar → Anslutningar på ", ["machine"], "."],
+  "5de55a5be6721538": "Inte publicerat: den här frågan är redan besvarad.",
+  "5f6bda97ed03d9ec": "Avböjdes tidigare: det beslutet gäller.",
+  "61abca5e4391c937": ["Begärt av ", ["thread"], " på ", ["machine"]],
+  "61b982b601f022d8": "Kontrollera igen: något kan ha ändrats sedan den här frågan.",
+  "63a6e6f43bf1dfcb": "Inget väntar på dig.",
+  "64198194d6366afc": "Inte publicerat: frågan har ändrats. Läs den igen först.",
+  "64ffa2c9e7ecc56e": [["chars"], " tecken"],
+  "670f43c74cdf187e": "Snabbt ja",
+  "6b86a14ded382be0": ["Ditt svar: ", ["answer"]],
+  "6cbed7290b2d66e4": ["Publicerat, men ", ["issue"], " är fortfarande markerat"],
+  "6eb61e677939332e": ["Ge ”", ["label"], "” till ”", ["thread"], "”"],
+  "707009a1bca6163e": "Avböjt.",
+  "7090324eb777743a": "Vissa begäranden kunde inte kontrolleras.",
+  "7092496562839906": ["Godkänn eller avböj en begäran i ”", ["thread"], "”"],
+  "719a3ba7f1191387": [["count"], " saker väntar på dig"],
+  "73a48d391e30f558": ["har väntat i ", ["count"], " min"],
+  "73f70a205799532f": "Visa hela kommandot för att godkänna det",
+  "7466cd815db7c53e": ["Begärt av ", ["thread"]],
+  "753d7c343e466fe5": "Starta sedan om T3 Code där.",
+  "796f4529dfb64795": [["count"], " stoppar arbete nu"],
+  "79c92b2ba4a97703": ["Skickades inte: ", ["problem"]],
+  "7e304ea6a93e7bb1": "Länken kunde inte öppnas.",
+  "7e6db25e3967c57f": "Rekommenderat:",
+  "7eef1022e62df76a": "Anslutningen bröts innan svaret bekräftades. Försök igen: det publiceras aldrig två gånger.",
+  "8029f3a90fe85700": "1 tecken",
+  "837b38731f8140ab": ["Publicerar ”", ["answer"], "” i ärende ", ["issue"], "."],
+  "84fbb4ba156dfa7d": ["Tills dess kör den ", ["version"], ", inte ", ["target"]],
+  "85972148c3889150": "Varje ikryssat svar publiceras i sitt eget ärende.",
+  "890b403d88d95060": "”Klart” sparades inte.",
+  "8e4dc158493046c0": ["Bara de ", ["limit"], " senaste markerade ärendena kontrollerades."],
+  "8e856f3c371df820": ["Tills dess kan den här enheten inte använda ", ["machine"]],
+  "8faf7989495fc401": ["Hoppade över ", ["file"], ": ", ["issue"]],
+  "9c022aaffc7ef778": ["Godta alla ", ["count"], " …"],
+  "9c4f135bdc824c88": [
+    "Tillåt eller avböj en gång: ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "9c97dabd1ebce7be": ["Kontrollera igen: ", ["issue"], " avgjordes efter den här frågan."],
+  "9ef8406d8f45e846": [["count"], " till väntar; besluta om de här först."],
+  "a4aa1d903043dd59": ["Ge ”", ["thread"], "” en parkopplingskod för ”", ["label"], "”"],
+  "a5bf95499c07acf1": "Står still utan det:",
+  "a6aab0204119b0c4": ["Länken upphör om ", ["count"], " dagar"],
+  "a7b237ea07c75137": ["Tills dess körs inget ", ["provider"], "-arbete på ", ["machine"]],
+  "a881f20ee1d07f09": "Markera som klart",
+  "a98104eb15d946e8": ["Svara på frågan i ”", ["thread"], "”"],
+  "ab7d503a405b6c6a": "Stoppa",
+  "abe3fe0f6f3bd800": "Den datorn kunde inte läsa eller spara sin lista med steg.",
+  "b0a27f62c4a3cbe5": "den här starten",
+  "b168d2ff1cdedc15": "Du har inte behörighet att ändra etiketter på det här ärendet.",
+  "ba400c7c3881af91": "en tråd",
+  "bc794d4a156ddcc1": "Inte publicerat: det här ärendet stängdes.",
+  "bce0c83baa62d691": "Godkänn en gång",
+  "bd63fb1f0d02559c": ["Inte beslutat: ", ["issue"]],
+  "be69e9b96d98a7cd": "Inget väntar på dig",
+  "bfebfb3699a475a5": [["threadId"], " (borta eller inte här)"],
+  "c01ed258f3f0c8e9": "Svara",
+  "c36cc7b4aac49143": "Äldre ärenden visas bara om de är markerade för dig.",
+  "c3e5e7a3def85e5d": ["har väntat i ", ["count"], " dagar"],
+  "c8633e162c936f88": "Länken upphör om 1 dag",
+  "cd1294815a0fa89e": ["På ", ["machine"], ": ", ["step"]],
+  "cd1b5a1022a110b7": "Uppdatera det som väntar på dig",
+  "cd2425bb5249b572": "Inte publicerat: du kan inte kommentera det här ärendet härifrån.",
+  "cdeb20524193cd43": "Publicera svar",
+  "d0d91ad3bac47ea6": ["Inte publicerat: ", ["problem"]],
+  "d1004d2626191a03": ["har väntat i ", ["count"], " h"],
+  "d163d61b1116bec0": [
+    "Begärt av ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "d2cc512708205db1": "Vissa svar kunde inte kontrolleras igen. De frågorna använder de senast kända svaren.",
+  "d2ebeef61d64f220": "Markerat som klart",
+  "d2fbf5796a829c67": "Ett steg som bara du kan göra",
+  "d9908a20f8e8a25b": "Publicera 1 svar",
+  "db112f42aa660463": ["Sparades inte: ", ["problem"]],
+  "dc4c5831e5c9ef67": "Äldre frågor kan saknas.",
+  "de1f549c0029e29c": "Godta 1 rekommendation",
+  "e06e58198ac4dab6": "När en agent behöver din hjälp ser du frågan eller nästa steg här.",
+  "e5cc571ce107d418": [
+    "översta tråden ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "e6bfd39be7f79998": ["Tills dess: ", ["until"]],
+  "e8a80fd9582942e0": "Det här publiceras, men frågan ligger kvar på listan eftersom den behöver ett tydligt beslut.",
+  "ebb1cba57dbe26bb": ["Kontrollera igen: ", ["issue"], " stängdes efter den här frågan."],
+  "ef134a2c2ef34880": "ingen (inte en T3 Code-tråd)",
+  "f1340c5d8395e29a": ["Tills dess kan agenter på ", ["host"], " inte arbeta på ", ["linked"]],
+  "f2803f596e17a15a": "Godkänner också de här skripten exakt som de är nu:",
+  "f52533fac1f553de": "Begäran har ändrats sedan den visades: inget beslutades. Läs den igen.",
+  "f716e08d39a8a699": ["Länka ", ["linked"], " till ", ["host"], " igen"],
+  "f99ceabaa532c857": [
+    "Tills dess står ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " still"
+  ],
+  "fb63917ad3d2f504": [
+    "Godkänn eller avböj ett kommando: ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "fbb808f584cf4a24": "Kontrollerar vad som väntar på dig …"
+}

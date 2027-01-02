@@ -150,16 +150,17 @@ describe("answering a task's secret or link card in the parent", () => {
       .toHaveTextContent("link-card env-a p-1 local");
   });
 
-  it("a task on a machine this app is not connected to keeps the text and holds no card", async () => {
+  it("a disconnected machine has no secret banner or card until it reconnects", async () => {
     state.mirror = mirrorOf(secret);
     state.connected = ["env-a"];
     state.childItems = [visible({ id: "s-1", type: "secret_request", secretStatus: "pending" })];
     state.childRefs = [];
     await using screen = await render(<Banners />, { router: false });
-    await expect.element(screen.getByText(TITLE)).toBeVisible();
-    expect(screen.container.querySelector("[data-testid=secret-card]")).toBeNull();
-    // The task's thread on that machine is not read either.
+    expect(screen.getByText(TITLE).elements()).toHaveLength(0);
     expect(state.childRefs).toEqual([]);
+    state.connected = ["env-a", "env-b"];
+    await screen.rerender(<Banners />);
+    await expect.element(screen.getByTestId("secret-card")).toBeVisible();
   });
 
   it("a card not in the task's thread as loaded shows the banner alone", async () => {

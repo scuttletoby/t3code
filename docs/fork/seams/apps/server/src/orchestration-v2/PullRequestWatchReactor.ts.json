@@ -1,5 +1,5 @@
 {
-  "why": "#2880: Keep independent watch changes with each PR section for both single and batched reads. #2880: Skip marked bot reports here, because a migration imports pullRequestWatch.ts and the release refuses fork lines in it.",
+  "why": "#2880: Keep independent watch changes with each PR section for both single and batched reads. #2880: Skip marked bot reports here, because a migration imports pullRequestWatch.ts and the release refuses fork lines in it. #3161: A bot saving the same comment again wakes nobody, once a detail read after the comments confirms nothing else changed.",
   "added": [
     "import { watchSection } from \"../fork/busyNotices.ts\";",
     "readonly sections?: ReadonlyArray<ReturnType<typeof watchSection>>;",
@@ -7,6 +7,10 @@
     "sections: [watchSection(target.link, detail, report)],",
     "import { passingReports } from \"../fork/reportOnly.ts\"; // Fork: marked bot reports wake nobody",
     "const evaluatePassingReports = passingReports(evaluatePullRequestWatch);",
-    "const evaluatePullRequestWatch = evaluatePassingReports; // Fork: upstream's call stays as is"
+    "import { confirmRepeatedSaves } from \"../fork/repeatedSaves.ts\"; // Fork: nor does the same save again",
+    "const read = { reference, targets, detail, remarks, now }; // Fork: one pass's facts",
+    "const confirmed = yield* confirmRepeatedSaves(evaluatePassingReports, pullRequests, read);",
+    "if (confirmed.outdated) lastReads.delete(group.key); // Fork: the next pass reads it all again",
+    "const evaluatePullRequestWatch = confirmed.evaluate; // Fork: upstream's call stays as is"
   ]
 }
