@@ -34,6 +34,8 @@ and **after** checks NEW before OLD is wiped. Every step can be run again.
 1. Write NEW's machine file (`/etc/fork-kit/machine.json`, see [common](../../fork-kit/common/README.md#the-machine-file))
    by hand from OLD's, and change each fact that differs on NEW (users, folders, disks, roles). Include the
    `"alert"` section.
+   After step 2, compare it with a copy of OLD's file: `agent-guards compare OLD-FILE` on NEW (read only). Before the
+   switch, decide every rule it lists as missing here (`true` or `false`), until it exits 0.
 2. Install each kit with the bootstrap from the release that OLD runs, then run each one's `self-check`.
 3. Run `update-policy test-alert` (as root) and check that the alert arrived. NEW's baseline check must not say
    `no alert channel`.

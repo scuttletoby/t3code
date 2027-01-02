@@ -258,6 +258,17 @@ class Install(fx.FakeHost):
         self.assertEqual(code, 0, err)
         self.assertIsNone(self.drop_in())
 
+    def test_a_job_rule_that_is_on_where_heavy_runs_no_jobs_is_refused_before_anything_is_written(self):
+        """#3444: the sentence names the rule and what to do; off, it installs."""
+        self.addCleanup(setattr, self.mod.jobrules, 'runs_jobs', self.mod.jobrules.runs_jobs)
+        self.mod.jobrules.runs_jobs = lambda *a, **k: (False, 'heavy jobs need Linux with systemd')
+        self.put_json(MACHINE, {'version': 1, 'agent-guards': {'ruleGuard': {'testJobs': True}}})
+        code, _out, err = self.install('--settings')
+        self.assertIn('ruleGuard.testJobs cannot be on here', f'{code}{err}')
+        self.assertIsNone(self.drop_in())
+        self.put_json(MACHINE, {'version': 1, 'agent-guards': {'ruleGuard': {'testJobs': False}}})
+        self.assertEqual(self.install('--settings')[0], 0)
+
     def test_harness_env_runs_again_and_changes_nothing(self):
         self.machine([{'name': 'API_TIMEOUT_MS', 'value': '240000'}])
         self.put_json(MANAGED, {'env': {'DISABLE_AUTOUPDATER': '0'}})

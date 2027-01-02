@@ -176,7 +176,8 @@ class FakeEnv:
 class Base(unittest.TestCase):
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix='align-test-')
+        # the real path: on macOS $TMPDIR is below /var, a link, and machine_file refuses a file reached through a link
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='align-test-'))
         self.env = FakeEnv()
         self.cfg = align.parse({'source': SRC, 'stateDir': os.path.join(self.tmp, 'state'),
                                 'repos': [{'repo': APP}], 'libexec': os.path.join(self.tmp, 'libexec'),
@@ -1014,6 +1015,14 @@ class Config(unittest.TestCase):
                 with self.assertRaises(align.MachineFileError) as e:
                     align.parse(bad, 'test')
                 self.assertIn(text, str(e.exception))
+
+    def test_windows_is_refused_in_plain_words(self):
+        as_windows = ('import os, runpy, sys; os.name = "nt"; sys.argv = sys.argv[1:]; '
+                      'runpy.run_path(sys.argv[0], run_name="__main__")')
+        r = subprocess.run([sys.executable, '-I', '-B', '-c', as_windows, os.path.join(KIT, 'bin', 'fork-align'), 'tick'],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (1, ''))
+        self.assertRegex(r.stderr, r'\Afork-align: it does not run on Windows yet\. Nothing was changed\. .*\n\Z')
 
 
 if __name__ == '__main__':

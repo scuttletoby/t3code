@@ -1,0 +1,5 @@
+- Change: `agent-guards self-check` names a job rule (`testJobs`, `typecheckJobs`, `renderJobs`) the machine file leaves out, and a machine whose `heavy` runs no jobs refuses such a rule without blocking tests. `agent-guards compare FILE` lists the rules two machine files do not share.
+- Why: A rule was lost in a move to another machine and nothing said so for weeks; a Mac's `heavy` only answers facts, so the rule would have refused every test there.
+- Setting: none
+- Default: always
+- PR: [#3444](https://github.com/scuttletoby/t3code/issues/3444)

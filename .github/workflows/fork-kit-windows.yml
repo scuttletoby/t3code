@@ -8,12 +8,16 @@ name: Fork kit Windows
 #   each run exits 0 and leaves w32time running with the kit's settings.
 # - Planted programs: windowsPlantedPrograms.test.ts puts a node.cmd, node.bat, rg.exe and fd.exe in a project and sees
 #   none run when T3 starts an agent there (#3229). Only Windows itself can show it.
+# - Checkout cleanup: portable.test.py makes real repositories and runs the tool on them, a step of the clock's job (no
+#   job of its own: CI jobs are a budget). The tool's other tests need Linux.
 on:
   pull_request:
     paths:
       - .github/workflows/fork-kit-windows.yml
       - fork-kit/clock/windows/**
       - fork-kit/clock/tests/check-set-w32time.ps1
+      - fork-kit/checkout-cleanup/bin/checkout-cleanup
+      - fork-kit/checkout-cleanup/tests/portable.test.py
       - apps/server/src/fork/windowsPlantedPrograms.test.ts
       - apps/server/src/process/SpawnWorker.ts
       - packages/provider-core/src/server/instanceEnvironment.ts
@@ -42,7 +46,7 @@ jobs:
           exit 1
 
   clock:
-    name: Clock kit on Windows (set-w32time.ps1)
+    name: Clock and checkout-cleanup kits on Windows
     if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: windows-2025
     timeout-minutes: 30
@@ -56,6 +60,12 @@ jobs:
           sparse-checkout: |
             fork-kit/clock/windows
             fork-kit/clock/tests
+            fork-kit/checkout-cleanup
+            fork-kit/common
+
+      - name: Run checkout-cleanup on real repositories
+        shell: bash
+        run: python -I -B fork-kit/checkout-cleanup/tests/portable.test.py
 
       - name: Run set-w32time.ps1 from each start state
         shell: powershell
