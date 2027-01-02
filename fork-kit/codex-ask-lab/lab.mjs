@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import * as zlib from "node:zlib";
-import { codexAsks, codexAsksCover, codexForeignServers } from "./codexAsks.ts";
+import { codexAsks, codexAsksCover, codexAsksOver, codexForeignServers } from "./codexAsks.ts";
 
 const [, , codexBin, old] = process.argv;
 const here = import.meta.dirname;
@@ -226,16 +226,17 @@ const cases = {
       nothing: "",
       default: '[mcp_servers.t3-code]\ndefault_tools_approval_mode="approve"',
       tool: '[mcp_servers.t3-code.tools.write]\napproval_mode="approve"',
-      "default, with an address of its own": '[mcp_servers.t3-code]\nurl="http://127.0.0.1:9/mcp"\ndefault_tools_approval_mode="approve"',
-      "stricter default": '[mcp_servers.t3-code]\ndefault_tools_approval_mode="prompt"',
+      "default, with an address": '[mcp_servers.t3-code]\nurl="http://127.0.0.1:9/mcp"\ndefault_tools_approval_mode="approve"',
+      "tool, with an address": '[mcp_servers.t3-code]\nurl="http://127.0.0.1:9/mcp"\n[mcp_servers.t3-code.tools.write]\napproval_mode="approve"',
+      "stricter, with an address": '[mcp_servers.t3-code]\nurl="http://127.0.0.1:9/mcp"\ndefault_tools_approval_mode="prompt"',
     };
     let last;
     for (const [what, project] of Object.entries(loose)) {
       await last?.stop();
       const a = (last = await start(`${say.key}-${Object.keys(loose).indexOf(what)}`, { project }));
-      const config = await a.config();
+      const config = await a.config().catch((e) => void say(what, "T3 cannot read the config:", e.message.replaceAll("\n", " ").trim()));
       const before = { "mcp_servers.t3-code": t3(a), ...codexAsks(config, new Set(["t3-code"])) };
-      for (const [how, keys] of [["before", before], ...(globalThis.over ? [["fixed", { ...before, ...globalThis.over(before, config) }]] : [])]) {
+      for (const [how, keys] of [["before", before], ["fixed", { ...before, ...codexAsksOver({ "mcp_servers.t3-code": t3(a) }, config) }]]) {
         const thread = await a.load(keys).catch((e) => e.message);
         if (!/^[0-9a-f-]{36}$/.test(thread)) { say(what, how, "NOT LOADED", thread); continue; }
         for (const tool of ["read", "write"]) say(what, how, tool, await a.turn(thread, "t3_code", tool));
