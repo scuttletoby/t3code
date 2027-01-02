@@ -43,14 +43,15 @@ jobs:
           exit 1
 
   part:
-    name: ${{ matrix.run }} (${{ matrix.os }})
+    name: ${{ matrix.run }} (ubuntu-${{ matrix.ubuntu }})
     if: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name == github.repository }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-${{ matrix.ubuntu }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
+        # Only the version: actionlint 1.7.12 does not know the runner ubuntu-26.04 yet.
+        ubuntu: [22.04, 24.04, 26.04]
         run: [doors, life way cuts, life states cost, race -- watch, wall -- refuse]
     steps:
       - name: Checkout
