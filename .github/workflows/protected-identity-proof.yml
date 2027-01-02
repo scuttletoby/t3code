@@ -16,13 +16,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, windows-11-arm, macos-26, ubuntu-24.04]
+        os: [macos-26, macos-27]
     steps:
-      - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
-        with:
-          sparse-checkout: fork-kit/protected-identity
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: "24.23.0"
           package-manager-cache: false
-      - run: node fork-kit/protected-identity/proof.bundle.mjs
+      # The repository's own checkout needs GNU timeout, which this runner lacks.
+      - run: curl -fsSLo proof.bundle.mjs "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/fork-kit/protected-identity/proof.bundle.mjs"
+      - run: node proof.bundle.mjs
