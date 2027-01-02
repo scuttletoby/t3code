@@ -1,0 +1,124 @@
+"""A whole other Linux in a virtual machine on the hosted runner: the same proofs, real restarts and real power cuts."""
+import json, os, signal, subprocess, sys, time
+HERE = os.path.dirname(os.path.abspath(__file__)); url, parts = sys.argv[1], sys.argv[2].split(",")
+os.makedirs("/mnt/vm", exist_ok=True); os.chdir("/mnt/vm")
+run = lambda cmd, t=900: subprocess.run(cmd, shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=t)
+def must(cmd):
+    r = run(cmd)
+    if r.returncode:
+        raise SystemExit("LAB BROKE: %s\n%s" % (cmd, r.stdout.decode()[-800:]))
+must("curl -fsSL --retry 3 -o base.img '%s' && qemu-img create -q -f qcow2 -b base.img -F qcow2 disk.img 24G && ssh-keygen -q -t ed25519 -N '' -f key" % url)
+open("user-data", "w").write("""#cloud-config
+disable_root: false
+ssh_pwauth: false
+users:
+  - name: root
+    lock_passwd: false
+    ssh_authorized_keys: ["%s"]
+bootcmd:
+  - sed -i 's/^root:!*:/root:*:/' /etc/shadow
+""" % open("key.pub").read().strip())
+open("meta-data", "w").write("instance-id: lab\nlocal-hostname: lab\n")
+must("genisoimage -quiet -output seed.iso -volid cidata -joliet -rock user-data meta-data")
+vm = None
+
+
+def boot():
+    global vm
+    vm = subprocess.Popen("exec qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 6144 -display none -serial file:serial.log -drive file=disk.img,if=virtio -drive file=seed.iso,media=cdrom -netdev user,id=n,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=n", shell=True, stdin=subprocess.DEVNULL)
+    return up()
+
+
+def up():
+    began = time.time()
+    while time.time() - began < 240:
+        if vin("true", 10)[0] == 0:
+            return time.time() - began
+        time.sleep(1)
+    print(open("serial.log", errors="replace").read()[-3000:]); raise SystemExit("LAB BROKE: the virtual machine does not answer")
+
+
+SSH = "-i key -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+def vin(cmd, t=900, show=False):
+    p = ["ssh"] + SSH.split() + ["-p", "2222", "root@127.0.0.1", cmd]
+    try:
+        r = subprocess.run(p, stdin=subprocess.DEVNULL, stdout=None if show else subprocess.PIPE, stderr=subprocess.STDOUT, timeout=t)
+    except subprocess.TimeoutExpired:
+        return 255, "time is up"
+    return r.returncode, "" if show else r.stdout.decode("utf-8", "replace").strip()
+
+
+def power_cut():
+    vm.send_signal(signal.SIGKILL); vm.wait()
+
+
+print("## first start took %d s" % boot(), flush=True); vin("cloud-init status --wait", 200)
+must("scp -q -r %s -P 2222 %s root@127.0.0.1:/root/lab" % (SSH, HERE))
+vin("sh -c 'command -v bash && bash /root/lab/pkgs.sh || touch /etc/t3-lab-disposable'", 600)
+PY = vin("command -v python3 || ls /usr/libexec/platform-python")[1].split("\n")[-1]
+G = PY + " /usr/local/lib/t3code/guard.py "
+failed = []
+if "refuse" in parts:
+    print(vin(". /etc/os-release; echo $PRETTY_NAME; (systemctl --version || ps -o comm= -p 1 || cat /proc/1/comm) 2>/dev/null | head -1")[1])
+    before = vin("cat /etc/passwd; ls /etc /var/lib")[1]
+    code, out = vin("mkdir -p /usr/local/lib/t3code /home/p/x && cp /root/lab/guard.py /usr/local/lib/t3code/ && (adduser -D p || useradd p) 2>/dev/null; chown -R p /home/p; cat /etc/passwd > /tmp/b; %s setup --person p /home/p/x; echo; cmp /etc/passwd /tmp/b && ls -d /etc/t3code /var/lib/t3code-free 2>&1" % G)
+    print(out); sys.exit(0 if '"ok": false' in out and "t3free" not in vin("cat /etc/passwd")[1] else 1)
+for part in parts:
+    if part == "boot":
+        continue
+    print("# %s" % part, flush=True)
+    if vin("cd /root/lab && %s -u %s.py" % (PY, part), 1500, show=True)[0]:
+        failed.append(part)
+    vin(G + "undo"); vin("umount /srv/*; rm -rf /srv/many /srv/open/many; systemctl daemon-reload"); vin("sync; reboot", 20); time.sleep(8); up()
+if "boot" in parts:
+    print("# boot\n| what | as wanted | answer |\n| --- | --- | --- |", flush=True)
+    def rightly(title, ok, detail):
+        print("| %s | %s | %s |" % (title, "yes" if ok else "**NO**", str(detail).replace("\n", " ")[-260:]), flush=True)
+        if not ok:
+            failed.append(title)
+    lab = PY + " -c \"import sys;sys.path.insert(0,'/root/lab');import lab;%s\""
+    SETUP = "setup --person lab-person /home/lab-person/work/Quiet-Otter /srv/games/Quiet-Otter"
+    vin(lab % "lab.person()")
+    # Lab only: ask systemd to start Free time at every start, so a start without a good test would show.
+    ask = "mkdir -p /etc/systemd/system/multi-user.target.wants && ln -sf ../t3code-free.service /etc/systemd/system/multi-user.target.wants/ && systemctl daemon-reload"
+    state = "cat /proc/sys/kernel/random/boot_id | cut -c1-8; systemctl is-active t3code-free; test -e /var/lib/t3code-free/was-here && echo AGENTS-RAN"
+    for step in ("policy", "account", "units", "rights-half", "checked", "done"):
+        vin("rm -f /run/lab-held; (LAB_HOLD=%s setsid nohup %s %s >/root/hold.log 2>&1 &)" % (step, G, SETUP))
+        for _ in range(120):
+            if vin("test -e /run/lab-held")[0] == 0:
+                break
+            time.sleep(0.5)
+        else:
+            rightly("reached " + step, False, vin("cat /root/hold.log")[1]); continue
+        if step in ("units", "rights-half", "checked", "done"):
+            vin("printf 'touch $HOME/was-here; sleep 9999' > /var/lib/t3code-free/start; chown t3free /var/lib/t3code-free/start; %s; sync -f /etc" % ask if step != "done" else "true")
+        power_cut(); boot(); time.sleep(3)
+        s, c = vin(state)[1], json.loads(vin(G + "check")[1].split("\n")[-1])
+        if step == "done":
+            rightly("power cut right after setup said it is done", c["ok"], c)
+        else:
+            rightly("power cut in setup at '%s': not called protected, nothing ran" % step, not c["ok"] and "AGENTS-RAN" not in s and "\nactive" not in s, [s, c["why"][:2]])
+            vin("rm -f /etc/systemd/system/multi-user.target.wants/t3code-free.service")
+            r = json.loads(vin(G + SETUP)[1].split("\n")[-1]); rightly("  run again after the start", r["ok"], r)
+            vin(G + "undo")
+    vin("printf 'touch $HOME/was-here; sleep 9999' > /var/lib/t3code-free/start; chown t3free /var/lib/t3code-free/start; rm -f /var/lib/t3code-free/was-here; " + ask + "; sync; reboot", 20); time.sleep(8); up(); time.sleep(4)
+    who = vin("loginctl list-sessions --no-legend | grep -c lab-person; ls /run/user")[1]
+    s = vin(state)[1]; rightly("restart, nobody signed in: system unit starts after a good test", "\nactive" in s and "AGENTS-RAN" in s, [s, "sessions of the person: " + who.split("\n")[0]])
+    vin("rm /etc/systemd/system/multi-user.target.wants/t3code-free.service; chmod 755 /srv/games/Quiet-Otter; rm /var/lib/t3code-free/was-here; " + ask + "; sync; reboot", 20); time.sleep(8); up(); time.sleep(4)
+    s = vin(state)[1]; rightly("restart after the rights were opened: does not start", "\nactive" not in s and "AGENTS-RAN" not in s, s)
+    vin(G + "repair; rm /etc/systemd/system/multi-user.target.wants/t3code-free.service; systemctl daemon-reload")
+    vin("loginctl enable-linger lab-person; d=/home/lab-person/.config/systemd/user; mkdir -p $d/default.target.wants; printf '[Service]\\nType=oneshot\\nExecStart=%s /srv/ask.py start\n' > $d/work.service; ln -sf ../work.service $d/default.target.wants/; chown -R lab-person /home/lab-person/.config; sync; reboot" % PY, 20); time.sleep(8); up(); time.sleep(6)
+    s = vin(state)[1]; rightly("restart, nobody signed in: the person's own user service with linger starts it over the socket", "\nactive" in s, [s, vin("journalctl _UID=$(id -u lab-person) -n 4 --no-pager -o cat")[1]])
+    user = vin("printf '[Service]\\nUser=t3free\\nExecStart=/bin/true\\n' > /home/lab-person/.config/systemd/user/other.service; setpriv --reuid lab-person --regid lab-person --init-groups env XDG_RUNTIME_DIR=/run/user/$(id -u lab-person) sh -c 'systemctl --user daemon-reload; systemctl --user start other; systemctl --user show other -p ExecMainStatus -p Result'")[1]
+    rightly("a user service of the person cannot run as the second account", "Result=success" not in user, user)
+    for step in ("undo-record", "undo-rights", "undo-account"):
+        vin("rm -f /run/lab-held; (LAB_HOLD=%s setsid nohup %s undo >/root/hold.log 2>&1 &)" % (step, G))
+        for _ in range(60):
+            if vin("test -e /run/lab-held")[0] == 0:
+                break
+            time.sleep(0.5)
+        power_cut(); boot(); c = json.loads(vin(G + "check")[1].split("\n")[-1]); r = json.loads(vin(G + "undo")[1].split("\n")[-1])
+        rightly("power cut in undo at '%s': not called protected, run again" % step, not c["ok"] and r["ok"] and vin("ls -d /etc/t3code /var/lib/t3code-* /etc/systemd/system/t3code*; id t3free")[1].count("No such file") >= 2, [c["why"][:1], r])
+        vin(G + SETUP)
+power_cut()
+print("## not as wanted: %s" % failed); sys.exit(1 if failed else 0)

@@ -1,0 +1,8 @@
+[
+ {"name":"doors ubuntu-24.04","os":"ubuntu-24.04","run":"host doors"},
+ {"name":"life ubuntu-24.04","os":"ubuntu-24.04","run":"host life"},
+ {"name":"work ubuntu-24.04","os":"ubuntu-24.04","run":"host work agents"},
+ {"name":"groups ubuntu-24.04","os":"ubuntu-24.04","run":"host groups"},
+ {"name":"vm debian-13","os":"ubuntu-24.04","run":"vm https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2 doors,life,work,boot"},
+ {"name":"wsl","os":"windows-2025","run":"wsl"}
+]

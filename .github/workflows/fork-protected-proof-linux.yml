@@ -1,0 +1,45 @@
+name: Fork protected proof Linux
+
+# Research for #3229. This branch is never merged: evidence runs on disposable hosted runners only, with made-up files and sign-ins.
+on:
+  push:
+    branches: [research/protected-proof-linux-3229]
+
+permissions: {}
+
+jobs:
+  parts:
+    if: ${{ github.repository_id == '1455037189' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      parts: ${{ steps.read.outputs.parts }}
+    steps:
+      - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: fork-kit/protected-proof-linux
+      - id: read
+        run: echo "parts=$(jq -c . fork-kit/protected-proof-linux/parts.json)" >> "$GITHUB_OUTPUT"
+  proof:
+    needs: parts
+    name: ${{ matrix.part.name }}
+    runs-on: ${{ matrix.part.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        part: ${{ fromJSON(needs.parts.outputs.parts) }}
+    steps:
+      - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: fork-kit/protected-proof-linux
+      - if: runner.os == 'Linux'
+        env:
+          RUN: ${{ matrix.part.run }}
+        run: |
+          read -r -a words <<<"$RUN"
+          bash fork-kit/protected-proof-linux/run.sh "${words[@]}"
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./fork-kit/protected-proof-linux/wsl.ps1
