@@ -1560,6 +1560,10 @@ The setting is read at every check, so the way back is `reserve` (or `shadow`): 
 the kit's answer (`agentGrowth` in `heavy facts`) within about a minute, and never starts what the kit refuses. The
 slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
 
+- **What is held back** (#3427): `memory.owedParts` in `heavy facts` splits `owedMb`: `agentsMb` (of which
+  `unreadAgentsMb` for agents not read yet), `newAgents` (how many are younger than 10 minutes), `jobsMb` and the 8
+  largest `jobs` (`kind`, `mb`, `useMb`). `availableMb` = `marginMb` + `agentsMb` + `jobsMb` + `holdMb` + free; it is null
+  when the machine could not be read. `t3-capacity --long` prints the same as `held back: ...`.
 - **Zero shared growth.** `heavy.capacity.zeroAgentGrowth` defaults to false. Literal `true` replaces the measured
   curve with `[{"agents":1,"mb":0}]`, even with no history. Only `mode: "real"` decides by it. Shadow compares
   it and reserve ignores it. The job limit and this setting are independent. Unread agents still owe their
@@ -1586,6 +1590,14 @@ slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
   reach, or no such container: the whole amount stays held. The label must not be heavy's own (`heavy docker-label`):
   heavy removes those containers when the command ends. Ask `heavy --help` for `--containers` first where an older
   kit may be installed: it refuses the option.
+  **What such a hold books** (#3427): `--mb` until five of its last 20 starts ended with exit 0, then the most the
+  containers of any of those 20 needed (their use, and the kernel's `memory.peak` for a spike between two looks) x 1.15
+  rounded up to 128 MB, at least half of `--mb` (`learnedBounds.minPercent`) and raised at most to the budget less
+  `vmReserveMb`. heavy says so when it starts. The label and `--mb` name the history (`hold:...` in `peaks.json`), so
+  another size or label learns anew. A start that stopped half-way used too little and can still exit 0: the other
+  starts and the floor cover it. Without Docker, containers, or a readable history it stays at `--mb`.
+  The capacity rule adds 512 MB to every server kind (`job-server`'s `startMb`, for what a server uses beside its
+  declared size), so a hold of 8588 MB asks for 9100.
   At age A the job can still reach the highest peak (`needMb`) of the runs whose peak came after A (`peakAtS` where a
   row has it, else the run's whole length, since a peak never comes after the end), x 1.15 rounded up to 128 MB as
   every learned charge, less what it uses now. With 1 to 4 successful runs, the job holds its whole charge for
@@ -1606,9 +1618,9 @@ slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
   machine has run that many agents for 2 hours.
 - **While agents start** (`byStarting` in the answer and in the kept file, #2523): the p99 of the same growth over the
   readings of the last 7 days with at least that many agents younger than 10 minutes, for each number with 2 hours of
-  such readings. New agents then share the one amount, which is at least that much. New agents beyond the highest
-  measured number, and those not read yet, owe their whole cost less their use, as all new ones do before there is a
-  measurement. Lines of a kit before `starting` take the number from the runs still on file (`ranS`); a run no longer
+  such readings. New agents then share the one amount, which is at least that much. With more new
+  agents than the highest measured number it is that number's amount in proportion, never above what the further ones
+  owe whole (#3427). Those not read yet owe their whole cost, as all new ones do before there is a measurement. Lines of a kit before `starting` take the number from the runs still on file (`ranS`); a run no longer
   there makes it too low, which only raises the amount of fewer. So an update counts at once. Linux only, like the
   recorder: on macOS and Windows nothing is measured and new agents owe their whole cost.
 - **No amount, so today's rule:** less than a day of readings with agents in them, a recorder that sees no agents

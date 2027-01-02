@@ -3547,9 +3547,9 @@ describe("SlotGate enforce mode", () => {
           });
         assert.deepStrictEqual(yield* owed(0), [2 * (1664 - 150), 500]);
         assert.deepStrictEqual(yield* owed(AGENT_SETTLE_MS), [500, 500]);
-        // The kit measured all agents while that many started; measured for one, the other owes in full.
+        // The kit measured all agents while that many started; measured for one, two owe it in proportion.
         assert.deepStrictEqual(yield* owed(0, [{ agents: 2, mb: 900 }]), [900, 500]);
-        assert.deepStrictEqual(yield* owed(0, [{ agents: 1, mb: 900 }]), [900 + 1514, 500]);
+        assert.deepStrictEqual(yield* owed(0, [{ agents: 1, mb: 900 }]), [1800, 500]);
       }),
     );
 
