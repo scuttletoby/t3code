@@ -1,5 +1,6 @@
 import type { OrchestrationV2DomainEvent, ThreadPullRequestLink } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Latch from "effect/Latch";
@@ -130,18 +131,23 @@ export const layer = Layer.effectDiscard(
         );
       }
       if (!batch.length) return;
-      if (!path.isAbsolute(program)) {
+      const started = yield* resolveSpawnCommand(program, [...prefix, "event", ...batch]);
+      const refusal = !path.isAbsolute(program)
+        ? "must start with the full path of a program"
+        : started.shell
+          ? "names a .cmd or .bat file, which Windows runs only through a shell; name the program it starts"
+          : null;
+      if (refusal !== null) {
         if (!warned) {
-          yield* Effect.logWarning(
-            "checkout-cleanup not run: checkoutCleanupCommand must start with the full path of a program",
-          );
+          yield* Effect.logWarning(`checkout-cleanup not run: checkoutCleanupCommand ${refusal}`);
         }
         warned = true;
         return;
       }
-      const child = ChildProcess.make(program, [...prefix, "event", ...batch], {
+      const child = ChildProcess.make(started.command, started.args, {
         cwd: stateDir,
         shell: false,
+        windowsHide: true,
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",

@@ -5,7 +5,11 @@ Default: `[]`, which leaves the machine as upstream's. Decided in [#3016](https:
 A program and its fixed arguments that T3 runs, without a shell, when a thread, a delegated task or a linked pull
 request ends. T3 appends `event` and what ended. The
 [checkout-cleanup kit](../../../fork-kit/checkout-cleanup/README.md#events-from-t3-code) is such a program: it removes
-the checkouts nobody needs any more. The program must be a full path.
+the checkouts nobody needs any more.
+
+The program must be a full path, on Windows to an `.exe` (or a `.js` file, which T3 starts with Node): Windows runs a
+`.cmd` or `.bat` file only through a shell, so T3 refuses one and says so in the server's log. Write each `\` of a
+Windows path twice in the file, as in `"C:\\Python313\\python.exe"`.
 
 Settings file only, in `settings.json`:
 
