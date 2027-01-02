@@ -9,10 +9,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
   ChatImageAttachment,
-  CommandId,
   EnvironmentId,
   MessageId,
-  OrchestratorMcpFailure,
+  type OrchestratorMcpThreadSendInput,
   ProviderInstanceId,
   RunId,
   ThreadId,
@@ -128,19 +127,20 @@ const harness = (options: Options = {}) => {
         }),
     }),
     Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
-      sendToThread: (_scope, input, refused) =>
-        Effect.suspend(() => {
-          // No holder here: the send gives the gate's refusal back.
-          if (refused !== undefined) return Effect.fail(refused);
-          sent.push(input.threadId as ThreadId);
-          return Effect.succeed({
-            threadId: input.threadId,
-            messageId: `message:${input.threadId}`,
-            runId: `run:${input.threadId}`,
-            status: "running",
-            delivery: "started",
-          } as never);
-        }),
+      sendToThread: Effect.fn("test.sendToThread")(function* (scope, input) {
+        const thread = { title: "Receiver", worktreePath: null };
+        const messageId = MessageId.make(`message:${input.threadId}`);
+        // No holder here: a refused send gives the gate's refusal back.
+        yield* HeldMessages.holdRefused(scope, input, thread, "key", messageId);
+        sent.push(input.threadId);
+        return {
+          threadId: input.threadId,
+          messageId,
+          runId: RunId.make(`run:${input.threadId}`),
+          status: "running",
+          delivery: "started",
+        } as const;
+      }),
     }),
     Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
     Layer.mock(PeerForwarding.PeerForwarding)({}),
@@ -415,16 +415,19 @@ describe("an outside client's message that finds no free slot is held and sent b
     issuedAt: 0,
     capabilities: new Set(["orchestration" as const]),
   } as McpInvocationContext.McpInvocationScope;
-  const refused = new OrchestratorMcpFailure({ code: "slots_full", message: "full" });
 
   /** One server over `world`: `boot` starts it on the same state folder; its scope's end stops it. */
   const servers = Effect.gen(function* () {
     const world = slotWorld([BUSY]);
     const sent: Array<string> = [];
+    /** Messages T3 has a receipt for from before. */
+    const accepted = new Set<string>();
     const layerBase = Layer.mergeAll(
       ServerSettings.layerTest(ONE_SLOT),
       Layer.mock(ThreadManagement.ThreadManagementService)({
         getThreadShell: (id) => Effect.succeed(liveThreadShell(id, { activeRunId: null })),
+        hasAcceptedReceipt: (commandId) =>
+          Effect.sync(() => [...accepted].some((name) => commandId.endsWith(`:${name}`))),
         dispatch: (command) =>
           Effect.sync(() => {
             // As T3's receipts: a command id is sent once.
@@ -451,21 +454,31 @@ describe("an outside client's message that finds no free slot is held and sent b
           Layer.provideMerge(Layer.succeedContext(base)),
         ),
       );
+      /** `t3_thread_send` as its handler runs it; the service's own checks are only the thread. */
       const hold = (
         name: string,
-        more: Partial<Parameters<typeof HeldMessages.holdSend>[0]["input"]> = {},
-        about: Partial<Parameters<typeof HeldMessages.holdSend>[0]> = {},
+        more: Partial<OrchestratorMcpThreadSendInput> = {},
+        scope: McpInvocationContext.McpInvocationScope = OUTSIDE,
+        worktreePath: string | null = null,
       ) =>
-        HeldMessages.holdSend({
-          scope: OUTSIDE,
-          input: { threadId: TARGET, message: name, ...more },
-          thread: { worktreePath: null },
-          commandId: CommandId.make(`command:${more.clientRequestId ?? name}`),
-          messageId: MessageId.make(`message:${more.clientRequestId ?? name}`),
-          alreadySent: Effect.succeed(false),
-          refused,
-          ...about,
-        }).pipe(
+        HeldMessages.sendRefused(
+          scope,
+          { threadId: TARGET, message: name, ...more },
+          Effect.fn("test.sendToThread")(function* (sender, input) {
+            const key = more.clientRequestId ?? name;
+            const messageId = MessageId.make(`message:${key}`);
+            const thread = { title: "Receiver", worktreePath };
+            yield* HeldMessages.holdRefused(sender, input, thread, key, messageId);
+            return {
+              threadId: TARGET,
+              messageId,
+              runId: RunId.make("run:sent"),
+              status: "running" as const,
+              delivery: "started" as const,
+            };
+          }),
+        ).pipe(
+          Effect.map((answer) => answer?.delivery ?? "slot"),
           Effect.catch((failure) => Effect.succeed(failure.code)),
           Effect.provide(services),
         );
@@ -474,7 +487,7 @@ describe("an outside client's message that finds no free slot is held and sent b
         .pipe(Effect.map((slot) => slot.type));
       return { hold, delegate };
     });
-    return { world, sent, boot };
+    return { world, sent, accepted, boot };
   });
 
   it.effect("the next free slot is its, before a newer start, and it is sent once", () =>
@@ -512,7 +525,7 @@ describe("an outside client's message that finds no free slot is held and sent b
 
   it.effect("what the server cannot send later stays refused, and nothing is kept", () =>
     Effect.gen(function* () {
-      const { world, sent, boot } = yield* servers;
+      const { world, sent, accepted, boot } = yield* servers;
       const { hold } = yield* boot;
       for (const more of [
         { mode: "steer" },
@@ -521,20 +534,12 @@ describe("an outside client's message that finds no free slot is held and sent b
         { outputSchema: { type: "object" } },
       ] as const)
         expect(yield* hold("not held", more)).toBe("slots_full");
-      expect(yield* hold("not held", {}, { thread: { worktreePath: "/work/tree" } })).toBe(
-        "slots_full",
-      );
-      expect(
-        yield* hold(
-          "not held",
-          {},
-          {
-            scope: { ...OUTSIDE, client: { ...OUTSIDE.client!, linked: true } },
-          },
-        ),
-      ).toBe("slots_full");
+      expect(yield* hold("not held", {}, OUTSIDE, "/work/tree")).toBe("slots_full");
+      const linked = { ...OUTSIDE, client: { ...OUTSIDE.client!, linked: true } };
+      expect(yield* hold("not held", {}, linked)).toBe("slots_full");
       // Sent before: the send answers from its receipt. One id for two texts is the sender's mistake.
-      expect(yield* hold("old", {}, { alreadySent: Effect.succeed(true) })).toBe("sent");
+      accepted.add("old");
+      expect(yield* hold("old")).toBe("started");
       expect(yield* hold("one", { clientRequestId: "same" })).toBe("held");
       expect(yield* hold("two", { clientRequestId: "same" })).toBe("invalid_request");
       world.running = [];

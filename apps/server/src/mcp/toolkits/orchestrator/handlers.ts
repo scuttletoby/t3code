@@ -2,7 +2,7 @@ import { OrchestratorMcpFailure } from "@t3tools/contracts";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
 
-import * as AgentSlotRoutes from "../../../fork/agentSlotRoutes.ts"; // Fork: agent slots
+import * as HeldMessages from "../../../fork/heldMessages.ts"; // Fork: agent slots
 import * as LaunchMcpProfile from "../../../fork/launchMcpProfile.ts"; // Fork: MCP profile launch
 import * as PlacementEnforce from "../../../fork/placementEnforce.ts"; // Fork: placement P8
 import * as ForkSteerIn from "../../../fork/steerIn.ts"; // Fork: a person's steer ends a wait
@@ -233,12 +233,9 @@ const handlers = {
         Effect.gen(function* () {
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          // Fork: agent slots. Without a free one an outside client's message may be held.
-          const refused = yield* AgentSlotRoutes.sendRefusal(
-            scope.thread?.threadId,
-            input.threadId,
-          );
-          return yield* service.sendToThread(scope, input, refused);
+          const answer = yield* HeldMessages.sendRefused(scope, input, service.sendToThread); // Fork: agent slots
+          if (answer !== undefined) return answer; // Fork: held, or sent after all
+          return yield* service.sendToThread(scope, input);
         }),
     ),
     // There the thread's parent is here, so only this side can make a follow-up a task.
@@ -246,6 +243,7 @@ const handlers = {
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const remote = yield* RemoteDelegation.RemoteDelegation;
+        if (sent.delivery === "held") return sent; // Fork: no run yet to follow
         return yield* remote.followUp(scope, environmentId, input, sent);
       }),
   ),

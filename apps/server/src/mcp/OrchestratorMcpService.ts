@@ -171,7 +171,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as DelegateChecks from "../fork/delegateChecks.ts";
-import * as HeldMessages from "../fork/heldMessages.ts";
+import * as HeldMessages from "../fork/heldMessages.ts"; // Fork: agent slots
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
@@ -263,8 +263,6 @@ export interface OrchestratorMcpServiceShape {
   readonly sendToThread: (
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadSendInput,
-    /** Fork: the slot gate refused it; an outside client's message may then be held (heldMessages.ts). */
-    refused?: OrchestratorMcpFailure,
   ) => Effect.Effect<OrchestratorMcpThreadSendResult, OrchestratorMcpFailure>;
   readonly waitForThread: (
     scope: McpInvocationScope,
@@ -4284,102 +4282,83 @@ const make = Effect.gen(function* () {
         ...(items.some((item) => item.textTruncated) ? { note: THREAD_READ_TRUNCATED_NOTE } : {}),
       } satisfies OrchestratorMcpThreadReadResult;
     }),
-    sendToThread: Effect.fn("OrchestratorMcpService.sendToThread")(
-      function* (scope, input, refused) {
-        const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
-        yield* assertLiveCallerForOtherThread(scope, parent, target);
-        yield* assertTargetWithinLimits(limits, target.thread, scope.client);
-        yield* assertSendableThread(target.thread, parent?.thread.id);
+    sendToThread: Effect.fn("OrchestratorMcpService.sendToThread")(function* (scope, input) {
+      const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
+      yield* assertLiveCallerForOtherThread(scope, parent, target);
+      yield* assertTargetWithinLimits(limits, target.thread, scope.client);
+      yield* assertSendableThread(target.thread, parent?.thread.id);
 
-        const mode = input.mode ?? "auto";
-        const key = yield* requestKey(input.clientRequestId);
-        const messageId = stableOperationMessageId({
-          scope,
-          requestKey: key,
-          operation: "thread-send",
-        });
-        const commandId = stableCommandId({ scope, requestKey: key, operation: "thread-send" });
-        if (
-          refused !== undefined &&
-          (yield* HeldMessages.holdSend({
+      const mode = input.mode ?? "auto";
+      const key = yield* requestKey(input.clientRequestId);
+      const messageId = stableOperationMessageId({
+        scope,
+        requestKey: key,
+        operation: "thread-send",
+      });
+      yield* HeldMessages.holdRefused(scope, input, target.thread, key, messageId); // Fork: agent slots
+      const result = yield* threadManagement
+        .sendToThread({
+          projectId: target.thread.projectId,
+          commandId: stableCommandId({
             scope,
-            input,
-            thread: target.thread,
-            commandId,
-            messageId,
-            alreadySent: threadManagement.hasAcceptedReceipt(commandId),
-            refused,
-          })) === "held"
-        )
-          return {
-            threadId: input.threadId,
-            link: threadLinkFor(scope, input.threadId, target.thread.title),
-            messageId,
-            status: "queued",
-            delivery: "held",
-          } satisfies OrchestratorMcpThreadSendResult;
-        const result = yield* threadManagement
-          .sendToThread({
-            projectId: target.thread.projectId,
-            commandId,
-            threadId: input.threadId,
-            ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
-            // A linked environment's agent has no thread here; the link names it.
-            ...(parent === undefined && scope.client?.senderThread !== undefined
-              ? { linkedSender: scope.client.senderThread }
-              : {}),
-            messageId,
-            text: input.message,
-            attachments: [],
-            mode,
-            ...(input.freshContext ? { freshContext: true } : {}),
-            ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
-            createdBy: "agent",
-            creationSource: "mcp",
-          })
-          .pipe(
-            Effect.mapError((error) =>
-              isThreadManagementError(error)
-                ? threadManagementFailure(error)
-                : error._tag === "OrchestratorSteerBlockedByQuestionError" ||
-                    error._tag === "OrchestratorSubagentThreadReadOnlyError"
-                  ? failure("thread_not_sendable", error.message)
-                  : failure(
-                      "orchestration_error",
-                      `Unable to send to thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                    ),
-            ),
-          );
-        // The key alone names the send, so a replay under it would drop a different message unseen.
-        // Compare with what the first send stored, not the message a user may since have edited;
-        // with its events pruned, the replay stands.
-        const sent = result.dispatch.storedEvents.find(
-          ({ event }) => event.type === "message.updated" && event.payload.id === messageId,
-        )?.event;
-        if (
-          result.dispatch.replayed === true &&
-          sent?.type === "message.updated" &&
-          sent.payload.text !== input.message
-        ) {
-          return yield* failure(
-            "invalid_request",
-            `clientRequestId ${input.clientRequestId} was already used for a different message, so this message was not sent. Use a new clientRequestId.`,
-          );
-        }
-        return {
+            requestKey: key,
+            operation: "thread-send",
+          }),
           threadId: input.threadId,
-          link: threadLinkFor(scope, input.threadId, target.thread.title),
+          ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
+          // A linked environment's agent has no thread here; the link names it.
+          ...(parent === undefined && scope.client?.senderThread !== undefined
+            ? { linkedSender: scope.client.senderThread }
+            : {}),
           messageId,
-          runId: result.run.id,
-          ...(result.run.delegatedTaskId === undefined
-            ? {}
-            : { taskId: result.run.delegatedTaskId }),
-          status: result.run.status,
-          delivery: result.delivery,
-          ...(result.read === undefined ? {} : { read: result.read }),
-        } satisfies OrchestratorMcpThreadSendResult;
-      },
-    ),
+          text: input.message,
+          attachments: [],
+          mode,
+          ...(input.freshContext ? { freshContext: true } : {}),
+          ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(
+          Effect.mapError((error) =>
+            isThreadManagementError(error)
+              ? threadManagementFailure(error)
+              : error._tag === "OrchestratorSteerBlockedByQuestionError" ||
+                  error._tag === "OrchestratorSubagentThreadReadOnlyError"
+                ? failure("thread_not_sendable", error.message)
+                : failure(
+                    "orchestration_error",
+                    `Unable to send to thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                  ),
+          ),
+        );
+      // The key alone names the send, so a replay under it would drop a different message unseen.
+      // Compare with what the first send stored, not the message a user may since have edited;
+      // with its events pruned, the replay stands.
+      const sent = result.dispatch.storedEvents.find(
+        ({ event }) => event.type === "message.updated" && event.payload.id === messageId,
+      )?.event;
+      if (
+        result.dispatch.replayed === true &&
+        sent?.type === "message.updated" &&
+        sent.payload.text !== input.message
+      ) {
+        return yield* failure(
+          "invalid_request",
+          `clientRequestId ${input.clientRequestId} was already used for a different message, so this message was not sent. Use a new clientRequestId.`,
+        );
+      }
+      return {
+        threadId: input.threadId,
+        link: threadLinkFor(scope, input.threadId, target.thread.title),
+        messageId,
+        runId: result.run.id,
+        ...(result.run.delegatedTaskId === undefined ? {} : { taskId: result.run.delegatedTaskId }),
+        status: result.run.status,
+        delivery: result.delivery,
+        ...(result.read === undefined ? {} : { read: result.read }),
+      } satisfies OrchestratorMcpThreadSendResult;
+    }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
       const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);
       // Older linked peers send 50 s wait slices and treat invalid_request as terminal.

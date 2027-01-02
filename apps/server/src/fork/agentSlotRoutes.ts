@@ -1135,16 +1135,3 @@ export const makeScheduledRunSlots = Effect.fnUntraced(function* <W>(
     saving: profiles.saving,
   };
 });
-
-/**
- * {@link checkSendSlot} for `t3_thread_send`: an outside client's `slots_full` is given back, not
- * raised, so the send can hold the message (`heldMessages.ts`) after its own checks.
- */
-export const sendRefusal = (callerThreadId: ThreadId | undefined, threadId: ThreadId) =>
-  checkSendSlot(callerThreadId, threadId).pipe(
-    Effect.as(undefined),
-    Effect.catchIf(
-      (failure) => callerThreadId === undefined && failure.code === "slots_full",
-      (failure) => Effect.succeed(failure),
-    ),
-  );
