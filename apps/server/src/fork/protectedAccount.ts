@@ -52,12 +52,17 @@ const otherAccount = (instanceId: ProviderInstanceId, account: ProtectedAccount)
 const blockedInstanceReason = (
   record: ProtectedRecord,
   instanceId: ProviderInstanceId,
+  driver: ProviderInstanceConfig["driver"],
 ): string | undefined =>
   record.kind === "none"
     ? undefined
     : record.kind === "unreadable"
       ? record.reason
-      : record.accounts.some((account) => account.instanceId === instanceId)
+      : record.accounts.some(
+            (account) =>
+              account.instanceId === instanceId &&
+              (account.driver === undefined || account.driver === driver),
+          )
         ? undefined
         : NOT_PICKED;
 
@@ -72,7 +77,7 @@ export const blockedInstance = Effect.fn("ProtectedAccount.blockedInstance")(fun
 ) {
   const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   if (Option.isNone(settings)) return undefined;
-  const reason = blockedInstanceReason(recordIn(settings.value), instanceId);
+  const reason = blockedInstanceReason(recordIn(settings.value), instanceId, entry.driver);
   if (reason === undefined) return undefined;
   const snapshot = yield* buildUnavailableProviderSnapshot({
     driverKind: entry.driver,
@@ -119,15 +124,18 @@ export const loginRefusal = (
     : `This project is protected, and ${account.instanceId} is now signed in with another login than the one picked for it. Nothing was sent.`;
 };
 
-/** Why `projectId`'s text may not go to `instanceId`, or undefined. */
+/** Why what belongs to `where`, a project or a folder, may not go to `instanceId`, or undefined. */
 export const accountRefusal = Effect.fn("ProtectedAccount.accountRefusal")(function* (
   record: ProtectedRecord,
-  projectId: ProjectId,
+  where: ProjectId | { readonly folder: string },
   instanceId: ProviderInstanceId,
   snapshot: Effect.Effect<ServerProvider | undefined>,
 ) {
   if (record.kind === "none") return undefined;
-  const protection = yield* protectionFor(record, projectId);
+  const protection =
+    typeof where === "string" || record.kind === "unreadable"
+      ? yield* protectionFor(record, typeof where === "string" ? where : null)
+      : yield* record.protectionAt(where.folder);
   if (protection.kind === "refused") return protection.reason;
   if (protection.account.instanceId !== instanceId) {
     return otherAccount(instanceId, protection.account);

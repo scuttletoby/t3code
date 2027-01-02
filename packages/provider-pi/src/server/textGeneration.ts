@@ -15,6 +15,7 @@ import { parseGenericCliVersion } from "@t3tools/provider-core/server/snapshotPr
 import type { PiSettings } from "../settings.ts";
 
 import { makePiRpcConnection, piRecordField, piRecordString, resolvePiModelSlug } from "./rpc.ts";
+import { PiFolderPolicyAt, piLaunchUnder } from "./forkFolderPolicy.ts";
 import { buildPiRpcLaunch, resolvePiLaunchArgs } from "./mcpInjection.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import { isPiThinkingLevel } from "./modelCapabilities.ts";
@@ -38,6 +39,7 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
   environment: NodeJS.ProcessEnv = process.env,
   compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
 ) {
+  const folderPolicyAt = yield* PiFolderPolicyAt; // Fork
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
   const runPiJson: TextGenerationOperations.Runner = Effect.fn("PiTextGeneration.runPiJson")(
@@ -73,8 +75,12 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
           detail: resolvedLaunchArgs.message,
         });
       }
+      // Fork: this Pi starts in the project too, so the project's folder limit applies.
+      const stop = (detail: string) => new TextGenerationError({ operation, detail });
+      const limited = yield* piLaunchUnder(folderPolicyAt, cwd, resolvedLaunchArgs.args, stop);
       const launch = buildPiRpcLaunch({
         launchArgs: resolvedLaunchArgs.args,
+        ...limited,
         environment,
         mcpSession: undefined,
         extensionPath: undefined,

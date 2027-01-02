@@ -361,6 +361,8 @@ import { localModelCommand } from "@t3tools/provider-pi/server/driver";
 import * as ForkFleetUsage from "./fork/fleetUsage/fleetUsage.ts"; // Fork (fleet usage)
 import { requestUrl } from "./requestUrl.ts";
 import * as ForkMcpProfileFacts from "./fork/mcpProfileFacts.ts"; // Fork (MCP profile facts)
+import { refuseSocket } from "./fork/protectedDevices.ts"; // Fork
+import { unlessCopyRefused } from "./fork/protectedOutside.ts"; // Fork
 import * as ForkOwnerViews from "./fork/ownerViews/ownerViewsRpc.ts"; // Fork (owner views)
 
 const CONFIG_DISCOVERY_TIMEOUT = Duration.seconds(5);
@@ -4676,6 +4678,7 @@ const layerWsRpc = (
                     cause,
                   }),
               ),
+              unlessCopyRefused(serverSettings, input), // Fork
             ),
           [WS_METHODS.projectsReadFile]: (input) =>
             workspaceFileSystem.readFile(input).pipe(
@@ -5124,6 +5127,7 @@ export const makeWsRoute = <E, R>(
           failEnvironmentInternal("internal_error", error),
         ),
       );
+      yield* refuseSocket(request, session); // Fork
       // Desktop bootstrap sessions connect to their own backend, including same-machine WSL.
       if (session.subject === "desktop-bootstrap") {
         delete NodeHttpServerRequest.toIncomingMessage(request).headers["sec-websocket-extensions"];

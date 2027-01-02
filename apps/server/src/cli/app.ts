@@ -28,6 +28,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { Argument, Command } from "effect/cli";
 
+import { APP_NOT_PROVEN, requireAppProof } from "../fork/protectedGate.ts"; // Fork
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { baseDirFlag } from "./config.ts";
 
@@ -64,6 +65,7 @@ export class DesktopAppUnreachableError extends Schema.TaggedError<DesktopAppUnr
   },
 ) {
   override get message(): string {
+    if (String(this.cause).includes(APP_NOT_PROVEN)) return APP_NOT_PROVEN; // Fork
     return "Could not reach the T3 Code desktop app. Start or update the desktop app on this machine, then run `t3 app` again. A running T3 Code server is not enough.";
   }
 }
@@ -129,6 +131,7 @@ async function sendDesktopAppActivationRequest(
   // Fork: once the app has made a key, whoever answers must prove it before the request is sent.
   const { stateDir } = input.address;
   const pipeKey = stateDir === undefined ? undefined : await readPipeKey(stateDir, input.userId);
+  if (pipeKey === undefined && input.address.keyNeeded) throw new Error(APP_NOT_PROVEN); // Fork
   return new Promise((resolve, reject) => {
     const socket = NodeNet.createConnection(input.address.address);
     if (pipeKey !== undefined) requirePipeProof(socket, pipeKey); // Fork
@@ -255,6 +258,7 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
   };
   const address = resolveAddress("userdata");
   const fallbackAddress = allowDevFallback ? resolveAddress("dev") : undefined;
+  yield* requireAppProof(address, fallbackAddress); // Fork
 
   const response = yield* Effect.tryPromise({
     try: () =>

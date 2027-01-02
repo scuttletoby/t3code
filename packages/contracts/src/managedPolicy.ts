@@ -2,6 +2,8 @@ import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
 import { CliArgsString, isNonBlank, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { ProtectedProjectsKey } from "./forkProtectedProjects.ts"; // Fork
+import { PROTECTED_RECORD_ORGANIZATION, protectedWayClosed } from "./forkProtectedProjects.ts"; // Fork
 import { ProviderDriverKind, ProviderInstanceEnvironmentVariableName } from "./providerInstance.ts";
 import { isRuntimeModeAbove, RuntimeMode } from "./providerPolicy.ts";
 
@@ -136,8 +138,11 @@ export const ManagedPolicyDocument = Schema.Struct({
   supportUrl: Schema.optionalKey(TrimmedNonEmptyString),
   settings: Schema.optionalKey(Schema.Record(Schema.String, ManagedPolicySetting)),
   limits: Schema.optionalKey(ManagedPolicyLimits),
+  /** Fork: the protected projects of this computer. */
+  protectedProjects: Schema.optionalKey(ProtectedProjectsKey),
 });
 export type ManagedPolicyDocument = typeof ManagedPolicyDocument.Type;
+export * from "./forkProtectedProjects.ts"; // Fork
 
 /** What clients learn about the policy: enough to explain a locked control, no values. */
 export const ManagedPolicySummary = Schema.Struct({
@@ -173,6 +178,8 @@ export function isManagedSettingPath(
 
 /** The one shape users see when policy refuses something: "Example Corp's policy does not allow webhook tasks." */
 export function managedPolicyDeniedMessage(organization: string, capability: string): string {
+  // Fork: no company did this; the person protected a project here.
+  if (organization === PROTECTED_RECORD_ORGANIZATION) return protectedWayClosed(capability);
   return `${organization}'s policy does not allow ${capability}.`;
 }
 

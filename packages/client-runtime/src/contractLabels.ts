@@ -10,6 +10,7 @@ import {
   type ManagedPolicySummary,
   type ProjectCloneSnapshot,
   type ProjectCloneStage,
+  PROTECTED_RECORD_ORGANIZATION,
   type ProviderRuntimeModeLimit,
   RUN_STOPPED_BY_PROVIDER_REASON,
   RUN_STOPPED_BY_USER_REASON,
@@ -20,6 +21,8 @@ import {
 import type { IdleCompactionMode } from "@t3tools/contracts/settings";
 import { mSource, msg, type Msg } from "gt-i18n";
 import type { M } from "gt-i18n";
+
+export { PI_FOLDER_CHOICES, PI_FOLDER_NOTICE } from "./forkPiFolderLabels.ts";
 
 // Contracts decides each stage's English label; this table only makes that text translatable.
 const WORKTREE_SETUP_STAGE_LABELS: Readonly<Record<string, string>> = {
@@ -188,6 +191,9 @@ export function managedCapabilityDenial(
   capability: ManagedCapability,
   resolve: M = mSource,
 ): string | undefined {
+  // Fork: with a protected project the sentence is its own, in English until its screens exist.
+  const isProtected = summary?.organization === PROTECTED_RECORD_ORGANIZATION; // Fork
+  if (isProtected) return contractsManagedCapabilityDenial(summary, capability); // Fork
   return summary !== undefined &&
     contractsManagedCapabilityDenial(summary, capability) !== undefined
     ? managedCapabilityDeniedMessage(summary.organization, capability, resolve)

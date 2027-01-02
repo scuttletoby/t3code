@@ -5,6 +5,7 @@ import {
   EnvironmentHttpCommonError,
   type EnvironmentAuthInvalidError,
   type EnvironmentConnectApprovalPendingError,
+  type EnvironmentDeviceRefusedError, // Fork
   type EnvironmentInternalError,
   type EnvironmentOperationForbiddenError,
   type EnvironmentRequestInvalidError,
@@ -87,6 +88,7 @@ export type RemoteEnvironmentRequestError =
   | EnvironmentResourceNotFoundError
   | EnvironmentInternalError
   | EnvironmentConnectApprovalPendingError
+  | EnvironmentDeviceRefusedError // Fork
   | RemoteEnvironmentAuthFetchError
   | RemoteEnvironmentAuthInvalidJsonError
   | RemoteEnvironmentAuthUndeclaredStatusError

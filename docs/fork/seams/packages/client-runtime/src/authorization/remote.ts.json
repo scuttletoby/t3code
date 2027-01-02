@@ -1,0 +1,10 @@
+{
+  "why": "#3229: Sends the desktop app's answer whether agents run in its account, at sign-in and with each socket.",
+  "added": [
+    "import { CLIENT_AGENTS_QUERY_PARAM } from \"@t3tools/contracts\"; // Fork",
+    "...(clientMetadata?.agents ? { client_agents: clientMetadata.agents } : {}), // Fork",
+    "// Fork: a computer with a protected project asks a desktop app this at each connection.",
+    "const agents = clientMetadata?.agents; // Fork",
+    "if (agents) url.searchParams.set(CLIENT_AGENTS_QUERY_PARAM, agents); // Fork"
+  ]
+}

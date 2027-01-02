@@ -8,6 +8,7 @@ import type { ManagedRelayClientError } from "../relay/managedRelay.ts";
 import { msg } from "gt-i18n";
 import { dpopFailureText, relayProtectedErrorText } from "../relay/errorPresentation.ts";
 import type { RemoteEnvironmentAuthError } from "../authorization/remote.ts";
+import { deviceRefused } from "../fork/deviceAgents.ts"; // Fork
 import { NETWORK_BLOCKING_HINT } from "../errors/network.ts";
 import {
   detailFromError,
@@ -349,6 +350,8 @@ export function mapRemoteEnvironmentError(
         hop: unreachableHop,
         via,
       });
+    case "EnvironmentDeviceRefusedError": // Fork
+      return deviceRefused(error, via); // Fork
     case "EnvironmentConnectApprovalPendingError":
       return new ConnectionTransientError({
         reason: "approval-pending",

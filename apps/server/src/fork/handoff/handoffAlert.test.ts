@@ -52,6 +52,7 @@ import * as ProjectService from "../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as AgentAwarenessRelay from "../../relay/AgentAwarenessRelay.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import { layerProtectedSettings } from "../protectedRecord.testkit.ts";
 import * as HandoffService from "./HandoffService.ts";
 import * as HandoffCommand from "./handoffCommand.ts";
 import {
@@ -95,6 +96,7 @@ const provider: ServerProvider = {
 const world = Effect.fnUntraced(function* (usage: {
   readonly usedTokens: number;
   readonly cacheExpiresInMs?: number;
+  readonly protectedProject?: boolean;
 }) {
   // The person's turn starts a minute before it ends at NOW_MS; the relay starts before it.
   yield* TestClock.setTime(NOW_MS - MINUTE_MS);
@@ -294,10 +296,13 @@ const world = Effect.fnUntraced(function* (usage: {
       ),
   } as unknown as ThreadManagement.ThreadManagementService["Service"];
   const phases: Array<string | null> = [];
+  /** Everything the relay was given, as it was sent. */
+  const sent: Array<string> = [];
   const fetch: typeof globalThis.fetch = Object.assign(
     (_input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
       const body = init?.body;
       const text = typeof body === "string" ? body : new TextDecoder().decode(body as Uint8Array);
+      sent.push(text);
       phases.push(decodePublishPayload(text).state?.phase ?? null);
       return Promise.resolve(Response.json({ ok: true, deliveries: [] }));
     },
@@ -347,7 +352,13 @@ const world = Effect.fnUntraced(function* (usage: {
       getById: () => Effect.succeedSome(project),
     } as unknown as ProjectService.ProjectService["Service"]),
     Effect.provideService(FetchHttpClient.Fetch, fetch),
-    Effect.provide(Layer.merge(NodeCrypto.layer, FetchHttpClient.layer)),
+    Effect.provide(
+      Layer.mergeAll(
+        NodeCrypto.layer,
+        FetchHttpClient.layer,
+        usage.protectedProject === true ? layerProtectedSettings : ServerSettings.layerTest(),
+      ),
+    ),
   );
 
   let eventCount = 0;
@@ -412,7 +423,7 @@ const world = Effect.fnUntraced(function* (usage: {
   const runIds = () => state.data.runs.map((one) => one.id);
   // The person's turn is running.
   yield* relay.publishThread(threadId);
-  return { state, phases, change, wait, endRun, runIds, events, latest, sends, kid, relay };
+  return { state, phases, sent, change, wait, endRun, runIds, events, latest, sends, kid, relay };
 });
 
 const busy = (data: OrchestrationV2ThreadProjection): OrchestrationV2ThreadProjection => ({
@@ -423,6 +434,39 @@ const busy = (data: OrchestrationV2ThreadProjection): OrchestrationV2ThreadProje
 });
 
 describe("handoff alerts through upstream's relay", () => {
+  it.effect("names nothing to the relay while a protected project is recorded", () =>
+    Effect.gen(function* () {
+      const told = Effect.fnUntraced(function* (protectedProject: boolean) {
+        const { sent, wait, endRun } = yield* world({ usedTokens: 1_000, protectedProject });
+        const names = ["Project", "Long thread", modelSelection.model].map((name) => `"${name}"`);
+        yield* wait(MINUTE_MS);
+        yield* endRun(runId1, "completed");
+        yield* wait(5_000);
+        yield* wait(5_000);
+        const states = sent.flatMap((text) => {
+          const { state } = decodePublishPayload(text);
+          return state === null ? [] : [state];
+        });
+        return { names, text: sent.join("\n"), states };
+      });
+      const open = yield* told(false);
+      for (const name of open.names) expect(open.text).toContain(name);
+      const closed = yield* told(true);
+      for (const name of closed.names) expect(closed.text).not.toContain(name);
+      // The state still arrives, and the person is still alerted.
+      expect(closed.states.map(({ phase }) => phase)).toEqual(
+        open.states.map(({ phase }) => phase),
+      );
+      for (const state of closed.states) {
+        expect(state).toMatchObject({
+          projectTitle: "Work",
+          threadTitle: "A task",
+          modelTitle: "Agent",
+        });
+      }
+    }),
+  );
+
   it.effect("size limit: the person's turn alerts once, then the handoff run is quiet", () =>
     Effect.gen(function* () {
       const { phases, wait, endRun, runIds } = yield* world({ usedTokens: 160_000 });

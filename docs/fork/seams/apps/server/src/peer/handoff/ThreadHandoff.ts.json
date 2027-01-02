@@ -1,0 +1,10 @@
+{
+  "why": "#3229: No thread moves from a computer with a protected project; refused before the thread is read (fork/protectedOutside.ts).",
+  "added": [
+    "import { movesRefusedHere } from \"../../fork/protectedOutside.ts\"; // Fork",
+    "import * as ServerSettings from \"../../serverSettings.ts\"; // Fork",
+    "const refuseMoves = movesRefusedHere(yield* ServerSettings.ServerSettingsService); // Fork",
+    "yield* refuseMoves; // Fork",
+    "yield* refuseMoves; // Fork"
+  ]
+}

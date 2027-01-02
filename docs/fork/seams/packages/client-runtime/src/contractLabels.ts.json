@@ -1,0 +1,10 @@
+{
+  "why": "Share Pi folder limit descriptions across settings clients. (#3229) #3229: With a protected project the sentence is its own, not \"X's policy\".",
+  "added": [
+    "export { PI_FOLDER_CHOICES, PI_FOLDER_NOTICE } from \"./forkPiFolderLabels.ts\";",
+    "PROTECTED_RECORD_ORGANIZATION,",
+    "// Fork: with a protected project the sentence is its own, in English until its screens exist.",
+    "const isProtected = summary?.organization === PROTECTED_RECORD_ORGANIZATION; // Fork",
+    "if (isProtected) return contractsManagedCapabilityDenial(summary, capability); // Fork"
+  ]
+}

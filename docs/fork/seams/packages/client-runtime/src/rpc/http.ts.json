@@ -1,0 +1,7 @@
+{
+  "why": "#3229: The fork's EnvironmentDeviceRefusedError is one of the errors a sign-in can answer.",
+  "added": [
+    "type EnvironmentDeviceRefusedError, // Fork",
+    "| EnvironmentDeviceRefusedError // Fork"
+  ]
+}

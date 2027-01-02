@@ -1,0 +1,12 @@
+{
+  "why": "#3229: The policy file also holds the record of protected projects, and the shared type comes from the fork's own file (forkProtectedProjects.ts). #3229: With a protected project the sentence names it, not a company.",
+  "added": [
+    "import { ProtectedProjectsKey } from \"./forkProtectedProjects.ts\"; // Fork",
+    "/** Fork: the protected projects of this computer. */",
+    "protectedProjects: Schema.optionalKey(ProtectedProjectsKey),",
+    "export * from \"./forkProtectedProjects.ts\"; // Fork",
+    "import { PROTECTED_RECORD_ORGANIZATION, protectedWayClosed } from \"./forkProtectedProjects.ts\"; // Fork",
+    "// Fork: no company did this; the person protected a project here.",
+    "if (organization === PROTECTED_RECORD_ORGANIZATION) return protectedWayClosed(capability);"
+  ]
+}

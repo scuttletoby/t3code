@@ -10,6 +10,7 @@ import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
+import { makePiFolderPolicyAt } from "../fork/piFolderPolicyAt.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
 import { isOtherServerOnBaseDir } from "../serverOwnership.ts";
@@ -39,7 +40,9 @@ export const layer = Layer.effect(
       onNone: () => Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
       onSome: (service) => service.current,
     });
+    const piFolderPolicyAt = yield* makePiFolderPolicyAt; // Fork
     return ProviderHost.ProviderHost.of({
+      piFolderPolicyAt,
       compatibility: Effect.fn("ProviderHost.compatibility")(function* (driver, version) {
         return ModelManifest.providerCompatibility(yield* currentManifest, driver, version);
       }),

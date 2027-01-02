@@ -1,0 +1,10 @@
+{
+  "why": "#3229: Optional fields for the desktop app's answer whether agents run in its account.",
+  "added": [
+    "import { ClientAgents } from \"./forkDeviceAgents.ts\"; // Fork",
+    "/** Fork: a desktop app says whether agents run in its account there. */",
+    "agents: Schema.optionalKey(ClientAgents),",
+    "/** Fork: `ClientAgents`, read leniently: what this version does not know is no \"no\". */",
+    "client_agents: Schema.optionalKey(Schema.String),"
+  ]
+}

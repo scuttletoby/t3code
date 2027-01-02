@@ -1,0 +1,8 @@
+{
+  "why": "#3229: A refused device shows the computer's own sentence and does not try again (fork/deviceAgents.ts).",
+  "added": [
+    "import { deviceRefused } from \"../fork/deviceAgents.ts\"; // Fork",
+    "case \"EnvironmentDeviceRefusedError\": // Fork",
+    "return deviceRefused(error, via); // Fork"
+  ]
+}

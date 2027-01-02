@@ -1,3 +1,4 @@
+import { PiFolderLimitRow } from "./forkPiFolderLimit";
 import { managedRuntimeModeDenial } from "@t3tools/client-runtime/contract-labels";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -369,6 +370,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
         <>
           {modelRow}
           {fallbackRow}
+          <PiFolderLimitRow />
           {workspaceRow}
         </>
       ) : category === "general" ? (
@@ -447,6 +449,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
               </Select>
             }
           />
+          <PiFolderLimitRow />
           {workspaceRow}
         </>
       ) : (

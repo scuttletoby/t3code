@@ -7,6 +7,7 @@
 import * as NodeModule from "node:module";
 
 import { ManagedPolicyDocument, type ManagedPolicySummary } from "@t3tools/contracts";
+import { PROTECTED_RECORD_ORGANIZATION } from "@t3tools/contracts"; // Fork
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -26,6 +27,8 @@ import {
 } from "@t3tools/shared/managedPolicyFile";
 
 import { telemetryChannel } from "../config.ts";
+import { withOutsideClosed } from "../fork/protectedOutside.ts"; // Fork
+import { withProtectedRecord } from "../fork/protectedPolicy.ts"; // Fork
 import { type ProtectedRecord, protectedRecordOf } from "../fork/protectedRecord.ts"; // Fork
 import * as ManagedLimits from "./managedLimits.ts";
 import * as ManagedProviders from "./managedProviders.ts";
@@ -75,8 +78,9 @@ export function deniedBy(
   policy: Pick<ManagedPolicy["Service"], "document">,
   capability: "webhookTasks" | "telemetry" | "previewTunnel" | "worktreeLayoutCommands",
 ): string | undefined {
-  // Fork: no usage events and no relay traces while a protected project is recorded.
-  if (capability === "telemetry" && protectedRecordOf(policy).kind !== "none") return "T3 Code";
+  // Fork: no usage events, relay traces or webhooks while a protected project is recorded.
+  const leaves = capability === "telemetry" || capability === "webhookTasks"; // Fork
+  if (leaves && protectedRecordOf(policy).kind !== "none") return PROTECTED_RECORD_ORGANIZATION;
   return policy.document?.limits?.[capability] === false ? policy.document.organization : undefined;
 }
 
@@ -228,6 +232,8 @@ const make = Effect.gen(function* () {
       lockedSettings: policy.summary.lockedSettings,
     });
   }
+  const judged = yield* withProtectedRecord(policy, platform); // Fork
+  if (judged !== policy) return withOutsideClosed(judged); // Fork
   return policy;
 });
 

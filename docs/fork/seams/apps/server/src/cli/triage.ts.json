@@ -1,0 +1,7 @@
+{
+  "why": "#3229: `t3 triage` starts an agent that knows no projects, so it starts none while a protected project is recorded (fork/protectedGate.ts).",
+  "added": [
+    "import { assertNoneProtected } from \"../fork/protectedGate.ts\"; // Fork",
+    "yield* assertNoneProtected; // Fork"
+  ]
+}

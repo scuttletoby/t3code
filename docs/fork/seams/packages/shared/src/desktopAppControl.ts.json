@@ -1,10 +1,11 @@
 {
-  "why": "The address names the app's state folder, where the app keeps the key it proves itself with, and hands on that proof (forkPipeProof.ts).",
+  "why": "The address names the app's state folder, where the app keeps the key it proves itself with, and hands on that proof (forkPipeProof.ts). #3229: With a protected project recorded, `t3 app` marks the address so that nothing is sent where the app has no key.",
   "added": [
     "export * from \"./forkPipeProof.ts\"; // Fork",
     "/** Fork: where the app keeps the key it proves itself with (forkPipeProof.ts). */",
     "readonly stateDir?: string;",
     "stateDir: input.stateDir, // Fork",
-    "stateDir: input.stateDir, // Fork"
+    "stateDir: input.stateDir, // Fork",
+    "keyNeeded?: boolean; // Fork: send nothing where the app has no key yet."
   ]
 }

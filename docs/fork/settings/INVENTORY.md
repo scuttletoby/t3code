@@ -98,6 +98,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.observability`                      | fleet           | risky    | none (#2400)                        |
 | `server.offeredSourceControlProviders`      | fleet           | harmless | none (#2400)                        |
 | `server.orchestratorState`                  | machine-meaning | risky    | none (#2400)                        |
+| `server.piFolderLimit`                      | fleet           | guard    | none (#2400)                        |
 | `server.placement`                          | machine-meaning | risky    | none (#2400)                        |
 | `server.placementNeeds`                     | fleet           | harmless | none (#2400)                        |
 | `server.playtest`                           | machine-meaning | risky    | none (#2400)                        |
@@ -187,6 +188,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `projectOverride.mcpServers`                        | fleet           | risky    | `t3_mcp_server_update` |
 | `projectOverride.mcpSubagentProfile`                | fleet           | guard    | none (#2400)           |
 | `projectOverride.newWorktreesStartFromOrigin`       | fleet           | harmless | none (#2400)           |
+| `projectOverride.piFolderLimit`                     | fleet           | guard    | none (#2400)           |
 | `projectOverride.placementNeeds`                    | fleet           | harmless | none (#2400)           |
 | `projectOverride.playtest`                          | machine-meaning | risky    | none (#2400)           |
 | `projectOverride.providerInstances`                 | machine-meaning | risky    | none (#2400)           |

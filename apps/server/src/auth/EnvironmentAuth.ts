@@ -52,6 +52,8 @@ import { REUSABLE_DEV_SESSION_EXPIRES_AT, resolveReusableDevAuth } from "./Reusa
 import { verifyRequestDpopProof } from "./dpop.ts";
 import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
 import * as ForkAuthUnavailable from "../fork/authUnavailable.ts";
+import * as ProtectedDevices from "../fork/protectedDevices.ts"; // Fork
+import * as ProtectedOutside from "../fork/protectedOutside.ts"; // Fork
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -1421,6 +1423,11 @@ export const make = Effect.gen(function* () {
       Effect.withSpan("EnvironmentAuth.listConnectDevices"),
     );
 
+  // Fork: a removed device must not come back with a code it made before.
+  const openCodes = ProtectedDevices.revokeOpenCodes(managedPolicy, bootstrapCredentials); // Fork
+  const openCodesError = (cause: unknown) => new ServerAuthConnectDevicesError({ cause }); // Fork
+  const revokeCodesItMayHold = openCodes.pipe(Effect.mapError(openCodesError)); // Fork
+
   const revokeConnectDevice: EnvironmentAuth["Service"]["revokeConnectDevice"] = Effect.fn(
     "EnvironmentAuth.revokeConnectDevice",
   )(function* (proofKeyThumbprint) {
@@ -1428,6 +1435,7 @@ export const make = Effect.gen(function* () {
       const removed = yield* bootstrapCredentials
         .revokeConnectDevice(proofKeyThumbprint)
         .pipe(Effect.mapError((cause) => new ServerAuthConnectDevicesError({ cause })));
+      yield* revokeCodesItMayHold; // Fork
       const revokedSessions = yield* sessions
         .revokeByProofKey(proofKeyThumbprint)
         .pipe(Effect.mapError((cause) => new ServerAuthSessionRevocationError({ cause })));
@@ -1497,6 +1505,7 @@ export const make = Effect.gen(function* () {
     proofKeyThumbprint?: string,
     callerSessionId?: AuthSessionId,
   ) {
+    yield* ProtectedOutside.refuseOutsideCode(managedPolicy, input); // Fork
     const issued = yield* createPairingLink({
       ...(callerSessionId !== undefined ? { callerSessionId } : {}),
       ...(proofKeyThumbprint ? { proofKeyThumbprint } : {}),
@@ -1567,6 +1576,7 @@ export const make = Effect.gen(function* () {
   const revokeClient: EnvironmentAuth["Service"]["revokeClient"] = Effect.fn(
     "EnvironmentAuth.revokeClient",
   )(function* (sessionId) {
+    yield* revokeCodesItMayHold; // Fork
     // A T3 Connect device would otherwise mint itself a new session right away.
     return yield* Option.match(yield* proofKeyOf(sessionId), {
       onNone: () => revokeSession(sessionId),
@@ -1758,6 +1768,7 @@ export const make = Effect.gen(function* () {
         }),
       ),
       Effect.catchIf(isServerAuthInternalError, ForkAuthUnavailable.answerUnavailable),
+      Effect.tap((client) => ProtectedOutside.turnAwayOutsider(managedPolicy, client)), // Fork
       Effect.withSpan("EnvironmentAuth.authenticateMcpClient"),
     );
   };
@@ -1836,6 +1847,9 @@ export const make = Effect.gen(function* () {
     sessions,
     pairingLinks: bootstrapCredentials,
   });
+  // Fork: devices known before a project was protected here are approved again.
+  const forgetDevices = ProtectedDevices.forgetDevicesKnownBefore(managedPolicy, secretStore); // Fork
+  yield* forgetDevices(sessions, bootstrapCredentials); // Fork
 
   return EnvironmentAuth.of({
     getDescriptor: Effect.fn("EnvironmentAuth.getDescriptor")(function () {

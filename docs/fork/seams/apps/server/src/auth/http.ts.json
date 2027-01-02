@@ -1,0 +1,9 @@
+{
+  "why": "#3229: Before a code is spent, a desktop app is refused on a computer with a protected project unless it says that no agents run in its account (fork/protectedDeviceCheck.ts).",
+  "added": [
+    "import { makeDeviceCheck } from \"../fork/protectedDeviceCheck.ts\"; // Fork",
+    "const refuseDevice = yield* makeDeviceCheck(currentEnvironmentTraceId); // Fork",
+    "yield* refuseDevice(request, args.payload.credential); // Fork",
+    "yield* refuseDevice(request, args.payload.subject_token, args.payload); // Fork"
+  ]
+}

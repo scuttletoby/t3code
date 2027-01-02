@@ -1,0 +1,7 @@
+{
+  "why": "#3229: The desktop app says whether agents run in its account (forkAgentsHere.ts); a computer with a protected project asks.",
+  "added": [
+    "import { agentsInThisAccount } from \"./forkAgentsHere.ts\"; // Fork",
+    "agents: agentsInThisAccount(), // Fork"
+  ]
+}

@@ -38,6 +38,7 @@ import {
   ThreadEnvMode,
   WorktreeSubmodules,
 } from "./environment.ts";
+import { PROTECTED_RECORD_ORGANIZATION, protectedSettingLocked } from "./forkProtectedProjects.ts"; // Fork
 import { KeybindingShortcut } from "./keybindings.ts";
 import {
   CustomModelSetting,
@@ -2262,6 +2263,8 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
 ) {
   override get message(): string {
     if (this.operation === "write-managed-setting") {
+      const ownLock = this.managedBy === PROTECTED_RECORD_ORGANIZATION; // Fork
+      if (ownLock) return protectedSettingLocked(this.managedSetting); // Fork
       return `${this.managedSetting ?? "This setting"} is managed by ${this.managedBy ?? "your organization"} and cannot be changed.`;
     }
     if (this.operation === "use-disallowed-provider") {

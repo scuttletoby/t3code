@@ -9,6 +9,7 @@ import type {
   ManagedPolicyDocument,
   ServerAuthPolicy,
 } from "@t3tools/contracts";
+import { PROTECTED_RECORD_ORGANIZATION, protectedWayClosed } from "@t3tools/contracts"; // Fork
 import {
   disableTailscaleServe,
   disableTailscaleServeTcp,
@@ -39,6 +40,8 @@ export class ManagedPolicyRefusedError extends Schema.TaggedError<ManagedPolicyR
   },
 ) {
   override get message(): string {
+    // Fork: a protected project has a sentence of its own.
+    if (this.organization === PROTECTED_RECORD_ORGANIZATION) return protectedWayClosed(this.action);
     return `${this.organization}'s policy does not allow ${this.action}${
       this.detail === undefined ? "" : `, ${this.detail}`
     }.`;

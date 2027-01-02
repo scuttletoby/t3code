@@ -35,6 +35,7 @@ import { HttpServerRequest } from "effect/http";
 
 import { hostedAppUrlConfig } from "../cloud/publicConfig.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { outsideRefusal, refuseAgentRegistration } from "../fork/protectedOutside.ts"; // Fork
 import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -272,6 +273,7 @@ const make = Effect.gen(function* () {
   const digester = yield* Digest.Digest;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const linksDisabled = managedCapabilityDenial(serverSettings.managedPolicy, "linkedEnvironments");
+  const agentsOff = outsideRefusal(serverSettings, "outside agents"); // Fork
   const signer = yield* PayloadSigner.fromSecret(
     yield* secretStore.getOrCreateRandom(SIGNING_SECRET_NAME, 32).pipe(Effect.orDie),
   );
@@ -356,6 +358,7 @@ const make = Effect.gen(function* () {
           error_description: linksDisabled,
         });
       }
+      yield* refuseAgentRegistration(serverSettings); // Fork
       const clientId = yield* signClientId(name, redirectUris, peerLink);
       if (
         redirectUris.length > MAX_UNBOUNDED_CLIENT_ID_REDIRECT_URIS &&
@@ -390,6 +393,8 @@ const make = Effect.gen(function* () {
     if (client.peerLink && linksDisabled !== undefined) {
       return yield* new McpOAuthPageError({ description: linksDisabled });
     }
+    // Fork: also an app that registered before the project was protected.
+    if (agentsOff !== undefined) return yield* new McpOAuthPageError({ description: agentsOff });
     const redirectUri = request.redirect_uri;
     if (
       redirectUri === undefined ||

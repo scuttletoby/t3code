@@ -1,0 +1,5 @@
+- Change: Pi can ask before its file tools use files outside the project, before they change project files that something runs later, and before every command. Project extensions are off then.
+- Why: Help prevent mistakes outside the project, also in Full access.
+- Setting: `server.piFolderLimit`, `projectOverride.piFolderLimit`
+- Default: off
+- PR: [#3234](https://github.com/scuttletoby/t3code/pull/3234)

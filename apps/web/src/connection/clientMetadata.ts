@@ -5,6 +5,8 @@ import type {
   DesktopBridge,
 } from "@t3tools/contracts";
 
+import { agentsInThisAccount } from "./forkAgentsHere.ts"; // Fork
+
 export interface BrowserIdentity {
   readonly userAgent: string;
   readonly platform: string;
@@ -82,6 +84,7 @@ export function clientPresentationMetadata(input: {
       deviceType: "desktop",
       os: clientOsFromElectronPlatform(input.desktopBridge.getClientPlatform()),
       surface: "desktop",
+      agents: agentsInThisAccount(), // Fork
       ...(input.appVersion === "0.0.0" ? {} : { appVersion: input.appVersion }),
     };
   }

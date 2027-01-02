@@ -1,0 +1,7 @@
+{
+  "why": "Supply the default unrestricted Pi folder policy in adapter tests. (#3229)",
+  "added": [
+    "readonly folderPolicy?: ProviderAdapter.ProviderAdapterOpenSessionInput[\"folderPolicy\"];",
+    "folderPolicy: options.folderPolicy ?? (() => Effect.succeed({ limit: \"anywhere\", roots: [] })),"
+  ]
+}

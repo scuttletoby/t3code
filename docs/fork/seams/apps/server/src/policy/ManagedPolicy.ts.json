@@ -1,10 +1,16 @@
 {
-  "why": "The loaded policy carries the record of protected projects (fork/protectedRecord.ts), and `telemetry` counts as denied while there is one: upstream's usage events and relay traces already ask deniedBy.",
+  "why": "The loaded policy carries the record of protected projects (fork/protectedRecord.ts), and `telemetry` counts as denied while there is one: upstream's usage events and relay traces already ask deniedBy. #3229: The loaded record is judged against this machine once, before anything can start (fork/protectedPolicy.ts). Without a record the policy is handed on untouched. #3229: With a record the ways out a policy can switch off are switched off (fork/protectedOutside.ts), and webhooks count as denied.",
   "added": [
     "import { type ProtectedRecord, protectedRecordOf } from \"../fork/protectedRecord.ts\"; // Fork",
     "/** Fork: the protected projects (fork/protectedRecord.ts). */",
     "readonly protectedProjects?: ProtectedRecord | undefined;",
-    "// Fork: no usage events and no relay traces while a protected project is recorded.",
-    "if (capability === \"telemetry\" && protectedRecordOf(policy).kind !== \"none\") return \"T3 Code\";"
+    "import { withProtectedRecord } from \"../fork/protectedPolicy.ts\"; // Fork",
+    "const judged = yield* withProtectedRecord(policy, platform); // Fork",
+    "import { PROTECTED_RECORD_ORGANIZATION } from \"@t3tools/contracts\"; // Fork",
+    "import { withOutsideClosed } from \"../fork/protectedOutside.ts\"; // Fork",
+    "// Fork: no usage events, relay traces or webhooks while a protected project is recorded.",
+    "const leaves = capability === \"telemetry\" || capability === \"webhookTasks\"; // Fork",
+    "if (leaves && protectedRecordOf(policy).kind !== \"none\") return PROTECTED_RECORD_ORGANIZATION;",
+    "if (judged !== policy) return withOutsideClosed(judged); // Fork"
   ]
 }

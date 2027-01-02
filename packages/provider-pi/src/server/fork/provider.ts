@@ -31,6 +31,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import type { PiSettings } from "../../settings.ts";
 import { PiProviderCapabilities } from "../capabilities.ts";
+import { hostPiFolderPolicy, PiFolderPolicyAt } from "../forkFolderPolicy.ts";
 import { EMPTY_PI_MODEL_CAPABILITIES } from "../modelCapabilities.ts";
 import { piVersion } from "./catalog.ts";
 import { inspect, install, type Machine } from "./install.ts";
@@ -278,7 +279,7 @@ export const makeLocalPi = Effect.fn("LocalPi.create")(function* (
         yield* mergeProviderInstanceEnvironment(local.environment),
         host.compatibility,
       );
-    }),
+    }).pipe(Effect.provideService(PiFolderPolicyAt, hostPiFolderPolicy(host))),
   });
   return {
     instanceId,

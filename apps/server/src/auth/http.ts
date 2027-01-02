@@ -42,6 +42,7 @@ import * as SessionStore from "./SessionStore.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
 import { deriveAuthClientMetadata } from "./utils.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
+import { makeDeviceCheck } from "../fork/protectedDeviceCheck.ts"; // Fork
 import { requestUrl } from "../requestUrl.ts";
 
 const CREDENTIAL_RESPONSE_HEADERS = {
@@ -296,6 +297,7 @@ export const layer = HttpApiBuilder.group(
   Effect.fnUntraced(function* (handlers) {
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
+    const refuseDevice = yield* makeDeviceCheck(currentEnvironmentTraceId); // Fork
 
     return handlers
       .handle(
@@ -342,6 +344,7 @@ export const layer = HttpApiBuilder.group(
               sessions.cookieName,
               sessions.legacyCookieName,
             );
+            yield* refuseDevice(request, args.payload.credential); // Fork
             const result = yield* serverAuth.createBrowserSession(
               args.payload.credential,
               deriveAuthClientMetadata({ request }),
@@ -432,6 +435,7 @@ export const layer = HttpApiBuilder.group(
                 proof.consume,
               );
             }
+            yield* refuseDevice(request, args.payload.subject_token, args.payload); // Fork
             return yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
               args.payload.subject_token,
               requestedScopes,

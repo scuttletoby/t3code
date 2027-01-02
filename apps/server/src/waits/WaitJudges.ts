@@ -21,6 +21,7 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Semaphore from "effect/Semaphore";
 import type { ServerSettings } from "@t3tools/contracts";
 
+import { startRefusal } from "../fork/protectedGate.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { ARG_PATTERN_LIMIT_MS, testArgPattern } from "./argPattern.ts";
@@ -472,6 +473,7 @@ export const makeSettingsProgramRunner = Effect.fn("WaitJudges.makeSettingsProgr
   ) {
     const timing = input.timeoutTest ?? {};
     const runner = yield* ProcessRunner.ProcessRunner;
+    const settings = yield* ServerSettingsService;
     const platform = yield* HostProcess.Platform;
     // Looked for and tested at the first run, and kept once the answer is known. A test run that
     // hung says nothing, so it is tested again at a later run; until then programs run without it.
@@ -498,6 +500,8 @@ export const makeSettingsProgramRunner = Effect.fn("WaitJudges.makeSettingsProgr
       // Windows runs a `.cmd` or `.bat` file only through a shell, which would read the arguments.
       const resolved = yield* resolveSpawnCommand(program.argv[0]!, program.argv.slice(1));
       if (resolved.shell) return { type: "needs-shell" } as const;
+      const blocked = yield* startRefusal(settings, program.cwd);
+      if (blocked !== undefined) return { type: "error", message: blocked } as const;
       const line = checkCommandLine(program, [], yield* timeoutProgram);
       return yield* runner
         .run({

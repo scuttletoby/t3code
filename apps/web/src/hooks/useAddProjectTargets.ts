@@ -1,6 +1,7 @@
 import { canCreateProjectInEnvironment } from "@t3tools/client-runtime/operations/projects";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { AuthSourceControlWriteScope, resolveEnvironmentMachineKind } from "@t3tools/contracts";
+import { PROTECTED_RECORD_ORGANIZATION } from "@t3tools/contracts"; // Fork
 
 import type { EnvironmentOption } from "../components/BranchToolbar.logic";
 import { useEnvironments } from "../state/environments";
@@ -24,12 +25,21 @@ export function useAddProjectTargets(
     project.environmentId,
     ...(projectEnvironments ?? []).map((env) => env.environmentId),
   ]);
+  // Fork: nothing is copied from or to a computer with a protected project.
+  const isProtected = (environmentId: string) =>
+    environments.some(
+      (env) =>
+        env.environmentId === environmentId &&
+        env.serverConfig?.managedPolicy?.organization === PROTECTED_RECORD_ORGANIZATION,
+    );
+  if (isProtected(project.environmentId)) return [];
   return environments
     .filter(
       (environment) =>
         !hasProject.has(environment.environmentId) &&
         canClone.has(environment.environmentId) &&
         canCreateProjectInEnvironment(environment.connection.phase) &&
+        !isProtected(environment.environmentId) && // Fork
         environment.serverConfig !== null,
     )
     .map((environment) => ({

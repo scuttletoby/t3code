@@ -1,11 +1,15 @@
 {
-  "why": "`t3 app` writes the project's path as soon as it is connected, and on Windows another account can hold the pipe's name. Once the app has made its key, `connect` reaches upstream's code only after the other end proved that key (packages/shared/src/forkPipeProof.ts).",
+  "why": "`t3 app` writes the project's path as soon as it is connected, and on Windows another account can hold the pipe's name. Once the app has made its key, `connect` reaches upstream's code only after the other end proved that key (packages/shared/src/forkPipeProof.ts). #3229: With a protected project recorded, `t3 app` sends nothing to an app that has no key to prove itself with.",
   "added": [
     "readPipeKey, // Fork",
     "requirePipeProof, // Fork",
     "// Fork: once the app has made a key, whoever answers must prove it before the request is sent.",
     "const { stateDir } = input.address;",
     "const pipeKey = stateDir === undefined ? undefined : await readPipeKey(stateDir, input.userId);",
-    "if (pipeKey !== undefined) requirePipeProof(socket, pipeKey); // Fork"
+    "if (pipeKey !== undefined) requirePipeProof(socket, pipeKey); // Fork",
+    "import { APP_NOT_PROVEN, requireAppProof } from \"../fork/protectedGate.ts\"; // Fork",
+    "if (String(this.cause).includes(APP_NOT_PROVEN)) return APP_NOT_PROVEN; // Fork",
+    "if (pipeKey === undefined && input.address.keyNeeded) throw new Error(APP_NOT_PROVEN); // Fork",
+    "yield* requireAppProof(address, fallbackAddress); // Fork"
   ]
 }

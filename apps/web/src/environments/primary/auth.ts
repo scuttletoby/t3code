@@ -231,6 +231,7 @@ function readEnvironmentHttpErrorStatus(error: EnvironmentHttpCommonErrorType): 
     case "EnvironmentScopeRequiredError":
     case "EnvironmentOperationForbiddenError":
     case "EnvironmentConnectApprovalPendingError":
+    case "EnvironmentDeviceRefusedError": // Fork
       return 403;
     case "EnvironmentResourceNotFoundError":
       return 404;
