@@ -104,13 +104,16 @@ gh-cache callers --archive --jsonl > responses.jsonl
 ```
 
 The report combines recent local and named SSH hosts' records with T3 REST spans and service journal entries
-tagged `fork-github`. Repeat `--ssh` for more hosts. An unavailable host gives a warning and a nonzero exit.
+tagged `fork-github`. Repeat `--ssh` for more hosts. An unavailable host, or one whose answer has no usable record,
+gives a warning and a nonzero exit. A host that answers with nothing was idle and counts as complete. Clocks may
+differ by a minute.
 Use `--archive` for rotated T3 traces with zstdcat. Overlapping spans count once. Missing logs cannot be counted.
 Successful responses and 304s are separate. A passed-through command without response headers, including
 pagination, interactive writes or a run view, is one unknown command and may make many requests. Direct clients need their
 own instrumentation. Older kits ignore the extra fields.
 
-At or below `bulk_reserve` (default 1500 core requests), paginated REST reads, `run view`,
+At or below `bulk_reserve` (default 1500 core requests; a token whose hourly budget is under 5000 keeps the same
+share, so 300 of 1000), paginated REST reads, `run view`,
 `run watch`, and REST, run, workflow or release reads marked `GH_CACHE_BULK=1` exit 75 with the reset time.
 A sweep can also list one run's jobs at a time. At the same reserve, after five successful job lists
 in the last minute, another list exits 75. The wrapper checks the last 64 KiB of each stats file for

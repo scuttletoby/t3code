@@ -1326,7 +1326,11 @@ expires. The cooldown uses the failed run's completion time and works without a 
 
 When several machines use one Codex account, the newest valid reading of that account decides on all of them, full
 or free: T3 does not read an idle Codex account again by itself, so one machine can keep a reading from before a
-reset. Each pass asks this machine and every `remoteCodexUsage` reader once. Machines share an account only when
+reset. Each pass asks this machine and every `remoteCodexUsage` reader once. An older
+[relay](../agent-guards/README.md#usage-guard) gives no readings for a name its machine does not list, so it is asked
+again with the next name; update it where the names differ. Within a pass each account keeps its newest reading, with
+that reading's own time, also when a later question to the same machine fails; the machine that failed still holds.
+Machines share an account only when
 both cache files name the same email and workspace; the reader sends a hash of them, never the email. Everything
 else keeps the machine's own answer: an unknown account, a missing, corrupt or future-dated reading (a hold), a
 reader that does not answer, and an installed `t3_codex_usage.py` from before this rule. The filler stores nothing

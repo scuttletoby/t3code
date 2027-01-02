@@ -1,0 +1,5 @@
+- Change: Shared Codex usage readings (`fork-kit/common`): the newest valid reading of an account decides on every machine, also when its instance has another name there. A machine without inbound SSH answers through an outbound relay, which returns the readings of its allowed instances only and opens a dead link again.
+- Why: T3 does not read an idle Codex account again by itself, so one machine could start work on an account that another machine had already seen full.
+- Setting: none in T3; the usage guard's or slot filler's own config, and the relay's own config file
+- Default: only when configured
+- PR: [#2846](https://github.com/scuttletoby/t3code/issues/2846), [#3145](https://github.com/scuttletoby/t3code/pull/3145)
