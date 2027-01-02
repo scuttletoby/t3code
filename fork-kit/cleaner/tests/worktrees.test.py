@@ -487,6 +487,29 @@ class Worktrees(Case):
         self.assertEqual(self.delete_all(cfg, facts, plan.items)[0], 0)
         self.assertFalse(os.path.exists(tree))
 
+    def test_the_object_list_is_of_the_worktrees_own_repository_alone(self):
+        tree, sibling = self.finished(), self.finished('fix-2', number=8)
+        facts, other = self.facts(self.repo_cfg()), self.clone('other', into=self.mkdir('elsewhere'))
+        foreign, link = self.commit(other), os.path.join(tree, '.git')
+        with open(link, encoding='utf-8') as f:
+            own = f.read()
+        local = type(facts.local)
+        look = local._look_up
+
+        def swapped(*args, **options):
+            self.file(link, f'gitdir: {other}/.git\n')
+            try:
+                return look(*args, **options)
+            finally:
+                self.file(link, own)
+        with mock.patch.object(local, '_look_up', swapped), \
+                self.assertRaisesRegex(self.c.facts.Unreadable, 'local tip missing'):
+            facts.present(tree, [], required=[foreign])
+        self.assertNotIn(foreign, facts.local.objects(sibling))
+        # Where the main repository keeps its own files is no matter of its worktrees.
+        self.git(self.path('trees', 'base'), 'config', 'core.worktree', '../../no/such')
+        self.assertDeletes(self.planned(), tree)
+
     def test_git_removes_it_without_force(self):
         tree = self.finished()
         cfg = self.repo_cfg()

@@ -298,7 +298,7 @@ def _disk(cfg, db_bytes, add, live_version, target_sha):
         except journal.Refused as e:
             add('free disk', False, str(e))
             return
-        reflink = coldcopy.supports_reflink(data, backup_parent)
+        reflink = coldcopy.restores_by_reflink(data, backup_parent)
         if reflink:
             writes, why = space.for_check(cfg, live_version, target_sha, db_bytes)  # as rehearse and switch count
             need, have = writes + coldcopy.reflink_overhead(db_bytes) + floor, free(data)
