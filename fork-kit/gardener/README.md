@@ -252,6 +252,9 @@ All report only, and none needs root. Options as in each script's header.
   link cards on active threads. After seven days, reports those whose ID no run message in that thread named in
   the past seven days. The local report identifies the thread and card. Public reports only count them. A missing
   step file means no steps. An unreadable database or unknown step format fails the check.
+  With `stateDir` set, the “Check again” marks of the project's `repo` are also saved in
+  `<stateDir>/question-checks/`, where that server's “Waiting on you” page reads them. A dry run saves nothing. A
+  failed GitHub read keeps the last run's marks.
 - **label-hygiene**: open issues of `repos` (default the project's `repo`) that still carry `status:needs-labels`
   (the [label check](../labels/README.md#status) flagged a missing required group and nobody fixed it:
   `label-hygiene.needs-labels`, warn) or no label at all (the issue-labels workflow did not run for them:
