@@ -324,8 +324,8 @@ def _disk(cfg, copy_bytes, keep_bytes, install_bytes, *, has_migrations=True, re
             (os.path.join(cfg.home, 'runtime'), install_bytes,
              f'{os.path.basename(cfg.home)} {install_bytes // MB} MB'),
             (os.path.join(cfg.home, 'userdata'), *writes)]
-    why = space.short(cfg, work, space.rollback(cfg, copy_bytes, runtime_bytes, writes[0]), reflink,
-                      {} if floors is None else floors)
+    back = space.rollback(cfg, copy_bytes, runtime_bytes, writes[0]) + space.final_pass(cfg, copy_bytes, reflink)
+    why = space.short(cfg, work, back, reflink, {} if floors is None else floors)
     if why is not None:
         raise journal.Refused(f'{why}; nothing was changed')
 
@@ -1410,7 +1410,8 @@ def _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=None, 
                (cfg.state_dir, keep_bytes, f'kept old runtime {keep_bytes // MB} MB'),
                (os.path.join(cfg.home, 'runtime'), install_bytes, f'target runtime {install_bytes // MB} MB'),
                (os.path.join(cfg.home, 'userdata'), *writes)],
-              space.rollback(cfg, copy_bytes, space.old_runtime(cfg, live_version), writes[0]))]
+              space.rollback(cfg, copy_bytes, space.old_runtime(cfg, live_version), writes[0])
+              + space.final_pass(cfg, copy_bytes, reflink))]
     if need_rehearsal:
         grow, why = space.start(db_bytes)
         back = 0 if reflink else space.rollback_bytes(copy_bytes, copy_bytes + grow)

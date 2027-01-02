@@ -1388,20 +1388,17 @@ def _restore_room(copy_dir, home, files, want, keep, prior, floor_bytes):
                       f'besides){held_note(home, prior)}')
 
 
-def held_note(home, prior, whole=True):
+def held_note(home, prior):
     """For every refusal for a restore's room: what earlier restores left in the home, its size and the step that clears
     it; apart from that the kept files which the record `prior` of a restore stopped half-way names and must stay.
-    whole: the copy was read and is good. Else a temp file may be the last good one: to be moved too, not removed."""
+    Temp files are to be moved too, never removed: one may be the last good file of another copy, damaged since."""
     userdata, kept = os.path.join(home, 'userdata'), kept_files(home)
     named = {os.path.join(userdata, n) for n in _record_names(prior)}
     temps = [(p, _size(p)) for p in (os.path.join(userdata, n) for n in _leftover_temps(userdata))]
-    note = _room_note((), [k for k in kept if k[0] not in named] + temps * (not whole))
+    note = _room_note((), [k for k in kept if k[0] not in named] + temps)
     if named:
         note += ('; the record of the restore stopped half-way names these kept files (the old home, and what reruns '
                  f'kept): they must stay until it is done: {_sized([k for k in kept if k[0] in named])}')
-    if temps and whole:
-        note += (f'; {len(temps)} temp file(s) a stopped restore left, never the only copy of anything, hold '
-                 f'{_sized(temps)}. To clear them: rm -- {shlex.join(p for p, _ in temps)}')
     return note
 
 
@@ -1421,8 +1418,7 @@ def _replaced(userdata, names):
 
 def _leftover_temps(userdata):
     """Temp files of a restore stopped half-way (.<name>.golive-restore-<time>...): never in use (a temp is renamed
-    to its real name only once it is whole) and never the only copy of anything (the copy folder holds it, or the
-    home file it was being kept from is still there)."""
+    to its real name only once it is whole). What it was made from, the copy folder or a home file, was whole then."""
     return sorted(n for n in os.listdir(userdata) if n.startswith('.') and RESTORE_TEMP in n
                   and stat.S_ISREG(os.lstat(os.path.join(userdata, n)).st_mode))
 

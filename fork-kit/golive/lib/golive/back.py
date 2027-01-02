@@ -350,12 +350,13 @@ def restore_and_downgrade(run, cfg, adapter, copy_dir, *, automatic, lose_work_s
             margin = space.STOPPED_MARGIN + first
         files, want = coldcopy.plan_restore(copy_dir, cfg.home, from_home=cfg.home, version=old, floor_bytes=margin)
         copy_bytes = sum(files[n]['bytes'] for n in want)
-        if why := space.way_back(cfg, copy_dir, copy_bytes, runtime_bytes, down):
+        again = f'`t3-golive back --way w1 --lose-work-since {at}`'
+        if why := space.way_back(cfg, copy_dir, copy_bytes, runtime_bytes, down, again):
             raise OSError(why)
     except (coldcopy.Incomplete, coldcopy.WrongCopy, journal.Refused, RuntimeError, OSError, ValueError) as e:
         raise journal.Refused(f'the copy cannot be restored: {e}; nothing was changed') from None
     # the backstop: W1 would restore under a server it cannot stop
-    refuse_foreign(cfg, adapter, f'`t3-golive back --way w1 --lose-work-since {at}`')
+    refuse_foreign(cfg, adapter, again)
     why = _blind(cfg, adapter, old, at)  # before the runtime is put back and the pre hooks run (#580)
     if why is not None:
         raise journal.Refused(f'{why}; nothing was changed')
@@ -369,8 +370,8 @@ def restore_and_downgrade(run, cfg, adapter, copy_dir, *, automatic, lose_work_s
     def stop_restore_update():
         server = _server(cfg, adapter)
         # before the stop and before saying so: T3 must not stop without the marker, nor where the kit cannot tell
-        # the new launcher (handoff.handover_blind)
-        why = _running(adapter) and space.way_back(cfg, copy_dir, copy_bytes, 0)  # again: the pre hooks took time
+        # the new launcher (handoff.handover_blind). The room again: the pre hooks took time.
+        why = _running(adapter) and space.way_back(cfg, copy_dir, copy_bytes, 0, again=again)
         why = why or _blind(cfg, adapter, old, at, say) or coldcopy.open_gap(cfg.home)
         if why is not None:
             raise journal.Refused(f'{why}; T3 was not stopped')

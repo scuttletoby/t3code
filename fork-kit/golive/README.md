@@ -379,8 +379,8 @@ putting back the kept files the record names and removing the record. Putting ba
 a T3 ran on it after the stop, run the restore again instead (it keeps what that T3 wrote). The kit never
 removes kept files; `kept_files` lists them. Every refusal for a way back's room (`coldcopy.held_note`) names them with
 their sizes and the `mv` that clears them, apart from that the ones the record of a restore stopped half-way names, which
-must stay, and the leftover temp files with the `rm` for them. The refusals of `rollout` and `switch` for that room are
-among them. They have read no copy, so a temp file could be the last good one: there the `mv` covers the temp files too.
+must stay. The refusals of `rollout` and `switch` for that room are among them. The `mv` covers the leftover temp files
+too: one may come from another copy that was damaged since, and then be its last good file.
 Nothing is named when the full disk is not the one that holds `userdata`, and a record that cannot be read is named
 instead: which kept files must stay is then not known.
 
@@ -1085,8 +1085,10 @@ names the figure and whether it is measured, the starting reserve or the full si
 All room for W1 is judged before T3 stops. What it can write at most, as plain copies: the copy's files, a kept copy of
 every file they replace (WAL and `-shm` included, grown by what the migration may write), the old runtime when it must
 be put back, and 1 GiB for records, settings and small files (on each of the two disks, when the runtimes are on another
-one than `userdata`). `rollout` and `switch` (`space.short`) keep free on a disk, after the copy, the runtimes and the
-migration:
+one than `userdata`). On a disk where a write in place takes new blocks (reflinks, or any btrfs) the switch's final pass
+over the pre-copy is counted too, at the copy's full size: it writes each 4 MiB block again in which T3 changed a page,
+and it does so after the last look. `rollout` and `switch` (`space.short`) keep free on a disk, after the copy, the
+runtimes and the migration:
 
 - where a restore's files will be reflinks (`coldcopy.restores_by_reflink`, the answer the restore itself goes by): the
   larger of the floor with the reflinks' overhead, and those bytes. A way back is what the reserve is for, so it may use
@@ -1094,9 +1096,12 @@ migration:
 - elsewhere: the floor and those bytes.
 
 W1 itself (`space.way_back`), by hand or after a failed switch, asks only for those same bytes and never for the floor: a
-failed switch often leaves a T3 that runs but never got ready. Without that room it refuses before the stop. With T3 down
-it asks for what the restore will really write (reflinks' overhead where it can) and half the 1 GiB, so that a few bytes
-written since the last look do not keep T3 down. A missing old runtime is counted before it is put back, less what a
+failed switch often leaves a T3 that runs but never got ready. Without that room it refuses before the stop. The 1 GiB
+goes down in two equal steps once a switch has begun: W1 asks for 768 MB of it while T3 runs, and with T3 down for
+512 MB and what the restore will really write (reflinks' overhead where it can). So the kit's own small writes since the look
+before (the file ends of a runtime, records, logs) never make a way back refuse. What T3 itself writes meanwhile has no
+bound. Where that took the room, the refusal says how much less the same way back needs once T3 is stopped, and gives
+that step when so much is free. A missing old runtime is counted before it is put back, less what a
 put-back stopped half-way left (that goes first). W1's own checks delete nothing: in that count the temp files of a
 stopped restore still hold their room. `restore()` removes them, under its lock and once the copy and the record are
 found good; without room W1 refuses and names them.

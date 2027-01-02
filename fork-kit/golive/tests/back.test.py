@@ -3,7 +3,7 @@ manager is faked, the T3 home is a temp folder, a stub t3 acts as the fork build
 nightly. Nothing here stops, starts, reads or calls a real T3 or its port.
 python3 -I -B fork-kit/golive/tests/back.test.py
 """
-import errno, hashlib, io, json, os, re, shutil, socket, subprocess, sys, unittest
+import errno, hashlib, io, json, os, re, shlex, shutil, socket, subprocess, sys, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -568,7 +568,7 @@ class W1(BackBase):
         kept = space.tree_bytes(os.path.join(keptruntime.kept_dir(config.load(), fx.LIVE), 'runtime'))
         self.assertGreater(kept, 0)
         files, want = coldcopy.plan_restore(self.copy, self.m.home, from_home=self.m.home, version=fx.LIVE)
-        plain = (sum(files[n]['bytes'] for n in want) + space.ROLLBACK_MARGIN
+        plain = (sum(files[n]['bytes'] for n in want) + space.RUNNING_MARGIN
                  + sum(os.path.getsize(os.path.join(data, n)) for n in coldcopy._replaced(data, coldcopy.DEFAULT_RESTORE)))
         room = {}
         left = [self.m.write(f'home/userdata/{n}', b'left') for n in (
@@ -590,21 +590,23 @@ class W1(BackBase):
                     room[short] -= 1
                     with self.assertRaisesRegex(journal.Refused, 'way back') as e:
                         self.back('w1', lose_work_since=self.at)
-                    for step in (f'mv -n -- {left[0]} <', f'rm -- {left[1]}'):
-                        self.assertIn(step, str(e.exception))
+                    self.assertIn(f'mv -n -- {shlex.join(left)} <', str(e.exception))
+                    self.assertIn(f'at once run `t3-golive back --way w1 --lose-work-since {self.at}`',
+                                  str(e.exception))
                     self.assertEqual(self.started(), steps)
                     self.assertFalse({'stop', 'disable'} & set(self.calls()[before:]))
                     self.assertEqual(self.live_version(), fx.TARGET)
                     shutil.rmtree(self.m.path(f'home/runtime/versions/{fx.LIVE}'), ignore_errors=True)
             before = len(self.calls())
             # what is written between the last look and the restore does not keep T3 down
-            room = {'first': plain + kept, 'paused': plain, 'stopped': plain - space.STOPPED_MARGIN}
+            step = space.RUNNING_MARGIN - space.STOPPED_MARGIN
+            room = {'first': plain + kept, 'paused': plain, 'stopped': plain - step}
             with self.assertRaisesRegex(Exception, 'full'), \
                     mock.patch.object(coldcopy, '_write_mark', side_effect=OSError('full')):
                 self.back('w1', lose_work_since=self.at)
             # T3 is down now. The leftovers are no reason to refuse: restore() removes them, then looks.
             self.assertTrue(coldcopy._leftover_temps(data))
-            room = dict.fromkeys(room, plain - space.STOPPED_MARGIN)
+            room = dict.fromkeys(room, plain - step)
             self.assertEqual(self.back('w1', lose_work_since=self.at)['version'], fx.LIVE)
         self.assertEqual(self.db(), self.copied)
 
@@ -647,8 +649,7 @@ class W1(BackBase):
                     self.assertEqual(self.started(), [])
                     self.assertFalse(os.path.exists(os.path.join(versions, fx.LIVE)))
                     self.assertEqual(temp.read_bytes(), good)
-                    # only of a copy that was read and is good is a temp file named as one to remove
-                    self.assertEqual(f'rm -- {temp}' in str(e.exception), name == 'one byte short')
+                    self.assertEqual(f'mv -n -- {temp} <' in str(e.exception), name == 'one byte short')
                 size = room
                 source.write_bytes(good)
                 mark.unlink(missing_ok=True)
