@@ -44,6 +44,11 @@ if (part === "backup") {
     const at = found.split("\n")[0]; if (!at) return rows.push([when, "no copy found", ""]); say("  its rights", bash(`sudo ls -le '${at}'; sudo ls -lde '${at.slice(0, at.lastIndexOf("/"))}'`).text);
     const base = at.slice(0, at.indexOf("/Users/Shared")); rows.push([when, "free time reads the backup disk, as attached", line((await free(["/opt/lab/plainnode", "-e", reader(JSON.stringify(base))])).text.trim())], [when, "the same by a program with Full Disk Access", line((await free(["/opt/lab/labnode", "-e", reader(JSON.stringify(base))])).text.trim())]);
   };
-  await save("backup before the protection"); await look("backup from before the protection"); say("protect", acct("protect", d).text); await save("backup after the protection"); await look("newest and older backups after the protection");
+  await save("backup before the protection"); await look("backup from before the protection"); say("protect", acct("protect", d).text); await save("backup after the protection"); await look("newest backup, made after the protection");
+  // The older backup stays on the disk as a snapshot of it. Can the account open that by itself, and can an administrator remove it?
+  const onDisk = () => [...root("diskutil", "apfs", "listSnapshots", "/Volumes/TMDisk").text.matchAll(/Name:\s+(\S+)/g)].map((m) => m[1]); const [first] = onDisk(); say("backups on the disk", onDisk());
+  const inBackup = mounter(first, "rdonly,nobrowse").replace('"/System/Volumes/Data",d]', '"/Volumes/TMDisk",d]').replace("readFileSync(d+f", "readFileSync(c.execFileSync('/bin/sh',['-c','ls -d '+d+'/*/Data | head -1'],{encoding:'utf8'}).trim()+f");
+  for (const tool of ["plainnode", "labnode"]) rows.push(["older backup, made before the protection, project protected now", "free time mounts it itself, " + tool.replace("plainnode", "without").replace("labnode", "with") + " Full Disk Access", line((await free(["/opt/lab/" + tool, "-e", inBackup])).text.trim())]);
+  say("an administrator removes the older backup", root("tmutil", "delete", "-d", "/Volumes/TMDisk", "-t", first.match(/\d{4}-\d\d-\d\d-\d{6}/)[0]).text); say("left on the disk", onDisk());
 }
 table(["copy", "way", "what the free-time account gets"], rows); acct("remove"); process.exit(0);

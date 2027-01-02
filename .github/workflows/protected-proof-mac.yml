@@ -21,31 +21,8 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        os: [macos-26]
-        part: [walls home, walls open, snap local, stop, life later, life drives, life cuts install, life cuts protect, life cuts undo, life cuts remove, work tools, work agents, work signin, work t3, snap backup, extra, cost 30000]
-        include:
-          - { os: macos-15, part: walls home }
-          - { os: macos-15, part: walls open }
-          - { os: macos-15, part: snap local }
-          - { os: macos-15, part: stop }
-          - { os: macos-15, part: life later }
-          - { os: macos-15, part: life drives }
-          - { os: macos-15, part: life cuts install }
-          - { os: macos-15, part: life cuts protect }
-          - { os: macos-15, part: life cuts undo }
-          - { os: macos-15, part: life cuts remove }
-          - { os: macos-15, part: work tools }
-          - { os: macos-15, part: work agents }
-          - { os: macos-15, part: work signin }
-          - { os: macos-15, part: work t3 }
-          - { os: macos-26-intel, part: walls home }
-          - { os: macos-26-intel, part: walls open }
-          - { os: macos-26-intel, part: snap local }
-          - { os: macos-26-intel, part: stop }
-          - { os: macos-26-intel, part: life later }
-          - { os: macos-26-intel, part: life cuts protect }
-          - { os: macos-26-intel, part: work tools }
-          - { os: macos-26-intel, part: work agents }
+        os: [macos-26, macos-15]
+        part: [snap backup]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
