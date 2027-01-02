@@ -11,7 +11,9 @@ agents = "agents" in sys.argv
 r = in_unit("%s bash $HOME/free-work.sh" % ("LAB_AGENTS=1" if agents else ""), 500); say("ended", r)
 log = open(FREE + "/work.log").read(); print("| work | works | time | answer |\n| --- | --- | --- | --- |\n" + log, flush=True)
 bad = [l.split("|")[1].strip() for l in log.split("\n") if re.search(r"\| NO \d", l)]
-if agents:
+if agents and os.uname().machine != "x86_64":
+    say("T3 itself", "not tried: the release has no Linux build for this processor")
+elif agents:
     exe = sh("find %s/t3 -name t3 -type f -perm -u+x | head -1" % FREE)[1]
     # Today's T3 refuses the new key everywhere, so for this one look the note is written in today's words.
     put("/etc/t3code/policy.json", '{"schemaVersion":1,"organization":"This computer"}', who="root")

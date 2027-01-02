@@ -16,7 +16,7 @@ users:
     lock_passwd: false
     ssh_authorized_keys: ["%s"]
 bootcmd:
-  - sed -i 's/^root:!*:/root:*:/' /etc/shadow
+  - grep -q '^root:!' /etc/shadow && sed -i 's/^root:!*:/root:*:/' /etc/shadow; sync
 """ % open("key.pub").read().strip())
 open("meta-data", "w").write("instance-id: lab\nlocal-hostname: lab\n")
 must("genisoimage -quiet -output seed.iso -volid cidata -joliet -rock user-data meta-data")
@@ -35,7 +35,9 @@ def up():
         if vin("true", 10)[0] == 0:
             return time.time() - began
         time.sleep(1)
-    print(open("serial.log", errors="replace").read()[-3000:]); raise SystemExit("LAB BROKE: the virtual machine does not answer")
+    print(open("serial.log", errors="replace").read()[-1500:]); vm.kill(); vm.wait()
+    print(run("modprobe nbd max_part=16; qemu-nbd -r -c /dev/nbd0 disk.img; sleep 2; lsblk -f /dev/nbd0; mkdir -p /mnt/look; for p in /dev/nbd0p*; do mount -o ro,norecovery $p /mnt/look 2>/dev/null || mount -o ro $p /mnt/look || continue; find /mnt/look/etc /mnt/look/usr/local/lib /mnt/look/root -xdev -type f -size 0 -mmin -60 -ls; ls -la /mnt/look/etc/shadow /mnt/look/etc/passwd /mnt/look/root/.ssh /mnt/look/etc/ssh; tail -n 15 /mnt/look/var/log/secure; umount /mnt/look; done; qemu-nbd -d /dev/nbd0").stdout.decode("utf-8", "replace")[-6000:])
+    sys.stdout.flush(); raise SystemExit("LAB BROKE: the virtual machine does not answer")
 
 
 SSH = "-i key -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
@@ -83,7 +85,8 @@ if "boot" in parts:
     ask = "mkdir -p /etc/systemd/system/multi-user.target.wants && ln -sf ../t3code-free.service /etc/systemd/system/multi-user.target.wants/ && systemctl daemon-reload"
     state = "cat /proc/sys/kernel/random/boot_id | cut -c1-8; systemctl is-active t3code-free; test -e /var/lib/t3code-free/was-here && echo AGENTS-RAN"
     for step in ("policy", "account", "units", "rights-half", "checked", "done"):
-        vin("rm -f /run/lab-held; (LAB_HOLD=%s setsid nohup %s %s >/root/hold.log 2>&1 &)" % (step, G, SETUP))
+        # Saved first: only what setup itself changes is at stake in the power cut.
+        vin("sync; rm -f /run/lab-held; (LAB_HOLD=%s setsid nohup %s %s >/root/hold.log 2>&1 &)" % (step, G, SETUP))
         for _ in range(120):
             if vin("test -e /run/lab-held")[0] == 0:
                 break
@@ -107,12 +110,16 @@ if "boot" in parts:
     vin("rm /etc/systemd/system/multi-user.target.wants/t3code-free.service; chmod 755 /srv/games/Quiet-Otter; rm /var/lib/t3code-free/was-here; " + ask + "; sync; reboot", 20); time.sleep(8); up(); time.sleep(4)
     s = vin(state)[1]; rightly("restart after the rights were opened: does not start", "\nactive" not in s and "AGENTS-RAN" not in s, s)
     vin(G + "repair; rm /etc/systemd/system/multi-user.target.wants/t3code-free.service; systemctl daemon-reload")
-    vin("loginctl enable-linger lab-person; d=/home/lab-person/.config/systemd/user; mkdir -p $d/default.target.wants; printf '[Service]\\nType=oneshot\\nExecStart=%s /srv/ask.py start\n' > $d/work.service; ln -sf ../work.service $d/default.target.wants/; chown -R lab-person /home/lab-person/.config; sync; reboot" % PY, 20); time.sleep(8); up(); time.sleep(6)
-    s = vin(state)[1]; rightly("restart, nobody signed in: the person's own user service with linger starts it over the socket", "\nactive" in s, [s, vin("journalctl _UID=$(id -u lab-person) -n 4 --no-pager -o cat")[1]])
+    vin("loginctl enable-linger lab-person; d=/home/lab-person/.config/systemd/user; mkdir -p $d/default.target.wants; printf '[Service]\\nType=oneshot\\nExecStart=%s /srv/ask.py start\n' > $d/work.service; ln -sf ../work.service $d/default.target.wants/; chown -R lab-person /home/lab-person/.config; sync; reboot" % PY, 20); time.sleep(8); up(); began = time.time()
+    while time.time() - began < 60 and "\nactive" not in vin(state)[1]:
+        time.sleep(2)
+    s = vin(state)[1]
+    print("## its own service after the start: %d s; %s" % (time.time() - began, vin("u=$(id -u lab-person); ls -lZ /var/lib/systemd/linger; loginctl show-user lab-person -p Linger -p State; systemctl status user@$u --no-pager -n 12; journalctl -b -u systemd-logind --no-pager -n 8 -o cat; ausearch -m avc -ts boot 2>/dev/null | tail -5")[1][-2500:]))
+     rightly("restart, nobody signed in: the person's own user service with linger starts it over the socket", "\nactive" in s, [s, vin("journalctl _UID=$(id -u lab-person) -n 4 --no-pager -o cat")[1]])
     user = vin("printf '[Service]\\nUser=t3free\\nExecStart=/bin/true\\n' > /home/lab-person/.config/systemd/user/other.service; setpriv --reuid lab-person --regid lab-person --init-groups env XDG_RUNTIME_DIR=/run/user/$(id -u lab-person) sh -c 'systemctl --user daemon-reload; systemctl --user start other; systemctl --user show other -p ExecMainStatus -p Result'")[1]
-    rightly("a user service of the person cannot run as the second account", "Result=success" not in user, user)
+    rightly("a user service of the person cannot run as the second account", "ExecMainStatus=216" in user, user)
     for step in ("undo-record", "undo-rights", "undo-account"):
-        vin("rm -f /run/lab-held; (LAB_HOLD=%s setsid nohup %s undo >/root/hold.log 2>&1 &)" % (step, G))
+        vin("sync; rm -f /run/lab-held; (LAB_HOLD=%s setsid nohup %s undo >/root/hold.log 2>&1 &)" % (step, G))
         for _ in range(60):
             if vin("test -e /run/lab-held")[0] == 0:
                 break
