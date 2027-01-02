@@ -2,4 +2,4 @@
 - Why: Sending into the limit only made a failed turn, and the message had to be sent again by hand.
 - Setting: none
 - Default: on
-- PR: [#3116](https://github.com/scuttletoby/t3code/issues/3116)
+- PR: [#3370](https://github.com/scuttletoby/t3code/pull/3370)
