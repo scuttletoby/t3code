@@ -652,11 +652,7 @@ class Archive(unittest.TestCase):
             self.assertEqual(self.check()["unverified"], 1)
             self.assertEqual(self.restored()[0][1].read_bytes(), LINE)
 
-    def test_upgrade_keeps_sealed_history_and_rolls_back_with_scan(self):
-        file = self.claude()
-        self.capture()
-        file.write_bytes(LINE * 2)
-        self.capture()
+    def version_one(self):
         # Rebuild the original v1 head over the actual ordered revision bytes.
         key = (self.archive / "inventory.key").read_bytes()
         chain = hmac.new(key, digestmod="sha256")
@@ -669,6 +665,26 @@ class Archive(unittest.TestCase):
             chain.update(str(captured).encode())
             db.execute("ALTER TABLE head DROP COLUMN scan")
             db.execute("UPDATE head SET version=1, seal=?", (chain.digest(),))
+        return db
+
+    def old_copy(self, *ids):
+        project = self.root / "old sync/project"
+        project.mkdir(parents=True, exist_ok=True)
+        for i in ids:
+            (project / f"{i}.jsonl").write_bytes(LINE.replace(ID.encode(), i.encode()))
+        return project
+
+    def import_copy(self, *ids, **changed):
+        request = dict(provider="claude", origin="old", owner="user", account="one")
+        request.update(root=str(self.root / "old sync"), note="old sync", ids=list(ids), reserveBytes=0)
+        return vault.run("import", self.archive, request | changed)
+
+    def test_upgrade_keeps_sealed_history_and_rolls_back_with_scan(self):
+        file = self.claude()
+        self.capture()
+        file.write_bytes(LINE * 2)
+        self.capture()
+        db = self.version_one()
         self.assertEqual(vault.run("verify", self.archive)["verifiedRevisions"], 3)
         save = vault.Inventory.save_scan
 
@@ -1028,6 +1044,81 @@ class Archive(unittest.TestCase):
         scan(1, 1, red=True, late=(1, 0))
         accept(late, reason="deleted again before capture")
         scan(1, 1, red=False, late=(1, 1))
+
+    def test_imported_copy_names_its_source_and_stays_archived_only(self):
+        project = self.claude().parent
+        root = self.source("history")
+        self.cfg["sources"][-1]["origin"] = "old"
+        with closing(sqlite3.connect(root / "history.sqlite")) as db, db:
+            db.execute("CREATE TABLE sessions(machine,source,account,session_id,is_subagent)")
+            db.execute("INSERT INTO sessions VALUES('old','claude','one',?,0)", (ID,))
+        self.assertEqual(self.capture()["missingHistory"], 1)
+        captured = self.version_one().execute("SELECT captured FROM head").fetchone()
+        sidecar = f"project/{ID}/subagents/agent-a.jsonl"
+        (self.old_copy(ID) / ID / "subagents").mkdir(parents=True)
+        (self.root / "old sync" / sidecar).write_bytes(b"{}\n")
+        result = self.import_copy(ID, sidecar)
+        self.assertEqual((result["imported"], vault.incomplete(result)), (2, False))
+        with closing(sqlite3.connect(self.archive / "originals.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT captured FROM head").fetchone(), captured)
+        shutil.rmtree(self.root / "old sync")
+        for result in (self.capture(), self.check()):
+            self.assertEqual((result["archivedOnly"], result["missing"]), (2, 0))
+            self.assertFalse(vault.incomplete(result))
+
+        # Check saw this one in a registered folder before it was lost.
+        late = ID.replace("1", "2")
+        path = project / f"{late}.jsonl"
+        path.write_bytes(LINE.replace(ID.encode(), late.encode()))
+        self.check()
+        path.unlink()
+        self.assertEqual(self.capture()["unverified"], 1)
+        self.old_copy(late)
+        self.import_copy(late, origin="local")
+        for result in (self.capture(), self.check()):
+            self.assertEqual(result["archivedOnly"], 3)
+            self.assertFalse(vault.incomplete(result))
+        self.assertEqual(
+            [(i["identity"][1], i.get("source"), p.read_bytes()) for i, p in self.restored()],
+            [
+                ("local", None, LINE),
+                ("old", "old sync", LINE),
+                ("old", "old sync", b"{}\n"),
+                ("local", "old sync", LINE.replace(ID.encode(), late.encode())),
+            ],
+        )
+
+    def test_import_adds_the_whole_list_or_nothing(self):
+        other, absent = (ID.replace("1", n) for n in "23")
+        project = self.old_copy(ID, other)
+
+        def refused(*ids, **counts):
+            before = (self.archive / "originals.sqlite").read_bytes()
+            with self.assertRaises(vault.Refused) as caught:
+                self.import_copy(*ids)
+            self.assertEqual(caught.exception.counts, counts)
+            self.assertEqual((self.archive / "originals.sqlite").read_bytes(), before)
+
+        refused(ID, other, neverCaptured=1)
+        self.claude()
+        self.capture()
+        refused(ID, notListed=1)
+        refused(ID, other, absent, notFound=1)
+        (project / "unknown.bin").write_bytes(b"x")
+        refused(ID, other, skipped=1)
+        (project / "unknown.bin").unlink()
+        whole = (project / f"{other}.jsonl").read_bytes()
+        (project / f"{other}.jsonl").write_bytes(whole[:-1])
+        refused(ID, other, torn=1, unverified=1)
+        (project / f"{other}.jsonl").write_bytes(whole)
+        with (
+            patch.object(vault.Inventory, "verify", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.import_copy(ID, other)
+        self.assertEqual(self.import_copy(ID, other)["imported"], 2)
+        refused(ID, other, alreadyArchived=2)
+        self.assertFalse(vault.incomplete(self.check()))
 
     def test_drain_captures_marked_updates_before_pruning(self):
         db = self.t3()

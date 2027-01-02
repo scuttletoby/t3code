@@ -32,6 +32,14 @@ def require(ok):
         raise ValueError("invalid archive")
 
 
+class Refused(ValueError):
+    """An import that changed nothing. Carries counts only, never an ID or a path."""
+
+    def __init__(self, **counts):
+        super().__init__()
+        self.counts = {k: v for k, v in counts.items() if v}
+
+
 def item_name(identity):
     # Provider, origin, owner, account and native ID, without the kind of file.
     return (*identity[:4], identity[5])
@@ -68,6 +76,7 @@ class Inventory:
         self.registered = set()
         self.provider_scopes = set()
         self.unread = set()
+        self.note = None
 
     def digest(self, data):
         return hmac.digest(self.key, data, "sha256").hex()
@@ -293,6 +302,40 @@ class Inventory:
         self.state["acceptedPromptGaps"] = list(self.accepted.items())
         self.counts["acceptedPromptGaps"] = len(self.accepted)
 
+    def import_copy(self, request):
+        # Another copy, not the original. The sealed note keeps the two apart.
+        note, ids = request["note"], request["ids"]
+        require(isinstance(note, str) and note.strip())
+        require(isinstance(ids, list) and ids and all(isinstance(i, str) for i in ids))
+        scope = tuple(request[k] for k in ("provider", "origin", "owner", "account"))
+        # Only a scan may start a history. Its time decides whether the archive is stale.
+        if not self.captured:
+            raise Refused(neverCaptured=1)
+        listed = {(*scope, i) for i in ids}
+        stored = {item_name(k) for k in self.latest if k[0] != "registry"}
+        self.begin_scan(request)
+        self.note = note
+        sources.collect_copy(scope, request["root"], self)
+        found = {item_name(k) for k in self.observed}
+        unread = ("conflicts", "duplicates", "locked", "skipped", "torn", "unresolved", "unverified")
+        refused = Counter({k: self.counts[k] for k in unread})
+        refused.update(
+            alreadyArchived=len(listed & stored),
+            notFound=len(listed - found),
+            notListed=len(found - listed),
+            unverified=len(self.failed | self.busy | self.retries.keys() & self.observed.keys()),
+        )
+        if any(refused.values()):
+            raise Refused(**refused)
+        # These items are no longer lost, accepted as lost, or waiting for another read.
+        for key, name in (("losses", tuple), ("acceptedLosses", lambda e: tuple(e[0]))):
+            self.state[key] = [e for e in self.state.get(key, []) if name(e) not in found]
+        self.state["retries"] = [
+            e for e in self.state.get("retries", []) if item_name(e[0]) not in found
+        ]
+        self.counts["imported"] = len(found)
+        self.save_state()
+
     def save_state(self):
         state = encode(self.state)
         if self.version == 1:
@@ -363,6 +406,8 @@ class Inventory:
             "digest": digest.hexdigest(),
             "blocks": blocks,
         }
+        if self.note:
+            item["source"] = self.note
         duplicate = identity in self.observed
         if duplicate:
             self.verified.pop(identity, None)
@@ -410,8 +455,11 @@ class Inventory:
             k
             for k in absent
             if len(k) == 6
-            and k[:4] in self.provider_scopes
-            and k[4] in ("session", "sidecar")
+            and (
+                # An imported copy has no provider folder of its own to come back to.
+                "source" in self.latest[k]
+                or (k[:4] in self.provider_scopes and k[4] in ("session", "sidecar"))
+            )
             and k not in self.retries
             and k not in self.failed
         }
@@ -500,11 +548,11 @@ def run(action, folder, config=None, output=None, *, seen=None, retry=False):
     validate_store(folder)
     key = (folder / "inventory.key").read_bytes()
     require(len(key) == 32)
-    write = action == "capture"
+    write = action in ("capture", "import")
     if write and shutil.disk_usage(folder).free < config.get("reserveBytes", 8 * 2**30):
         raise OSError("space")
     scan = action in ("capture", "check")
-    modify = scan or action == "accept-gaps"
+    modify = scan or action in ("accept-gaps", "import")
     mode = "rw" if modify else "ro"
     uri = (folder / "originals.sqlite").absolute().as_uri() + "?mode=" + mode
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
@@ -515,6 +563,8 @@ def run(action, folder, config=None, output=None, *, seen=None, retry=False):
         after = db.execute("SELECT coalesce(max(n),0) FROM revisions").fetchone()[0] if retry else None
         if action == "accept-gaps":
             archive.accept_gaps(config)
+        if action == "import":
+            archive.import_copy(config)
         if scan:
             archive.begin_scan(config)
             sources.scan(config, archive)
@@ -663,6 +713,7 @@ def main():
         choices=(
             "init",
             "accept-gaps",
+            "import",
             "capture",
             "check",
             "verify",
@@ -681,7 +732,7 @@ def main():
         config = (
             json.loads(args.argument.read_bytes())
             if args.action
-            in ("accept-gaps", "capture", "check", "due", "after-drain", "status")
+            in ("accept-gaps", "import", "capture", "check", "due", "after-drain", "status")
             else None
         )
         if args.action in ("due", "after-drain", "status"):
@@ -693,6 +744,9 @@ def main():
         counts = run(args.action, args.target, config, output)
         print(json.dumps(dict(counts), sort_keys=True))
         return int(incomplete(counts))
+    except Refused as exc:
+        print(json.dumps({"failed": 1, "error": "Refused", **exc.counts}, sort_keys=True))
+        return 2
     except Exception as exc:  # noqa: BLE001 - all input failures must be redacted
         # Never pass SQLite errors, source paths, config, or malformed prompt fragments to the journal.
         print(json.dumps({"failed": 1, "error": type(exc).__name__}))
