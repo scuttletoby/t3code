@@ -66,15 +66,22 @@ func write(_ data: Data, to path: String, mode: mode_t) throws {
   else { throw Reason.stepFailed(step: "write \(path): \(String(cString: strerror(errno)))") }
 }
 
-func sysctlText(_ name: String) -> String {
-  var size = 0
-  sysctlbyname(name, nil, &size, nil, 0)
-  var bytes = [CChar](repeating: 0, count: max(size, 1))
-  sysctlbyname(name, &bytes, &size, nil, 0)
-  return String(cString: bytes)
+/// The lab's own build can pretend, to hear the refusal of a Mac that is not there.
+private func pretended(_ name: String) -> String? {
+  #if LAB
+    return ProcessInfo.processInfo.environment[name]
+  #else
+    return nil
+  #endif
 }
 
-func sysctlFlag(_ name: String) -> Bool {
-  var value: Int32 = 0, size = MemoryLayout<Int32>.size
-  return sysctlbyname(name, &value, &size, nil, 0) == 0 && value != 0
+func systemVersion() -> String {
+  if let pretended = pretended("LAB_VERSION") { return pretended }
+  var bytes = [CChar](repeating: 0, count: 64), size = 64
+  return sysctlbyname("kern.osproductversion", &bytes, &size, nil, 0) == 0 ? String(cString: bytes) : ""
+}
+
+func isAppleChip() -> Bool {
+  var value: Int32 = 0, size = 4
+  return sysctlbyname("hw.optional.arm64", &value, &size, nil, 0) == 0 && value != 0
 }

@@ -1,0 +1,112 @@
+name: Fork protected Mac
+
+# Fork only (#3229). The Mac program for protected projects (native/protected-mac) against real accounts, disks and
+# attacks, on GitHub's hosted Macs: free for a public repository, thrown away after each job, and the only machines
+# its lab runs on (lab/run.sh refuses any other). Every attack runs first without the wall and has to work, then
+# with it and has to fail; every step of setup, undo and repair is cut off once and run again. Made-up files and
+# sign-ins only. A pull request that changes these files runs it; a manual run checks main. Never a required check.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/fork-protected-mac.yml
+      - native/protected-mac/**
+      - packages/shared/src/forkPipeProof.ts
+      - packages/shared/src/desktopAppControl.ts
+      - apps/server/src/fork/pipeProof.test.ts
+      - apps/server/src/cli/app.ts
+      - apps/server/src/cli/managedChatGptToken.ts
+      - apps/desktop/src/app/forkPipeProof.test.ts
+  workflow_dispatch:
+
+# No token: the checkout is the public repository over plain git.
+permissions: {}
+
+concurrency:
+  group: fork-protected-mac-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  outside_pr:
+    name: Outside pull request
+    if: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Refuse an outside pull request
+        run: |
+          echo "::error::outside PR: not tested here; a maintainer must review"
+          exit 1
+
+  lab:
+    name: ${{ matrix.part }} (${{ matrix.os }})
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15]
+        part:
+          - walls home
+          - walls open
+          - copies local
+          - copies backup
+          - stop
+          - cuts setup 1/2
+          - cuts setup 2/2
+          - cuts undo
+          - cuts repair
+          - later
+          - refuse
+          - cost 100000
+          - signin
+        include:
+          - { os: macos-26-intel, part: refuse }
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          sparse-checkout: native/protected-mac
+
+      - name: Attack it
+        env:
+          PART: ${{ matrix.part }}
+        run: bash native/protected-mac/lab/run.sh $PART
+
+  pipes:
+    name: pipes (${{ matrix.os }})
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15]
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1
+        with:
+          node-version-file: package.json
+          cache: true
+          run-install: |
+            args:
+              - --filter=t3...
+              - --filter=@t3tools/desktop...
+
+      - name: The pipe proof's own tests, on a Mac
+        run: vp test run apps/server/src/fork/pipeProof.test.ts apps/desktop/src/app/forkPipeProof.test.ts
+
+      - name: A second account takes the sockets
+        if: ${{ !cancelled() }}
+        run: bash native/protected-mac/lab/run.sh pipes

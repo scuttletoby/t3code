@@ -8,6 +8,10 @@ struct Report {
   var kept: String?
   var setUp = true
   var files = 0
+  /// Somebody is signed in at a window of this Mac.
+  var window = false
+  /// The file system of each closed folder's drive, by the folder's path.
+  var drives: [String: String] = [:]
 }
 
 /// Where a folder above starts to be the Mac's own, closed to changes by everybody but an administrator.
@@ -30,8 +34,8 @@ private func above(_ state: State) -> [(path: String, rights: UInt32)] {
 // MARK: what may be set up at all
 
 private func refuseMachine() throws {
-  if !sysctlFlag("hw.optional.arm64") { throw Reason.kindNotBuilt(kind: "a Mac with an Intel chip") }
-  let version = sysctlText("kern.osproductversion")
+  if !isAppleChip() { throw Reason.kindNotBuilt(kind: "a Mac with an Intel chip") }
+  let version = systemVersion()
   let major = Int(version.split(separator: ".").first ?? "") ?? 0
   // The versions the attacks ran on (.github/workflows/fork-protected-mac.yml).
   if major > 26 { throw Reason.versionNotProven(system: "macOS \(version)", tested: "26") }
@@ -254,6 +258,8 @@ private func rootsClosed(_ state: State, _ free: FreeAccount) -> Bool {
 /// Looks at everything, changes nothing but the list of backup disks seen to be clean.
 private func test(_ state: inout State, recordToo: Bool) throws -> Report {
   var report = Report(folders: state.folders)
+  var console = stat()
+  report.window = stat("/dev/console", &console) == 0 && console.st_uid != 0
   let say = { (reason: Reason, detail: String) in report.faults.append((reason, detail)) }
   if state.check != 1 { say(.recordOtherCheck, "check \(state.check)") }
   if state.phase != .protected { say(.setupNotFinished, "phase \(state.phase.rawValue)") }
@@ -283,6 +289,7 @@ private func test(_ state: inout State, recordToo: Bool) throws -> Report {
       say(.folderChanged(folder: folder.path), "")
       continue
     }
+    report.drives[folder.path] = opened.drive.formatName
     do { try refuseDrive(opened.drive, of: folder.path) } catch let reason as Reason { say(reason, folder.path) }
     if !rootClosed(opened, state, free) {
       closed = false

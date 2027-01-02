@@ -6,6 +6,9 @@ struct Drive {
   let format: String
   let local: Bool
   let owners: Bool
+  var formatName: String {
+    ["apfs": "APFS", "hfs": "Mac OS Extended", "exfat": "exFAT", "msdos": "FAT32", "ntfs": "NTFS"][format] ?? format
+  }
 }
 
 func readDrive(_ fs: statfs) -> Drive {
@@ -83,7 +86,7 @@ func refuseDrive(_ drive: Drive, of path: String) throws {
   let name = (drive.mount as NSString).lastPathComponent
   let shown = drive.mount == "/System/Volumes/Data" || name.isEmpty ? "of this Mac" : name
   if !drive.local { throw Reason.folderNotLocal(place: "a network drive") }
-  let format = ["apfs": "APFS", "hfs": "Mac OS Extended", "exfat": "exFAT", "msdos": "FAT32", "ntfs": "NTFS"][drive.format] ?? drive.format
+  let format = drive.formatName
   if drive.format != "apfs", drive.format != "hfs" { throw Reason.driveCannotHold(drive: shown, format: format) }
   if !drive.owners { throw Reason.driveCannotHold(drive: shown, format: "\(format), set to ignore owners") }
 }

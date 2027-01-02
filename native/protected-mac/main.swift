@@ -46,6 +46,10 @@ private func answer(_ report: Report, usage: String? = nil) -> Never {
       "files": report.files,
       "folders": report.folders.map { ["path": $0.path, "number": ["volume": $0.number.volume, "file": $0.number.file]] },
     ]
+    if report.faults.isEmpty, !report.drives.isEmpty { out["closed"] = true }
+    if first != nil { out["closed"] = false }
+    out["window"] = report.window
+    out["drives"] = report.drives
     if let first { out["reason"] = ["key": first.reason.parts.key, "blanks": first.reason.parts.blanks] }
     if let sentences { out["text"] = sentences }
     if !report.faults.isEmpty { out["all"] = report.faults.map { "\($0.reason.parts.key): \($0.detail)" } }
