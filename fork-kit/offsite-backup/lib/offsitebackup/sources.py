@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import time
 from collections import Counter
 from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
@@ -40,6 +41,17 @@ FOLDERS = {
     "neon": ["conversations", "media_cas"],
 }
 ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
+REFERENCES = ("t3", "history")
+# T3 can know a session before its provider creates the file. 22 seconds was the longest seen.
+FILE_DELAY = 30
+
+
+class Unsettled(ValueError):
+    """A database its provider is writing right now. Not a loss, and not readable yet."""
+
+
+class Unfinished(Unsettled):
+    """A sound database that has no conversation tables yet."""
 
 
 def reparse(s):
@@ -98,10 +110,15 @@ def stamp(directory, name):
 def snapshot(directory, names, before):
     if os.name == "nt":
         # A read transaction pins one committed view including WAL pages.
-        with closing(readonly(directory / names[0], timeout=0)) as src:
-            check_conversation(src)
-            # SQLite serialization preserves the schema cookie that backup() rewrites.
-            data = src.serialize()
+        try:
+            with closing(readonly(directory / names[0], timeout=0)) as src:
+                check_conversation(src)
+                # SQLite serialization preserves the schema cookie that backup() rewrites.
+                data = src.serialize()
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise Unsettled("locked") from exc
+            raise
         with io.BytesIO(data) as result:
             yield result
         return
@@ -111,12 +128,16 @@ def snapshot(directory, names, before):
         base = Path(tmp) / names[0]
         for n, exists in zip(names, before):
             if exists:
-                with opened(directory, n) as src, (Path(tmp) / n).open("xb") as dst:
-                    shutil.copyfileobj(src, dst)
-                    if signature(os.fstat(src.fileno())) != exists:
-                        raise ValueError("changed")
+                try:
+                    with opened(directory, n) as src, (Path(tmp) / n).open("xb") as dst:
+                        shutil.copyfileobj(src, dst)
+                        if signature(os.fstat(src.fileno())) != exists:
+                            raise Unsettled("changed")
+                except FileNotFoundError as exc:
+                    # Closing the last connection removes the WAL.
+                    raise Unsettled("changed") from exc
         if before != [stamp(directory, n) for n in names]:
-            raise ValueError("changed")
+            raise Unsettled("changed")
         target = Path(tmp) / "conversation.sqlite"
         with (
             closing(sqlite3.connect(base)) as src,
@@ -136,10 +157,12 @@ def check_conversation(db):
         r[0]
         for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
-    if not {"steps", "trajectory_metadata_blob"} <= tables:
-        raise ValueError("unknown conversation")
-    if os.name == "nt" and db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-        raise ValueError("integrity")
+    created = {"steps", "trajectory_metadata_blob"} <= tables
+    if os.name == "nt" or not created:
+        if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise ValueError("integrity")
+    if not created:
+        raise Unfinished("no conversation yet")
 
 
 def files(root, counts):
@@ -246,8 +269,10 @@ def collect_file(directory, name, identity, path, archive):
 
     names = (name, name + "-wal", name + "-journal") if database else (name,)
     before = [stamp(directory, n) for n in names]
-    if not before[0] or (database and before[2]):
+    if not before[0]:
         raise ValueError("unavailable")
+    if database and before[2]:
+        raise Unsettled("rollback journal")
     if archive.unchanged(identity, path, before):
         return
 
@@ -280,9 +305,24 @@ def collect_file(directory, name, identity, path, archive):
         archive.file_read(identity, before, read_stamps(stream), valid and matched)
 
 
-def collect(root, sub, scope, archive):
+def collect_settled(directory, name, identity, path, archive):
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.5)
+        try:
+            return collect_file(directory, name, identity, path, archive)
+        except Unsettled as exc:
+            # An archived conversation cannot go back to having no tables.
+            if isinstance(exc, Unfinished) and identity in archive.latest:
+                raise
+    archive.retry_file(identity)
+
+
+def collect(root, sub, scope, archive, wanted=None):
+    """Read a folder, or with wanted only the listed sessions that the first look did not see."""
     kind, origin, owner, account = scope
-    counts = archive.counts
+    # The first look already counted what does not belong here.
+    counts = archive.counts if wanted is None else Counter()
     try:
         info = (root / sub).lstat()
     except FileNotFoundError:
@@ -312,7 +352,7 @@ def collect(root, sub, scope, archive):
         elif kind == "neon" and MEDIA.fullmatch(path):
             category, key = "media", path
         elif kind == "neon" and re.fullmatch(
-            rf"conversations/{UUID}\.db-(?:wal|shm)", path
+            rf"conversations/{UUID}\.db-(?:wal|shm|journal)", path
         ):
             if not stamp(directory, name.rsplit("-", 1)[0]):
                 counts["skipped"] += 1
@@ -321,13 +361,19 @@ def collect(root, sub, scope, archive):
             counts["skipped"] += 1
             continue
         identity = (*scope, category, key)
+        if wanted is not None and (
+            (*scope, key) not in wanted
+            or identity in archive.observed
+            or identity in archive.failed
+        ):
+            continue
         try:
-            collect_file(directory, name, identity, path, archive)
+            collect_settled(directory, name, identity, path, archive)
         except ERRORS as exc:
             if getattr(exc, "winerror", None) not in (32, 33):
                 archive.failed.add(identity)
                 continue
-            counts["locked"] += 1
+            archive.counts["locked"] += 1
             archive.retry_file(identity)
         if category == "session":
             sessions += 1
@@ -439,6 +485,35 @@ def prune_candidates(db, scope, archive, fingerprint):
         return {}
 
 
+def thread_session(thread, scope, accounts):
+    native = (thread.get("nativeThreadRef") or {}).get("nativeId")
+    kind = DRIVERS.get(thread["driver"])
+    account = accounts.get(thread["providerInstanceId"])
+    return (kind, scope[1], scope[2], account, native) if native and account and kind else None
+
+
+def history_sessions(root, scope):
+    _, origin, owner, _ = scope
+    with closing(readonly(root / "history.sqlite")) as db:
+        return {
+            (provider, origin, owner, label, history_key(provider, native))
+            for provider, label, native in db.execute(
+                "SELECT source,account,session_id FROM sessions WHERE machine=? AND is_subagent=0",
+                (origin,),
+            )
+        }
+
+
+def known_sessions(root, scope, source):
+    """The sessions a reference source knows now."""
+    if scope[0] == "history":
+        return history_sessions(root, scope)
+    with closing(readonly(root / "statev2.sqlite")) as db:
+        rows = db.execute("SELECT payload_json FROM orchestration_v2_projection_provider_threads")
+        names = {thread_session(json.loads(raw), scope, source["accounts"]) for (raw,) in rows}
+    return names - {None}
+
+
 def prompts(db, scope, accounts, archive):
     counts = archive.counts
 
@@ -514,17 +589,21 @@ def prompts(db, scope, accounts, archive):
     ):
         t = json.loads(raw)
         native = (t.get("nativeThreadRef") or {}).get("nativeId")
-        kind = DRIVERS.get(t["driver"])
         account = accounts.get(t["providerInstanceId"])
+        session = thread_session(t, scope, accounts)
         bindings[tid] = t["appThreadId"]
+        identity = (*scope, "binding", tid)
+        before = archive.latest.get(identity)
         archive.row(
-            (*scope, "binding", tid),
+            identity,
             [t["appThreadId"], t["driver"], t["providerInstanceId"], account, native],
         )
-        if not (native and account and kind):
+        if not session:
             counts["unresolved"] += 1
         else:
-            archive.bound.add((kind, scope[1], scope[2], account, native))
+            archive.bound.add(session)
+            if not before or before["digest"] != archive.observed[identity]["digest"]:
+                archive.fresh.add(session)
     for rid, raw in db.execute(
         "SELECT run_id,payload_json FROM orchestration_v2_projection_runs"
     ):
@@ -566,15 +645,45 @@ def collect_copy(scope, path, archive):
             collect(root, sub, scope, archive)
 
 
+def look_again(read, archive, waited):
+    """Find sessions that started during the walk, or whose file came after it."""
+    for root, scope, source in read:
+        if scope[0] in REFERENCES:
+            try:
+                archive.later |= known_sessions(root, scope, source)
+            except ERRORS:
+                # The first read decides what is lost. This one only adds newer sessions.
+                continue
+    scopes = {scope for _, scope, _ in read}
+    while wanted := {name for name in archive.without_original() if name[:4] in scopes}:
+        for root, scope, _ in read:
+            if any(name[:4] == scope for name in wanted):
+                for sub in FOLDERS[scope[0]]:
+                    try:
+                        collect(root, sub, scope, archive, wanted)
+                    except ERRORS:
+                        # The first look already reported this folder, or the next scan will.
+                        continue
+        # Only a session that no earlier scan stored can still be waiting for its file.
+        if waited >= FILE_DELAY or not wanted & archive.fresh & archive.without_original():
+            return
+        time.sleep(2)
+        waited += 2
+
+
 def scan(config, archive):
     counts = archive.counts
     roots = {}
     registered = set()
+    read = []
+    known = time.monotonic()
     if not config["sources"]:
         counts["empty"] += 1
-    for source in config["sources"]:
+    # Read what T3 and agent-history know before listing any provider file. A session
+    # they know by now must have an original. One that starts later is not a loss.
+    for source in sorted(config["sources"], key=lambda s: s["kind"] not in REFERENCES):
         scope = tuple(source[k] for k in ("kind", "origin", "owner", "account"))
-        kind, origin, owner, _ = scope
+        kind = scope[0]
         if not all(isinstance(s, str) and s for s in scope):
             raise ValueError("scope")
         registered.add(scope)
@@ -597,15 +706,10 @@ def scan(config, archive):
             if kind == "t3":
                 with closing(readonly(root / "statev2.sqlite")) as db:
                     prompts(db, scope, source["accounts"], archive)
+                known = time.monotonic()
             elif kind == "history":
                 before = len(archive.expected)
-                with closing(readonly(root / "history.sqlite")) as db:
-                    for provider, label, native in db.execute(
-                        "SELECT source,account,session_id FROM sessions WHERE machine=? AND is_subagent=0",
-                        (origin,),
-                    ):
-                        key = history_key(provider, native)
-                        archive.expected.add((provider, origin, owner, label, key))
+                archive.expected |= history_sessions(root, scope)
                 if len(archive.expected) == before:
                     counts["empty"] += 1
             else:
@@ -621,9 +725,11 @@ def scan(config, archive):
                     counts["empty"] += 1
                 if not found or counts["unverified"] != unverified:
                     archive.unread.add(scope)
+            read.append((root, scope, source))
         except ERRORS:
             counts["unverified"] += 1
             archive.unread.add(scope)
+    look_again(read, archive, time.monotonic() - known)
 
     # A missing configuration entry is still a gap even for a source which never
     # returned a file. Its registration is independent of the source inventory.

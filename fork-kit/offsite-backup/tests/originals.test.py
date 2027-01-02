@@ -32,6 +32,7 @@ class Archive(unittest.TestCase):
         mask = os.umask(0o077)
         self.addCleanup(os.umask, mask)
         vault.run("init", self.archive)
+        self.sleep = self.enterContext(patch("time.sleep"))
 
     def source(self, kind, account="one", **extra):
         root = self.root / kind / account
@@ -818,6 +819,242 @@ class Archive(unittest.TestCase):
         )
         db.commit()
         return db
+
+    def session(self, kind, native):
+        root = self.root / kind / "one"
+        if kind == "neon":
+            file = root / "conversations" / f"{native}.db"
+            file.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(file)) as db, db:
+                db.executescript("CREATE TABLE steps(x); CREATE TABLE trajectory_metadata_blob(x);")
+        elif kind == "codex":
+            (root / "archived_sessions").mkdir(exist_ok=True)
+            file = root / f"sessions/2026/01/01/rollout-2026-01-01T00-00-00-{native}.jsonl"
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(json.dumps({"payload": {"id": native}}) + "\n")
+        else:
+            file = root / "project" / f"{native}.jsonl"
+            file.write_bytes(LINE.replace(ID.encode(), native.encode()))
+        return file
+
+    def references(self):
+        """Return a function that makes T3 and agent-history know a session."""
+        db = self.t3()
+        history = sqlite3.connect(self.source("history") / "history.sqlite")
+        self.addCleanup(history.close)
+        history.execute("CREATE TABLE sessions(machine,source,account,session_id,is_subagent)")
+        history.execute("INSERT INTO sessions VALUES('local','claude','one',?,0)", (ID,))
+        history.commit()
+
+        def know(kind, native):
+            driver = {v: k for k, v in vault.sources.DRIVERS.items()}[kind]
+            thread = {
+                "driver": driver,
+                "providerInstanceId": "assistant",
+                "appThreadId": "t",
+                "nativeThreadRef": {"nativeId": native},
+            }
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES(?,?)",
+                (native, json.dumps(thread)),
+            )
+            db.commit()
+            name = f"rollout-2026-01-01T00-00-00-{native}" if kind == "codex" else native
+            history.execute("INSERT INTO sessions VALUES('local',?,'one',?,0)", (kind, name))
+            history.commit()
+
+        return know
+
+    def during(self, kind, action):
+        """Run an action once, after the scan listed the folders of a provider."""
+        collect = vault.sources.collect
+        todo = [action]
+
+        def listed(root, sub, scope, *args):
+            found = collect(root, sub, scope, *args)
+            if scope[0] == kind and sub == vault.sources.FOLDERS[kind][-1] and todo:
+                todo.pop()()
+            return found
+
+        return patch.object(vault.sources, "collect", listed)
+
+    def lost(self, result):
+        return tuple(result[k] for k in ("missingNative", "missingHistory", "unverified"))
+
+    def test_session_started_during_a_scan_is_not_a_loss(self):
+        know = self.references()
+        kinds = ("claude", "codex", "neon")
+        for kind in kinds[1:]:
+            self.source(kind)
+            self.session(kind, ID)
+        self.cfg["sources"].sort(key=lambda s: s["kind"] not in kinds)
+        self.assertFalse(vault.incomplete(self.capture()))
+        for n, kind in enumerate(kinds):
+            with self.subTest(kind):
+                new, late, later = (ID.replace("1", c[n]) for c in ("abc", "def", "345"))
+
+                def start():
+                    self.session(kind, new)
+                    know(kind, new)
+
+                with self.during(kind, start):
+                    result = self.capture()
+                self.assertEqual(self.lost(result), (0, 0, 0))
+                self.assertFalse(vault.incomplete(result))
+                # The new T3 row waits for the next capture.
+                self.assertFalse(vault.incomplete(self.check(), ("pending",)))
+
+                # T3 knows the session a few seconds before its file exists.
+                know(kind, late)
+                with self.during(kind, lambda: self.session(kind, late)):
+                    result = self.capture()
+                self.assertEqual(self.lost(result), (0, 0, 0))
+                self.assertFalse(vault.incomplete(result))
+
+                # The whole scan is shorter than those seconds.
+                know(kind, later)
+                self.sleep.side_effect = lambda _: self.session(kind, later)
+                result = self.capture()
+                self.sleep.side_effect = None
+                self.assertEqual(self.lost(result), (0, 0, 0))
+                self.assertFalse(vault.incomplete(result))
+        # A lost session gets that time once.
+        know("claude", ID.replace("1", "6"))
+        for wait in (True, False):
+            self.sleep.reset_mock()
+            self.assertEqual(self.lost(self.capture()), (1, 1, 0))
+            self.assertEqual(self.sleep.called, wait)
+
+    def test_session_without_an_original_is_missing_at_the_next_scan(self):
+        know = self.references()
+        # The first scan of an empty store.
+        with self.during("claude", lambda: know("claude", ID.replace("1", "3"))):
+            first = self.capture()
+        self.assertEqual((*self.lost(first), first["notCapturedYet"]), (0, 0, 0, 1))
+        # An interrupted scan decides nothing, and every later scan reports the loss.
+        with (
+            patch.object(vault.Inventory, "verify", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.capture()
+        for scan in (self.capture, self.check, self.capture, self.capture):
+            result = scan()
+            self.assertEqual((*self.lost(result), result["notCapturedYet"]), (1, 1, 0, 0))
+            self.assertTrue(vault.incomplete(result))
+        # A store from before the scan state existed gets the same answer.
+        self.version_one()
+        self.assertEqual(self.lost(self.capture()), (1, 1, 0))
+
+        # Written late and deleted again before a capture could read it.
+        gone = ID.replace("1", "4")
+        with self.during("claude", lambda: know("claude", gone)):
+            self.assertEqual(self.lost(self.capture()), (1, 1, 0))
+        file = self.session("claude", gone)
+        self.assertEqual(self.check()["pending"], 2)
+        file.unlink()
+        self.assertEqual(self.lost(self.capture()), (2, 2, 1))
+
+    @unittest.skipIf(WINDOWS, "Windows schedules its own retry")
+    def test_scheduled_run_accepts_a_session_first_seen_by_its_check(self):
+        know = self.references()
+        scan = vault.sources.scan
+        file = self.root / "claude/one/project" / f"{ID.replace('1', '3')}.jsonl"
+
+        def start(config, archive):
+            scan(config, archive)
+            if archive.write:
+                self.session("claude", file.stem)
+                know("claude", file.stem)
+
+        clock = self.enterContext(patch("time.time", return_value=file.parent.stat().st_ctime + 60))
+        with patch.object(vault.sources, "scan", start):
+            receipt, code = vault.scheduled("after-drain", self.archive, self.cfg)
+        self.assertEqual((*self.lost(receipt["check"]), code), (0, 0, 0, 0))
+        self.assertEqual(receipt["check"]["pending"], 2)
+        self.assertEqual(vault.scheduled("status", self.archive, self.cfg), ({"ok": 1}, 0))
+        file.unlink()
+        clock.return_value += self.cfg["maxAgeSeconds"]
+        receipt, code = vault.scheduled("after-drain", self.archive, self.cfg)
+        self.assertEqual((*self.lost(receipt["capture"]), code), (1, 1, 1, 1))
+
+    def test_live_neon_database_waits_and_a_damaged_one_fails(self):
+        know = self.references()
+        self.source("neon")
+        self.session("neon", ID)
+        self.assertFalse(vault.incomplete(self.capture()))
+        live = ID.replace("1", "3")
+        file = self.session("neon", live)
+        know("neon", live)
+        journal = file.with_name(file.name + "-journal")
+        waiting = "busy" if WINDOWS else "notCapturedYet"
+
+        # Settles while the scan is still running.
+        journal.touch()
+        self.sleep.side_effect = lambda _: journal.unlink()
+        self.assertFalse(vault.incomplete(self.capture()))
+        self.assertEqual(self.restored()[-1][0]["identity"][-1], live)
+        self.sleep.side_effect = None
+
+        # A new session that is being written in three captures in a row.
+        live = ID.replace("1", "4")
+        know("neon", live)
+        file = self.root / "neon/one/conversations" / f"{live}.db"
+        file.touch()
+        with (
+            patch.object(vault.Inventory, "verify", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.capture()
+        for attempt in (1, 2, 3):
+            for scan in (self.capture, self.check):
+                result = scan()
+                failed = int(attempt == 3 and not WINDOWS)
+                self.assertEqual(self.lost(result), (0, 0, failed))
+                self.assertEqual(result[waiting], 1 - failed)
+                self.assertEqual(result["missing"], 0)
+        self.session("neon", live)
+        self.assertFalse(vault.incomplete(self.capture()))
+        self.assertFalse(vault.incomplete(self.check()))
+
+        # An archived conversation never goes back to an empty file.
+        whole = file.read_bytes()
+        file.write_bytes(b"")
+        self.assertEqual(self.capture()["unverified"], 1)
+        file.write_bytes(b"not a database, whatever its name says" * 99)
+        self.assertEqual(self.capture()["unverified"], 1)
+        file.write_bytes(whole)
+        self.assertFalse(vault.incomplete(self.capture()))
+
+        # Deleted after a missed capture, before any capture could read it.
+        live = ID.replace("1", "5")
+        know("neon", live)
+        file = file.with_name(f"{live}.db")
+        file.touch()
+        self.assertEqual(self.lost(self.capture()), (0, 0, 0))
+        file.unlink()
+        self.assertEqual(self.lost(self.capture()), (1, 1, 1))
+
+    @unittest.skipIf(WINDOWS, "SQLite pins one view of a live database on Windows")
+    def test_neon_database_changed_while_copied_is_read_again(self):
+        self.references()
+        self.source("neon")
+        file = self.session("neon", ID)
+        opened = vault.sources.opened
+        writes = []
+
+        def write(directory, name):
+            if name == file.name and len(writes) < limit:
+                writes.append(name)
+                os.utime(file, (len(writes), len(writes)))
+            return opened(directory, name)
+
+        with patch.object(vault.sources, "opened", write):
+            for limit, waiting in ((1, 0), (99, 1)):
+                writes.clear()
+                self.cfg["fullReadSeconds"] = 0
+                result = self.capture()
+                self.assertEqual((self.lost(result), result["notCapturedYet"]), ((0, 0, 0), waiting))
+                self.assertFalse(vault.incomplete(result))
 
     def test_coverage_survives_local_expiry_but_requires_the_right_scope(self):
         self.t3()
