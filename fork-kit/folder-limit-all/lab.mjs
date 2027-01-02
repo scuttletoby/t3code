@@ -124,11 +124,12 @@ const starts = {
     const shared = ["-c", 'model="gpt-5.5-codex"', "-c", 'model_provider="lab"', "-c", `model_providers.lab={name="lab",base_url="${base}/v1",wire_api="responses",env_key="LAB_KEY",request_max_retries=1,stream_max_retries=1}`, "-c", `mcp_servers.lab={command=${q(mcpCommand.command)},args=${q(mcpCommand.args)}}`, "-c", `projects.${q(project)}.trust_level="trusted"`];
     // asksup: what T3's Supervised sends today. ask: questions wherever the folder profile stops something.
     if (mode.startsWith("ask")) {
-      const thread = mode === "asksup" ? { approvalPolicy: "untrusted", turn: { approvalPolicy: "untrusted", sandboxPolicy: { type: "readOnly" } } } : { approvalPolicy: "on-request" };
+      // askfix: the same, and tool servers have to ask.
+      const thread = mode !== "ask" ? { approvalPolicy: "untrusted", turn: { approvalPolicy: "untrusted", sandboxPolicy: { type: "readOnly" } } } : { approvalPolicy: "on-request" };
       const profile = ["-c", 'default_permissions="lab"', "-c", `permissions.lab.filesystem={":minimal"="read",":workspace_roots"={"."="write"},${[...new Set([tools, win ? path.dirname(process.execPath) : path.dirname(path.dirname(process.execPath))])].map((t) => `${q(t)}="read"`).join(",")}}`, "-c", 'mcp_servers.lab.default_tools_approval_mode="prompt"', ...(win ? ["-c", 'windows.sandbox="elevated"'] : [])];
       return {
         file: process.execPath,
-        args: [path.join(import.meta.dirname, "codex-ask.mjs"), native(/\/codex(\.exe)?$/), project, prompt, JSON.stringify(thread), ...shared, ...(mode === "ask" ? profile : [])],
+        args: [path.join(import.meta.dirname, "codex-ask.mjs"), native(/\/codex(\.exe)?$/), project, prompt, JSON.stringify(thread), ...shared, ...(mode === "ask" ? profile : mode === "askfix" ? ["-c", 'mcp_servers.lab.default_tools_approval_mode="prompt"'] : [])],
         env: { CODEX_HOME: path.join(home, "codex"), LAB_KEY: "lab-key" },
         before: () => fs.mkdirSync(path.join(home, "codex"), { recursive: true }),
       };
