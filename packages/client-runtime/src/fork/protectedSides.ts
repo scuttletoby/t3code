@@ -21,7 +21,7 @@ const freeTimeName = (label: string) => `${label} - Free time`;
 const unclear = (label: string) => `${label} - Free time or Work, not known which`;
 
 /** The names that differ from the machines' own. Empty while no machine has a protected project. */
-export const sideNames = (
+const sideNames = (
   machines: ReadonlyMap<EnvironmentId, Machine>,
 ): ReadonlyMap<EnvironmentId, string> => {
   const names = new Map<EnvironmentId, string>();

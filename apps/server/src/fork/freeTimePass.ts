@@ -15,7 +15,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as CliError from "effect/cli/CliError";
 
-export const PASS_MINUTES = 15;
+const PASS_MINUTES = 15;
 const PASS_MS = PASS_MINUTES * 60_000;
 /** A clock is set right by a little all the time; more than this backwards and its time means nothing. */
 const CLOCK_SLACK_MS = 5_000;
