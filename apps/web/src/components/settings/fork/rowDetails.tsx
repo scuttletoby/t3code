@@ -7,6 +7,7 @@ import {
   type ServerSettings,
 } from "@t3tools/contracts";
 import { useLocale, useGT } from "gt-react";
+import type { ReactNode } from "react";
 import { useClientSettings, updateClientSettings } from "../../../hooks/useSettings";
 import { useOptionalSettingsScope } from "../SettingsScopeContext";
 
@@ -18,7 +19,10 @@ const deviceRows: Readonly<Record<string, keyof ClientSettings>> = {
   "host-request-notifications": "hostRequestNotificationsEnabled",
   "owner-questions-page": "ownerQuestionsPage",
   "desktop-updates-daily": "desktopUpdatesOncePerDay",
+  "environment-identification": "environmentIdentificationMode",
 };
+// Their own reset goes to upstream's default, which is not the fork's.
+const replacedResets = new Set<string | undefined>(["environment-identification"]);
 
 function useDeviceReset(id: string | undefined) {
   const key = id && Object.hasOwn(deviceRows, id) ? deviceRows[id] : undefined;
@@ -144,6 +148,7 @@ export function useRowReset(
   const device = useDeviceReset(id);
   const english = useLocale() === "en";
   return {
+    ownAction: (action: ReactNode) => (replacedResets.has(id) ? null : action),
     button: device && { ariaLabel: gt`Reset to default`, onClick: device.reset },
     summary: english && (
       <span

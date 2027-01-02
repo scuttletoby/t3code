@@ -1,0 +1,6 @@
+{
+  "why": "#3373: the default look is dark without the header artwork. Its tests read a light page, which is no longer the default look.",
+  "added": [
+    "document.documentElement.classList.remove(\"dark\"); // Fork: light page, not the default look"
+  ]
+}

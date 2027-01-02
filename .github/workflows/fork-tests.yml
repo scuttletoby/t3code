@@ -853,6 +853,7 @@ jobs:
             /apps/server/src/serviceLauncher.ts
             /apps/server/src/usage/UsagePacingGate.ts
             /packages/contracts/src/desktopBootstrap.ts
+            /packages/contracts/src/forkDefaultLook.ts
             /packages/contracts/src/modelPolicy.ts
             /packages/provider-acp-registry/src/client.ts
             /packages/provider-cursor/src/client.ts
@@ -1102,6 +1103,7 @@ jobs:
             /apps/server/src/serviceLauncher.ts
             /apps/server/src/usage/UsagePacingGate.ts
             /packages/contracts/src/desktopBootstrap.ts
+            /packages/contracts/src/forkDefaultLook.ts
             /packages/contracts/src/modelPolicy.ts
             /packages/provider-acp-registry/src/client.ts
             /packages/provider-cursor/src/client.ts

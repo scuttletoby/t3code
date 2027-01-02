@@ -477,6 +477,9 @@ Choose **New thread** to see project sources and existing projects. Choose **Loc
 to work in a folder on your computer. Shift-click **New thread** to stay in the current project.
 One computer and a provider account are enough. GitHub is optional.
 
+The app starts dark, without the picture behind the sidebar header. Change both in
+**Settings → Appearance**. A look you already picked stays.
+
 Choose a provider and model for each thread. Before sending, open **Supervised** under the message
 box to choose what the agent may do. Supervised asks before commands and file changes.
 Full access allows both without prompting. Change the default for future threads in

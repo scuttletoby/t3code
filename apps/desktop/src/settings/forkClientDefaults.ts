@@ -30,6 +30,29 @@ const BEFORE_FRIEND_CLIENT_DEFAULTS = {
   calmSidebarEnabled: false,
 } as const;
 
+/** The files an earlier run of the desktop app can have left. */
+const earlierRunFiles = Effect.gen(function* () {
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const [hasClientFile, hasPaceFile, hasPortFile, hasDesktopFile] = yield* Effect.all([
+    fs.exists(environment.clientSettingsPath),
+    fs.exists(path.join(environment.stateDir, PACE_FILE)),
+    fs.exists(path.join(environment.stateDir, EARLIER_FORK_RUN_FILE)),
+    fs.exists(environment.desktopSettingsPath),
+  ]);
+  const existing = hasClientFile || hasPaceFile || hasPortFile || hasDesktopFile;
+  return { hasClientFile, hasPaceFile, hasPortFile, existing };
+});
+
+/** Whether this is not the app's first start. Files that cannot be read count as an earlier run. */
+export const hasEarlierDesktopRun = Effect.gen(function* () {
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const fs = yield* FileSystem.FileSystem;
+  if (yield* fs.exists(clientDefaultsMarker(environment.clientSettingsPath))) return true;
+  return (yield* earlierRunFiles).existing;
+}).pipe(Effect.orElseSucceed(() => true));
+
 const make = Effect.gen(function* () {
   const inner = yield* DesktopClientSettings.DesktopClientSettings;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
@@ -47,15 +70,7 @@ const make = Effect.gen(function* () {
   // Prepare the settings before the updater or backend can create first-run evidence.
   const prepare = Effect.gen(function* () {
     if (yield* fs.exists(markerPath)) return;
-    const pacePath = path.join(environment.stateDir, PACE_FILE);
-    const portPath = path.join(environment.stateDir, EARLIER_FORK_RUN_FILE);
-    const [hasClientFile, hasPaceFile, hasPortFile, hasDesktopFile] = yield* Effect.all([
-      fs.exists(environment.clientSettingsPath),
-      fs.exists(pacePath),
-      fs.exists(portPath),
-      fs.exists(environment.desktopSettingsPath),
-    ]);
-    const existing = hasClientFile || hasPaceFile || hasPortFile || hasDesktopFile;
+    const { hasClientFile, hasPaceFile, hasPortFile, existing } = yield* earlierRunFiles;
 
     if (!existing) {
       yield* writeMarker("new\n");

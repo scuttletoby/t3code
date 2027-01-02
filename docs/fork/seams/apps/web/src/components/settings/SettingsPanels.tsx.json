@@ -1,5 +1,5 @@
 {
-  "why": "#3227: hide the update selector on the single fork track in desktop and hosted settings. Load the narrow About row styles. #3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable.",
+  "why": "#3227: hide the update selector on the single fork track in desktop and hosted settings. Load the narrow About row styles. #3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable. #3373: the default look is dark without the header artwork. Restore defaults goes to the default appearance instead of follow system.",
   "added": [
     "import { deviceExtraDefaults, changedDeviceExtras } from \"./fork/deviceRestore\";",
     "import { forkDownloadUrl } from \"@t3tools/shared/forkReleases\";",
@@ -7,6 +7,12 @@
     "...changedDeviceExtras(settings),",
     "...deviceExtraDefaults,",
     "hidden={forkDownloadUrl !== null}",
-    "hidden={forkDownloadUrl !== null}"
+    "hidden={forkDownloadUrl !== null}",
+    "import { DEFAULT_APPEARANCE, nameAppearanceChange } from \"../../hooks/forkDefaultLook\";",
+    "setAppearanceMode,",
+    "appearanceMode,",
+    "nameAppearanceChange(changedSettingLabels, gt`Follow system`, gt`Appearance`, appearanceMode);",
+    "// Fork: the steps above end at \"follow system\", which is not the default.",
+    "if (!setAppearanceMode(DEFAULT_APPEARANCE)) return notifyThemeRestoreFailure();"
   ]
 }

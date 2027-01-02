@@ -13,6 +13,8 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as ForkUpdateTrack from "../updates/forkUpdateTrack.ts";
 import * as DesktopAppSettings from "./DesktopAppSettings.ts";
 import * as DesktopClientSettings from "./DesktopClientSettings.ts";
+import * as ElectronTheme from "../electron/ElectronTheme.ts";
+import * as ForkWindowTheme from "../electron/forkWindowTheme.ts";
 import * as ForkClientDefaults from "./forkClientDefaults.ts";
 
 const makeDesktop = Effect.fn(function* (files: Readonly<Record<string, string>> = {}) {
@@ -43,6 +45,7 @@ const makeDesktop = Effect.fn(function* (files: Readonly<Record<string, string>>
     ForkClientDefaults.layer,
   ).pipe(Layer.provideMerge(envLayer));
   return {
+    envLayer,
     stateDir,
     settingsLayer,
     clientSettingsPath: `${stateDir}/${CLIENT_SETTINGS_FILE_NAME}`,
@@ -50,6 +53,33 @@ const makeDesktop = Effect.fn(function* (files: Readonly<Record<string, string>>
 });
 
 const testServices = Layer.merge(NodeServices.layer, NodeCrypto.layer);
+
+describe("desktop window theme before the page reports it (#3373)", () => {
+  it.effect.each([
+    { name: "a first start", files: {}, first: "dark" },
+    { name: "an install from before", files: { "desktop-settings.json": "{}" }, first: "system" },
+    {
+      name: "a damaged file",
+      files: { [ForkWindowTheme.WINDOW_THEME_FILE]: "li" },
+      first: "system",
+    },
+  ])("starts $name as $first, then in the theme the page reported", ({ files, first }) =>
+    Effect.gen(function* () {
+      const { envLayer } = yield* makeDesktop(files);
+      const applied: string[] = [];
+      const electronTheme = Layer.succeed(ElectronTheme.ElectronTheme, {
+        shouldUseDarkColors: Effect.succeed(false),
+        setSource: (theme) => Effect.sync(() => void applied.push(theme)),
+        onUpdated: () => Effect.void,
+      });
+      const start = ForkWindowTheme.make.pipe(Effect.provide(Layer.merge(electronTheme, envLayer)));
+
+      yield* (yield* start).setSource("light");
+      yield* start;
+      assert.deepStrictEqual(applied, [first, "light", "light"]);
+    }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+});
 
 describe("desktop client defaults preservation (#3249)", () => {
   it.effect("gives a fresh install the new S1/S5 defaults and writes the new marker", () =>
@@ -71,6 +101,7 @@ describe("desktop client defaults preservation (#3249)", () => {
       assert.isTrue(effective.notificationsOnlyWhenNeeded);
       assert.isTrue(effective.calmSidebarEnabled);
       assert.isFalse(effective.desktopUpdatesOncePerDay);
+      assert.strictEqual(effective.environmentIdentificationMode, "none");
     }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
 

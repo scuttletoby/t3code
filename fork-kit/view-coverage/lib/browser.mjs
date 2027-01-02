@@ -21,7 +21,7 @@ function loadPlaywright() {
   );
 }
 
-// { newPage(viewport, zoom) -> page, close() }; a page: goto(url, settleMs), evaluate(fn, arg), screenshot(), close().
+// { newPage(viewport, zoom, appearance) -> page, close() }; a page: goto(url, settleMs), evaluate(fn, arg), screenshot(), close().
 export async function openBrowser() {
   const { chromium } = loadPlaywright();
   let browser;
@@ -31,13 +31,14 @@ export async function openBrowser() {
     throw new BrowserError(`Chromium does not start: ${String(e.message).split("\n")[0]}`);
   }
   return {
-    async newPage(viewport, zoom) {
+    async newPage(viewport, zoom, appearance) {
       const context = await browser.newContext({
         viewport: { width: viewport.width, height: viewport.height },
         deviceScaleFactor: 1,
         isMobile: Boolean(viewport.mobile),
         hasTouch: Boolean(viewport.mobile),
         reducedMotion: "reduce",
+        colorScheme: appearance,
       });
       const page = await context.newPage();
       if (zoom !== 100) {

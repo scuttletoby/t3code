@@ -30,6 +30,7 @@ import * as ElectronMenu from "./electron/ElectronMenu.ts";
 import * as ElectronPowerMonitor from "./electron/ElectronPowerMonitor.ts";
 import * as ElectronProtocol from "./electron/ElectronProtocol.ts";
 import * as ElectronSafeStorage from "./electron/ElectronSafeStorage.ts";
+import * as ForkWindowTheme from "./electron/forkWindowTheme.ts"; // Fork: the first window starts in the remembered theme
 import * as ForkMacSafeStorage from "./electron/forkMacSafeStorage.ts"; // Fork: macOS safe-storage key file
 import * as ElectronShell from "./electron/ElectronShell.ts";
 import * as ElectronTheme from "./electron/ElectronTheme.ts";
@@ -146,6 +147,7 @@ const layerElectron = Layer.mergeAll(
   ForkMacSafeStorage.layer, // Fork: after upstream's safe storage, so it replaces it on macOS
   ElectronShell.layer,
   ElectronTheme.layer,
+  ForkWindowTheme.layer, // Fork: after upstream's theme, which it wraps
   ElectronUpdater.layer,
   ElectronWindow.layer,
   DesktopIpc.layer(Electron.ipcMain).pipe(Layer.provide(ElectronWindow.layer)),

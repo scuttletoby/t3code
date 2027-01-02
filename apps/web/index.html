@@ -254,6 +254,10 @@
             THEME_APPEARANCE_MODE_STORAGE_KEY,
           );
           const storedFollowSystem = window.localStorage.getItem(THEME_FOLLOW_SYSTEM_STORAGE_KEY);
+          // Fork: nothing stored means nobody picked a look (hooks/forkDefaultLook.ts); the catch paints the default.
+          const forkPick = storedTheme ?? storedAppearanceMode ?? storedFollowSystem;
+          const forkMix = window.localStorage.getItem(THEME_HALVES_STORAGE_KEY);
+          if ((forkPick ?? forkMix) === null) throw new Error("no look picked");
           const preferenceMode =
             theme === "light" || theme === "dark" ? theme : (legacyMode ?? baseAppearance);
           const appearanceMode = isThemePreferenceMode(storedAppearanceMode)
@@ -383,6 +387,7 @@
           try {
             prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
           } catch {}
+          prefersDark = true; // Fork: no pick, or storage that cannot be read
           delete document.documentElement.dataset.themeId;
           delete document.documentElement.dataset.themeSelected;
           document.documentElement.classList.toggle("dark", prefersDark);

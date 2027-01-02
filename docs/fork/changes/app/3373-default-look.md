@@ -1,0 +1,5 @@
+- Change: A device on which nobody picked a look starts dark, on web, desktop and phone, and without the artwork behind the sidebar header and the send button. Pictures of the app show this look.
+- Why: This is the look the fork is used and shown in. A saved pick stays, also light and "follow the system"; saved settings that hold the artwork keep it, as they do not say whether it was picked.
+- Setting: none (existing appearance and environment identification settings)
+- Default: dark, no artwork
+- PR: [#3373](https://github.com/scuttletoby/t3code/issues/3373)

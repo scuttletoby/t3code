@@ -3,6 +3,7 @@ import type { DesktopBridge } from "@t3tools/contracts";
 import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
 import * as Schema from "effect/Schema";
 import { useSyncExternalStore } from "react";
+import { DEFAULT_APPEARANCE, neverPickedLook } from "./forkDefaultLook";
 import {
   applyThemePalette,
   CUSTOM_THEMES_STORAGE_KEY,
@@ -173,6 +174,7 @@ export function readAppearanceModePreference(
     }
   }
 
+  if (theme === "system" && neverPickedLook()) return DEFAULT_APPEARANCE; // Fork
   if (readStoredFollowSystem(theme, onReadFailure)) return "system";
   return getThemePreferenceMode(theme) ?? "light";
 }
@@ -596,6 +598,8 @@ export function setAppearanceMode(nextAppearanceMode: ThemePreferenceMode): bool
 function setThemeHalf(appearance: ThemeAppearance, themeId: string | null): boolean {
   if (typeof window === "undefined") return false;
   try {
+    // Fork: a mix is a pick too, so keep the mode this device has now.
+    writeAppearanceModePreference(readAppearanceModePreference(getStored()));
     const current = readStoredThemeHalvesRaw();
     const next: { light?: string; dark?: string } = { ...current };
     if (themeId === null) delete next[appearance];

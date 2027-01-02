@@ -1,0 +1,6 @@
+{
+  "why": "#3373: the default look is dark without the header artwork. The system tests store \"system\", which is no longer the default.",
+  "added": [
+    "localStorage.setItem(\"t3code:theme-appearance-mode\", \"system\"); // Fork: not the default"
+  ]
+}

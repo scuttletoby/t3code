@@ -7,6 +7,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
+import { DEFAULT_APPEARANCE } from "../../packages/contracts/src/forkDefaultLook.ts";
 import { BrowserError, openBrowser as openRealBrowser } from "./lib/browser.mjs";
 import { badSelectors, markTargets, measureTargets, pageText, prepareState } from "./lib/probe.mjs";
 
@@ -210,6 +211,10 @@ export function loadPlan(doc, { url } = {}) {
   if (!Number.isInteger(plan.settleMs) || plan.settleMs < 0 || plan.settleMs > 10000) {
     throw new InputError("plan: settleMs must be a whole number from 0 to 10000");
   }
+  plan.appearance = doc.appearance ?? DEFAULT_APPEARANCE;
+  if (plan.appearance !== "dark" && plan.appearance !== "light") {
+    throw new InputError('plan: appearance must be "dark" or "light"');
+  }
   return plan;
 }
 
@@ -228,7 +233,7 @@ export function planStates(plan) {
 }
 
 async function capture(browser, plan, state) {
-  const page = await browser.newPage(state.viewport, state.zoom);
+  const page = await browser.newPage(state.viewport, state.zoom, plan.appearance);
   try {
     await page.goto(plan.url, plan.settleMs);
     const prepared = await page.evaluate(prepareState, {
@@ -282,7 +287,9 @@ async function capturePlan({
   try {
     // One load tells whether the page changed (its markup and readable style rules, hashed) and whether the page's
     // browser can read every selector of the plan.
-    const first = await inBrowser("the page", () => browser.newPage(states[0].viewport, 100));
+    const first = await inBrowser("the page", () =>
+      browser.newPage(states[0].viewport, 100, plan.appearance),
+    );
     let pageHash;
     try {
       const bad = await inBrowser("the page", async () => {
@@ -310,6 +317,7 @@ async function capturePlan({
       targets: plan.targets.map(({ name, selector }) => ({ name, selector })),
       scroll: plan.scroll,
       settleMs: plan.settleMs,
+      appearance: plan.appearance,
       pageHash,
     };
     for (const state of states) {
@@ -347,6 +355,7 @@ async function capturePlan({
           focus: focus?.name ?? null,
           keyboard,
           scroll: plan.scroll,
+          appearance: plan.appearance,
           url: plan.url,
         },
         prepared,

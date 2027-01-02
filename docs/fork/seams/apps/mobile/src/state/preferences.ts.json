@@ -1,0 +1,7 @@
+{
+  "why": "#3373: the default look is dark without the header artwork. Stored preferences without a pick get the default look (fork/defaultLook/storedThemeMode.ts).",
+  "added": [
+    "import { withDefaultLook } from \"../fork/defaultLook/storedThemeMode\";",
+    "Effect.map(withDefaultLook), // Fork"
+  ]
+}

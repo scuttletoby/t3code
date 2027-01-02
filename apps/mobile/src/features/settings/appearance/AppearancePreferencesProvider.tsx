@@ -250,6 +250,8 @@ export function AppearancePreferencesProvider(props: { readonly children: ReactN
   };
 
   const updateThemePreferences = (patch: Partial<Preferences>) => {
+    // Fork: a color theme is a pick too, so save the mode this phone has now with it.
+    patch = { themeMode: currentRuntimeState().themeMode, ...patch };
     void savePreferences(patch);
   };
 

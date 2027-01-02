@@ -3,8 +3,13 @@
   "inputs": [
     {
       "test": "fork-kit/view-coverage/**",
-      "reads": ["fork-kit/view-coverage/**", "fork-kit/matched-views/**", "apps/web/package.json"],
-      "why": "its own folder and matched-views, whose PNG writer and compare its test uses and the Playwright lookup base visible in the workflows checkout"
+      "reads": [
+        "fork-kit/view-coverage/**",
+        "fork-kit/matched-views/**",
+        "apps/web/package.json",
+        "packages/contracts/src/forkDefaultLook.ts"
+      ],
+      "why": "its own folder and matched-views, whose PNG writer and compare its test uses the default look the app reads too, and the Playwright lookup base visible in the workflows checkout"
     }
   ]
 }

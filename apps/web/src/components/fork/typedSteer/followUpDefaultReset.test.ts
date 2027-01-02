@@ -95,6 +95,7 @@ it("only writes the markers on a new install and changes nothing it cannot read"
     notificationsOnlyWhenNeeded: true,
     calmSidebarEnabled: true,
     desktopUpdatesOncePerDay: false,
+    environmentIdentificationMode: "none",
   });
 
   store.clear();
@@ -106,12 +107,16 @@ it("only writes the markers on a new install and changes nothing it cannot read"
 
 it("preserves pre-#3249 client defaults on an existing browser install with sparse saved settings", async () => {
   store.clear();
-  store.set(SETTINGS_KEY, JSON.stringify({ wordWrap: false }));
+  store.set(
+    SETTINGS_KEY,
+    JSON.stringify({ wordWrap: false, environmentIdentificationMode: "artwork" }),
+  );
   await start();
   // One check proves every single ClientSettings key matches its exact previous value.
   expect(getClientSettings()).toEqual({
     ...DEFAULT_CLIENT_SETTINGS,
     wordWrap: false,
+    environmentIdentificationMode: "artwork",
     notificationMode: "off",
     inAppNotificationsEnabled: false,
     notificationsOnlyWhenNeeded: false,

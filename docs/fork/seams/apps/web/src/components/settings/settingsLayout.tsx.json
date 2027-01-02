@@ -1,5 +1,5 @@
 {
-  "why": "#3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable. #3239: Show the English subject navigation, scope and rows at the original settings addresses.",
+  "why": "#3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable. #3239: Show the English subject navigation, scope and rows at the original settings addresses. #3373: the default look is dark without the header artwork. A row whose own reset goes to an upstream default the fork changed takes the fork reset (fork/rowDetails.tsx).",
   "added": [
     "import { useBlock, useIncludeRow, useNestedPanel } from \"./fork/subjects/selection\";",
     "import { useSubjectTarget } from \"./fork/subjects/navigation\";",
@@ -11,7 +11,6 @@
     "if (block !== \"whole\") children = block;",
     "<ScopeLabel />",
     "const reset = useRowReset(rowProps.id, settingKeys, settingField, source === \"project\");",
-    "resetAction = resetAction ?? (reset.button && <SettingResetButton {...reset.button} />);",
     "const place = useIncludeRow(rowProps.id);",
     "if (!place) return null;",
     "const isDevice = devicePreference || (!serverScoped && settingKeys.length === 0);",
@@ -28,6 +27,8 @@
     "if (nested) return nested.content;",
     "if (jump.handled) searchTargetFallbacks = { ...searchTargetFallbacks, [hash]: \"\" };",
     "if (jump.consume()) return;",
-    "data-readable={width === \"readable\" || undefined}"
+    "data-readable={width === \"readable\" || undefined}",
+    "resetAction =",
+    "reset.ownAction(resetAction) ?? (reset.button && <SettingResetButton {...reset.button} />);"
   ]
 }
