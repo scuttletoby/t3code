@@ -28,8 +28,9 @@ General (any project, any Claude config dir). Settings, all optional (machine fi
 Second check, the handoff marker (#2381): T3's handoff asks the session for its notes in one turn of its own, whose
 reply starts with HANDOFF_MARKER; T3 hides that reply. A reply that starts with the marker in any other turn reaches
 the person as internal notes. So a stop whose last reply starts with it is blocked when the turn's prompt (the last
-user text in the transcript, past hook feedback and T3's own notices) does not name the marker, and the agent is told
-to answer normally. Blocked once per stop (`stop_hook_active` passes), so it never loops.
+user text in the transcript, past hook feedback and T3's own notices) does not name the marker, and no tool call of the
+turn was refused with a request for the notes (T3 moves a long turn that way, #3250), and the agent is told to answer
+normally. Blocked once per stop (`stop_hook_active` passes), so it never loops.
 
 Never fails a stop because of its own error (exit 0 on anything unexpected). A broken machine file section: the
 defaults, and one line on stderr. Tests: fork-kit/agent-guards/tests/bg-guard.test.py
@@ -40,6 +41,7 @@ CLAUDE = 'claude'                                  # Claude Code's process name
 SNAPSHOT = 'shell-snapshots/snapshot-'             # in the command line of each of its Bash tool commands
 NAME = 'bg-guard'
 HANDOFF_MARKER = '[T3 handoff notes]'            # apps/server/src/fork/handoff/handoffAgent.ts HANDOFF_AGENT_MARKER
+NOTES_ASKED = f'Start the reply with this line, alone: {HANDOFF_MARKER}'  # turnMove.ts turnMoveRefusal
 TAIL_BYTES = 4 * 1024 * 1024                       # the transcript's end that is read for the marker check
 QUOTE = "'\"'\"'"                                    # how Claude Code writes a ' inside the eval '…' of a command
 MONITOR = b'"Monitor"'                             # in each transcript line that can hold a Monitor call
@@ -270,6 +272,19 @@ def _tail(path):
     return lines[1:] if size > TAIL_BYTES else lines
 
 
+def _asked_by_refusal(entry):
+    """A tool call of this turn T3 refused, asking for the notes: a file or output that quotes the line is no refusal."""
+    content = (entry.get('message') or {}).get('content')
+    for part in content if isinstance(content, list) else []:
+        if isinstance(part, dict) and part.get('type') == 'tool_result' and part.get('is_error') is True:
+            said = part.get('content')
+            said = said if isinstance(said, str) else '\n'.join(
+                str(p.get('text')) for p in said or [] if isinstance(p, dict))
+            if said.startswith('PreToolUse:') and NOTES_ASKED in said:
+                return True
+    return False
+
+
 def marker_reply(data):
     """A block when this turn's last reply starts with HANDOFF_MARKER and its prompt does not ask for one."""
     if data.get('stop_hook_active'):
@@ -292,6 +307,8 @@ def marker_reply(data):
         elif e.get('type') == 'user' and not e.get('isMeta'):
             texts = [t for t in _texts(e) if t.strip()]
             if not texts:
+                if _asked_by_refusal(e):
+                    return None                       # a long turn T3 moves to a fresh session
                 continue                              # a tool result
             text = '\n'.join(texts)
             if HANDOFF_MARKER in text:
