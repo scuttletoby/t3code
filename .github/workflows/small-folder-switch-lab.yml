@@ -1,0 +1,96 @@
+name: Small folder switch lab
+
+# Research for #3229. Never merged: evidence on disposable hosted runners, without any sign-in.
+on:
+  push:
+    branches: [research/small-folder-switch-3229]
+
+permissions: {}
+
+concurrency:
+  group: small-folder-switch-all
+  cancel-in-progress: true
+
+jobs:
+  proof:
+    name: ${{ matrix.os }}${{ matrix.keep && ' as installed' || '' }}
+    if: ${{ github.repository_id == '1455037189' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04 }
+          - { os: ubuntu-24.04, keep: "1" }
+          - { os: macos-26 }
+          - { os: windows-2025 }
+          - { os: windows-11-arm }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version: "24.23.0"
+          cache: false
+          run-install: false
+      - name: Install
+        shell: bash
+        run: |
+          (mkdir -p "$HOME/agents" && cd "$HOME/agents" && npm init -y >/dev/null && npm install --no-audit --no-fund --loglevel=error @openai/codex@0.180.0 @anthropic-ai/claude-code@2.1.358) &
+          vp install --filter "t3..." --filter "@t3tools/scripts..."
+          wait
+          if [ "$(uname -s)" = Linux ] && [ -z "$KEEP" ]; then
+            sudo apt-get -qq install -y bubblewrap socat >/dev/null
+            sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+        env:
+          KEEP: ${{ matrix.keep }}
+      - name: Proof
+        shell: bash
+        run: |
+          find_native() { find "$HOME/agents/node_modules" -type f \( -name "$1" -o -name "$1.exe" \) -size +1000k | head -1; }
+          native() { if command -v cygpath >/dev/null; then cygpath -w "$1"; else echo "$1"; fi; }
+          for agent in codex claude; do
+            node scripts/small-folder-switch/proof.ts "$agent" "$(native "$(find_native "$agent")")" >"$agent.txt" 2>&1 &
+          done
+          wait
+          cat codex.txt claude.txt
+
+  pictures:
+    runs-on: ubuntu-24.04
+    if: ${{ github.repository_id == '1455037189' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version: "24.23.0"
+          cache: false
+          run-install: false
+      - name: Install
+        shell: bash
+        run: |
+          (mkdir -p "$HOME/agents" && cd "$HOME/agents" && npm init -y >/dev/null && npm install --no-audit --no-fund --loglevel=error @openai/codex@0.180.0 @anthropic-ai/claude-code@2.1.358) &
+          vp install --filter "@t3tools/web..." --filter "t3..." --filter "@t3tools/scripts..."
+          wait
+          if [ "$(uname -s)" = Linux ] && [ -z "$KEEP" ]; then
+            sudo apt-get -qq install -y bubblewrap socat >/dev/null
+            sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+        env:
+          KEEP: "1"
+      - name: Build the web app
+        run: cd apps/web && vp build >build.txt 2>&1 || (tail -40 build.txt; exit 1)
+      - name: Pictures
+        run: |
+          find_native() { find "$HOME/agents/node_modules" -type f -name "$1" -size +1000k | head -1; }
+          PROOF_SHOTS="$PWD/shots" node scripts/small-folder-switch/proof.ts claude "$(find_native claude)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: pictures
+          path: shots
