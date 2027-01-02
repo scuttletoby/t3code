@@ -23,7 +23,7 @@ when the settings file is missing, empty or damaged, and when the default it nam
 file. The message names the file and the repair. Until then the app shows the setting as Only the
 project. When a project's own limit is gone, Pi stops in that project only and the message names it. An
 answer for the default does not answer for the project. A deleted project's limit stays saved and is
-ignored until the project is back. A wrong value of this key always stops Pi. A wrong value elsewhere in the file does not.
+ignored until a project is added at its folder again. That project starts with it. A wrong value of this key always stops Pi. A wrong value elsewhere in the file does not.
 
 A T3 version from before this setting drops the key at its next save, as every top-level key it does not
 know. After the next upgrade Pi stops once and asks for the limit again. So does a save that stopped

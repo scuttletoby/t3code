@@ -45,6 +45,7 @@ import {
   noPiFolderLimit,
   PiFolderPolicyAt,
 } from "./forkFolderPolicy.ts";
+import { protectedPlaces } from "./forkProtectedPlaces.ts";
 import { mcpExtensionScript } from "./mcpBridge.testkit.ts";
 import { piMcpConfig } from "./mcpExtensionSource.ts";
 import { discoverPiCommandsForCwd } from "./status.ts";
@@ -271,7 +272,8 @@ async function inFolder(use: (base: string, root: string) => Promise<void>) {
     await NodeFSP.writeFile(NodePath.join(base, "secret"), "OUTSIDE TEXT");
     await use(base, NodePath.join(base, "project"));
   } finally {
-    await NodeFSP.rm(base, { recursive: true, force: true });
+    // Windows keeps a folder while a Git that was given up still ends in it.
+    await NodeFSP.rm(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 }
 
@@ -491,6 +493,7 @@ describe("Pi folder questions", () => {
       for (const [named, path] of [
         ["tools/hooks", "tools/hooks/pre-commit"],
         ["tools/hooks/_", "tools/hooks/pre-commit"],
+        [":(optional)tools/hooks", "tools/hooks/pre-commit"],
         [NodePath.join(root, "tools", "hooks"), "Tools/hooks/lib/run.sh"],
       ] as const) {
         git("config", "core.hooksPath", named);
@@ -503,6 +506,10 @@ describe("Pi folder questions", () => {
         assert.isUndefined(await call("write", { path: "src/a" }));
         assert.isUndefined(await call("write", { path: "tools/a" }));
       }
+      // Git copies the hooks of this folder into each new repository.
+      assert.isUndefined(await call("write", { path: "template/hooks/pre-commit" }));
+      git("config", "init.templateDir", NodePath.join(root, "template"));
+      assert.isTrue((await call("write", { path: "template/hooks/pre-commit" }))?.block);
       // Git runs what is in the named folder. T3 commits with the repository's own hooks.
       if (NodePath.sep === "\\") return;
       const hooks = NodePath.join(root, "tools", "hooks");
@@ -605,6 +612,169 @@ describe("Pi folder questions", () => {
         }
       }),
   );
+
+  /** A home folder of its own: this computer's settings say nothing here. */
+  const withHome = async (home: string, use: () => Promise<void>, more: NodeJS.ProcessEnv = {}) => {
+    const own = { HOME: home, USERPROFILE: home, HOMEDRIVE: "", HOMEPATH: "", APPDATA: "" };
+    const git = { GIT_CONFIG_GLOBAL: "", GIT_CONFIG_SYSTEM: "", GIT_TEMPLATE_DIR: "" };
+    const agents = { CLAUDE_CONFIG_DIR: "", CODEX_HOME: "", GEMINI_HOME: "" };
+    const names = { ...own, ...git, ...agents, XDG_CONFIG_HOME: "", ...more };
+    const before = Object.keys(names).map((name) => [name, process.env[name]] as const);
+    const set = (name: string, value: string | undefined) =>
+      value ? (process.env[name] = value) : delete process.env[name];
+    for (const [name, value] of Object.entries(names)) set(name, value);
+    try {
+      await use();
+    } finally {
+      for (const [name, value] of before) set(name, value);
+    }
+  };
+
+  it("asks before Pi makes one of Git's own settings files, in the folder that Git reads it from", () =>
+    inFolder(async (base) => {
+      type Env = (folder: string) => NodeJS.ProcessEnv;
+      const windows = NodePath.sep === "\\";
+      const cases: readonly (readonly [root: string, path: string, env?: Env])[] = [
+        [".", ".config/git/config"],
+        [".", ".gitconfig"],
+        [".config", "git/config"],
+        [
+          "dots",
+          "xdg/git/config",
+          (home) => ({ XDG_CONFIG_HOME: NodePath.join(home, "dots/xdg") }),
+        ],
+        ["dots", "my-git", (home) => ({ GIT_CONFIG_GLOBAL: NodePath.join(home, "dots/my-git") })],
+        ["dots", "system", (home) => ({ GIT_CONFIG_SYSTEM: NodePath.join(home, "dots/system") })],
+        ...(windows
+          ? ([
+              ["dots", "Git/config", (home: string) => ({ APPDATA: NodePath.join(home, "dots") })],
+            ] as const)
+          : []),
+        // Linked from the home folder, and the file is not there yet. A junction needs no rights.
+        ["linked", "config"],
+      ];
+      for (const [index, [folder, path, env]] of cases.entries()) {
+        const home = NodePath.join(base, `home-${index}`);
+        const root = NodePath.join(home, folder);
+        await NodeFSP.mkdir(root, { recursive: true });
+        if (folder === "linked") {
+          await NodeFSP.mkdir(NodePath.join(home, ".config"));
+          await NodeFSP.symlink(root, NodePath.join(home, ".config", "git"), "junction");
+        }
+        const ask = async () => {
+          const { call, prompts } = await bridge(root);
+          for (const tool of ["write", "edit"]) {
+            assert.isTrue((await call(tool, { path }))?.block, `${folder} ${path}`);
+            assert.match(prompts.at(-1)!, /Git reads its settings|Git settings often/);
+          }
+          assert.isUndefined(await call("write", { path: "src/a.ts" }), `${folder} ${path}`);
+        };
+        await withHome(home, ask, env?.(home));
+      }
+    }));
+
+  it("asks before Pi changes an agent's settings that the home folder links into the project", () =>
+    inFolder(async (home) => {
+      const root = NodePath.join(home, "dots");
+      const worktree = NodePath.join(root, "codex", "worktrees", "1", "app");
+      for (const folder of ["claude/skills", "codex", "opencode", "skill", "src"])
+        await NodeFSP.mkdir(NodePath.join(root, folder), { recursive: true });
+      await NodeFSP.mkdir(worktree, { recursive: true });
+      await NodeFSP.mkdir(NodePath.join(home, ".agents", "skills"), { recursive: true });
+      await NodeFSP.mkdir(NodePath.join(home, ".config"));
+      for (const [folder, name] of [
+        ["claude", ".claude"],
+        ["codex", ".codex"],
+        ["opencode", ".config/opencode"],
+        ["skill", ".agents/skills/mine"],
+      ] as const)
+        await NodeFSP.symlink(NodePath.join(root, folder), NodePath.join(home, name), "junction");
+      await withHome(home, async () => {
+        const { call, prompts } = await bridge(root);
+        for (const path of [
+          "claude/settings.json",
+          "codex/config.toml",
+          "opencode/plugin/a.ts",
+          "skill/SKILL.md",
+        ])
+          assert.isTrue((await call("write", { path }))?.block, path);
+        for (const prompt of prompts) assert.match(prompt, /Agents load/);
+        assert.equal(prompts.length, 4);
+        assert.isUndefined(await call("write", { path: "src/a.ts" }));
+        // A worktree that an agent keeps in its folder is an ordinary project.
+        const tree = await bridge(worktree);
+        assert.isUndefined(await tree.call("write", { path: "src/a.ts" }));
+        assert.isTrue((await tree.call("write", { path: ".claude/settings.json" }))?.block);
+      });
+    }));
+
+  const decide = (root: string, path: string, places: typeof protectedPlaces) =>
+    folderDecision(
+      { limit: "ask", roots: [root] },
+      JSON.stringify({
+        name: "write",
+        builtin: true,
+        mode: "full-access",
+        keys: ["path", "content"],
+        path,
+        absolute: NodePath.join(root, path),
+      }),
+      { fs: NodeFSP, path: NodePath, places },
+    );
+
+  it("asks when a folder is swapped for a link while Git is asked", () =>
+    inFolder(async (base, root) => {
+      await NodeFSP.mkdir(NodePath.join(root, "sub"));
+      const swap = async () => {
+        await NodeFSP.rename(NodePath.join(root, "sub"), NodePath.join(root, "old"));
+        await NodeFSP.symlink(base, NodePath.join(root, "sub"), "junction");
+        return [];
+      };
+      assert.equal(await decide(root, "sub/a", async () => []), "allow");
+      assert.match(await decide(root, "sub/a", swap), /^ask:.*another place/);
+    }));
+
+  it("counts only folders of settings, and names the one that holds too much", () =>
+    inFolder(async (_base, root) => {
+      const atMost =
+        (most: number): typeof protectedPlaces =>
+        (roots, folder) =>
+          protectedPlaces(roots, folder, most);
+      await withHome(root, async () => {
+        for (let index = 0; index < 5; index++)
+          await NodeFSP.writeFile(NodePath.join(root, `${index}.txt`), "");
+        assert.equal(await decide(root, "a.ts", atMost(3)), "allow");
+        const skills = NodePath.join(root, ".agents", "skills");
+        await NodeFSP.mkdir(skills, { recursive: true });
+        for (let index = 0; index < 3; index++)
+          await NodeFSP.writeFile(NodePath.join(skills, String(index)), "");
+        const asked = await decide(root, "a.ts", atMost(3));
+        assert.include(
+          asked,
+          `${JSON.stringify(NodePath.join(root, ".agents"))} holds more than 3`,
+        );
+        assert.equal(await decide(root, "a.ts", atMost(4)), "allow");
+      });
+    }));
+
+  it("asks when a hook folder's name is not valid text", () =>
+    inFolder(async (_base, root) => {
+      gitIn(root)("init", "-q");
+      const folder = Buffer.concat([
+        Buffer.from(NodePath.join(root, ".git", "hooks") + NodePath.sep),
+        Buffer.from([0x61, 0xff]),
+      ]);
+      const { call, prompts } = await bridge(root);
+      assert.isUndefined(await call("write", { path: "a.sh" }));
+      // Windows and macOS have no such names: nothing to ask about there.
+      const made = await NodeFSP.mkdir(folder).then(
+        async () =>
+          (await NodeFSP.readdir(NodePath.dirname(folder.toString()))).join().includes("a\uFFFD"),
+        () => false,
+      );
+      assert.equal((await call("write", { path: "a.sh" }))?.block, made ? true : undefined);
+      if (made) assert.match(prompts.at(-1)!, /cannot be read/);
+    }));
 
   it("does not ask for ordinary files in a worktree, a submodule or beside a bare repository", () =>
     inFolder(async (base, root) => {
@@ -713,7 +883,8 @@ describe("Pi folder questions", () => {
       await NodeFSP.writeFile(NodePath.join(root, "own"), "own TEXT");
       const { call, batch, state, prompts } = await bridge(root);
       assert.deepEqual(await batch(["grep", { pattern: "TEXT" }]), ["own:1: own TEXT"]);
-      for (const name of ["linked", "odd\nown:1: name"]) {
+      // Windows has no line breaks in names.
+      for (const name of NodePath.sep === "\\" ? ["linked"] : ["linked", "odd\nown:1: name"]) {
         await NodeFSP.link(NodePath.join(base, "secret"), NodePath.join(root, name));
         assert.isTrue((await call("read", { path: name }))?.block);
         assert.match(prompts.at(-1)!, /hard link/);
@@ -773,6 +944,46 @@ describe("Pi folder questions", () => {
       }
     }
   });
+
+  // The case above is made up. Here the computer itself leads each name to the real file.
+  it("asks for the other names that this computer has for a path", () =>
+    inFolder(async (base, root) => {
+      const windows = NodePath.sep === "\\";
+      if (!windows && !root.startsWith("/private/")) return;
+      gitIn(root)("init", "-q");
+      await NodeFSP.writeFile(NodePath.join(root, "own"), "own TEXT");
+      const secret = NodePath.join(base, "secret");
+      const config = NodePath.join(root, ".git", "config");
+      const short = (path: string) =>
+        NodeChildProcess.spawnSync("cmd", ["/d", "/c", `for %I in ("${path}") do @echo %~sI`], {
+          encoding: "utf8",
+          windowsVerbatimArguments: true,
+        }).stdout.trim();
+      const plain = (path: string) =>
+        windows ? path.replaceAll("\\", "/") : path.replace("/private", "");
+      const spellings: ReadonlyArray<(path: string) => string> = [
+        plain,
+        (path) => path.toUpperCase(),
+        ...(windows
+          ? [
+              (path: string) => "\\\\?\\" + path,
+              (path: string) => `\\\\localhost\\${path[0]}$${path.slice(2)}`,
+              short,
+              (path: string) => path + "::$DATA",
+            ]
+          : [(path: string) => "/System/Volumes/Data" + path]),
+      ];
+      const { call, prompts } = await bridge(root);
+      for (const [index, spell] of spellings.entries()) {
+        // Without the limit this name gives the file.
+        for (const path of [secret, config]) await NodeFSP.access(spell(path));
+        assert.isTrue((await call("read", { path: spell(secret) }))?.block, `read ${index}`);
+        for (const tool of ["write", "edit"])
+          assert.isTrue((await call(tool, { path: spell(config) }))?.block, `${tool} ${index}`);
+      }
+      assert.equal(prompts.length, spellings.length * 3);
+      assert.isUndefined(await call("write", { path: plain(NodePath.join(root, "own")) }));
+    }));
 
   it.each(["approval-required", "auto-accept-edits", "auto", "full-access"])(
     "asks every time for both shells in %s",
@@ -845,6 +1056,8 @@ describe("Pi folder questions", () => {
 });
 
 describe("Pi folder policy RPC", () => {
+  // As T3 writes it on this computer.
+  const sessionFile = NodePath.resolve(FAKE_SESSION_FILE);
   it.effect(
     "refuses unavailable confinement or an unreadable limit before starting or resuming Pi",
     () =>
@@ -962,7 +1175,7 @@ describe("Pi folder policy RPC", () => {
       yield* fake.takeRequest("prompt");
       assert.lengthOf(launches, 2);
       assert.isTrue(isLimited(launches[1]));
-      assert.equal(fake.requestsOf("switch_session")[0]?.["sessionPath"], FAKE_SESSION_FILE);
+      assert.equal(fake.requestsOf("switch_session")[0]?.["sessionPath"], sessionFile);
       assert.isEmpty(before.requestsOf("prompt"));
     }).pipe(Effect.scoped, Effect.provide(AdapterHarness.testLayer())),
   );
@@ -1014,7 +1227,7 @@ describe("Pi folder policy RPC", () => {
         yield* fake.takeRequest("prompt").pipe(Effect.timeout("2 seconds"), TestClock.withLive);
         const switches = fake.requestsOf("switch_session");
         assert.lengthOf(switches, end === "failed" ? 2 : 1);
-        for (const { sessionPath } of switches) assert.equal(sessionPath, FAKE_SESSION_FILE);
+        for (const { sessionPath } of switches) assert.equal(sessionPath, sessionFile);
         assert.equal(isLimited(launches.at(-1)), limit === "ask" || end === "was cut off");
       }).pipe(Effect.scoped, Effect.provide(AdapterHarness.testLayer())),
   );

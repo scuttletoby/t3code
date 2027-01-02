@@ -17,9 +17,10 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { foldPath, runLaterReason } from "./forkProtectedPaths.ts";
-import { protectedPlaces } from "./forkProtectedPlaces.ts";
+import { protectedPlaces, UnknownPlaces } from "./forkProtectedPlaces.ts";
 import { piMcpConfig } from "./mcpExtensionSource.ts";
 import {
   piRecordField,
@@ -69,8 +70,9 @@ interface FolderPolicy extends PiFolderPolicy {
 const T3_FOLDER = "T3 keeps its own settings and sign-in data in this folder.";
 const T3_FILE = "T3 keeps its settings in this file, and the Pi folder limit is one of them.";
 const PI_FOLDER = "Pi keeps its own settings, extensions and sign-in data in this folder.";
-const UNKNOWN_PLACES =
-  "T3 cannot tell where Git and the agents keep what they run here: Git is missing, did not answer or refused this folder, or a folder cannot be read.";
+const UNKNOWN_PLACES = new UnknownPlaces({ why: "a folder cannot be read." }).message;
+const isUnknownPlaces = Schema.is(UnknownPlaces);
+const CHANGED_PLACE = "This path led to another place while T3 checked it:";
 const HARD_LINK =
   "This file has another name on disk (a hard link), so it can also be a file outside the project. Package managers such as pnpm create such files.";
 
@@ -152,9 +154,15 @@ async function protectedReason(
     const reason = runLaterReason(inProject(path), sep);
     if (reason) return reason;
   }
-  const places = await paths.places?.(realRoots, folder).catch(() => "unknown" as const);
-  if (places === "unknown") return UNKNOWN_PLACES;
-  return places?.find(({ path }) => reaches([foldPath(path)]))?.reason;
+  const places = await paths
+    .places?.(realRoots, folder)
+    .catch((error: unknown) => (isUnknownPlaces(error) ? error.message : UNKNOWN_PLACES));
+  if (typeof places === "string") return places;
+  return places?.find(
+    ({ path, except }) =>
+      reaches([foldPath(path)]) &&
+      !except?.some((root) => isUnder(foldPath(target), foldPath(root), sep)),
+  )?.reason;
 }
 
 // Pi's read tool also tries other filename spellings when a file is missing,
@@ -192,6 +200,9 @@ async function fileDestination(
     }
     const reason = await protectedReason(tool, absolute, target, folder, folders, policy, paths);
     if (reason) return { target, inside: false, reason };
+    // Git and the places took a moment. The answer is for where the path leads now.
+    const now = await resolveNearest(absolute, paths);
+    if (now?.target !== target) return { target, inside: false, reason: CHANGED_PLACE };
     const inside = folders.some((folder) => isUnder(target, folder, pathsApi.sep));
     const linked = exists && stat.isFile() && stat.nlink !== 1;
     if (inside && linked) return { target, inside: false, reason: HARD_LINK };
