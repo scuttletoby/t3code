@@ -1,0 +1,8 @@
+{
+  "why": "Mark a deliberate reset of the Pi folder limit so older clients can omit it safely. (#3229)",
+  "added": [
+    "// Omission preserves this key for older clients. A reset must explicitly clear it.",
+    "if (keys.includes(\"piFolderLimit\") && target.sources.piFolderLimit === \"project\")",
+    "overrides[target.projectId] = { ...Object(overrides[target.projectId]), piFolderLimit: null };"
+  ]
+}

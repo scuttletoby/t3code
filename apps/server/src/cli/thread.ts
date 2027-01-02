@@ -42,6 +42,7 @@ import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import { isNativeMaintenanceCommand } from "../orchestration-v2/CommandPolicy.ts";
 import { expandHomePath } from "../os-jank.ts";
+import * as GatedStarts from "../fork/gatedStarts.ts"; // Fork
 import * as ProcessRunner from "../processRunner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
@@ -565,6 +566,7 @@ export const resolveProject = Effect.fn("cli.thread.resolveProject")(function* (
   const listed = yield* listGitCheckouts(gitDirectory).pipe(
     Effect.flatMap((paths) => Effect.forEach(paths, realPath)),
     Effect.provide(ProcessRunner.layer),
+    GatedStarts.withCliGate, // Fork
   );
   const ownCheckout = listed
     .filter((checkout) => contains(checkout, checkoutTarget))

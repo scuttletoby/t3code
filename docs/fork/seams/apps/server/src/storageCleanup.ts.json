@@ -1,0 +1,8 @@
+{
+  "why": "#3229: With a protected project recorded, the cleanup leaves worktrees and checkpoints of other projects alone: git does not start there (fork/protectedGate.ts), and every sweep would report and log each of them as failed.",
+  "added": [
+    "import { startRefusal } from \"./fork/protectedGate.ts\"; // Fork",
+    "if (yield* startRefusal(settingsService, worktreePath)) continue; // Fork",
+    "if (yield* startRefusal(settingsService, cwd)) continue; // Fork"
+  ]
+}

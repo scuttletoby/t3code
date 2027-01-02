@@ -21,6 +21,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as ProcessRunner from "../processRunner.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import { gitVersionAtLeast } from "../vcs/GitVcsDriverCore.ts";
+import { isRefusedStart } from "../fork/protectedRepositories.ts"; // Fork
 import { explicitBareRepositoryEnv, unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
@@ -494,6 +495,7 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
   >(
     (cwd) =>
       resolveRepositoryIdentityCacheKey(cwd).pipe(
+        Effect.catchIf(isRefusedStart, () => Effect.succeed(null)), // Fork
         Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),

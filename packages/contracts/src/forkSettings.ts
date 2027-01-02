@@ -175,6 +175,18 @@ const RoleQuestionsWaitFromSettingsFile = Schema.Unknown.pipe(
   Schema.withDecodingDefault(Effect.succeed(true)),
 );
 
+export const PiFolderLimit = Schema.Literals(["anywhere", "ask", "only"]);
+export interface PiFolderPolicy {
+  readonly limit: typeof PiFolderLimit.Type;
+  readonly roots: readonly string[];
+  /** T3's own data. Asks even where the project contains it. */
+  readonly t3Folders?: readonly string[];
+  /** T3's settings file, wherever a link puts it. Asks even inside a project. */
+  readonly t3Files?: readonly string[];
+  /** Why Pi must not run, when a chosen limit cannot be read. */
+  readonly stopped?: string;
+}
+
 /** The server settings file's fork fields; each carries its default. */
 export const ForkServerSettingsFields = {
   /** Optional executable asked before an automatic update; a non-zero exit means "not now". */
@@ -243,6 +255,9 @@ export const ForkServerSettingsFields = {
   /** Handoff instead of compaction for long threads; ordinary and role threads hand off without a writing turn on fresh installs. A bad value reads as off. */
   handoff: HandoffSettingsFromSettingsFile.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_HANDOFF_SETTINGS)),
+  ),
+  piFolderLimit: PiFolderLimit.pipe(
+    Schema.withDecodingDefault(Effect.succeed("anywhere" as const)),
   ),
   /** How this machine runs a review lens; off until configured. A bad value reads as off, kept as written. */
   reviewRules: ReviewRulesFromSettingsFile.pipe(
@@ -365,6 +380,7 @@ export const ForkServerSettingsPatchFields = {
   playtest: Schema.optionalKey(PlaytestSettingsPatch),
   /** Strict: a save refuses a bad value, an unknown field, or `source: command` without a command. */
   handoff: Schema.optionalKey(HandoffSettingsPatch),
+  piFolderLimit: Schema.optionalKey(PiFolderLimit),
   /** Strict: a save refuses a bad field, an unknown key, or a value without `preset`. */
   reviewRules: Schema.optionalKey(ReviewRulesPatch),
   /**
@@ -454,6 +470,7 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   playtest: "replace",
   // Whole, so the strict check (thread cap included) sees the value that is saved.
   handoff: "replace",
+  piFolderLimit: "replace",
   // Whole, so the strict check sees the value that is saved; two saves at once, the last one wins.
   reviewRules: "replace",
   // Whole, as playtest, so the strict check sees the value that is saved; two saves at once, the last
@@ -538,6 +555,7 @@ export const FORK_PROJECT_SCOPED_KEYS = [
   "playtest",
   // A project's value replaces the server's whole.
   "handoff",
+  "piFolderLimit",
   // A project's value replaces the server's whole, `preset` included.
   "reviewRules",
   // A project's needs replace the server's whole.
@@ -573,6 +591,8 @@ const nullReadsAsUnset = <S extends Schema.Top>(value: S) =>
 
 /** A project's overrides of fork settings, as the settings file holds them. */
 export const ForkProjectOverrideFields = {
+  /** A hand-written `null` still stops Pi: its limits are read from the file by themselves. */
+  piFolderLimit: nullReadsAsUnset(PiFolderLimit),
   /** Bad entries are dropped on read; the settings patch refuses them. */
   waitChecks: Schema.optionalKey(WaitChecksFromSettingsFile),
   /** Absent or empty: the server's `mcpProfile`. Read leniently, as the server's. */
@@ -626,6 +646,7 @@ export const FORK_PROJECT_KEYS_KEPT_WHEN_LEFT_OUT = {
   mcpSubagentProfile: "",
   playtest: null,
   handoff: null,
+  piFolderLimit: null,
   reviewRules: null,
   placementNeeds: null,
   accountOrder: null,
@@ -635,6 +656,7 @@ export const FORK_PROJECT_KEYS_KEPT_WHEN_LEFT_OUT = {
 
 /** A project's overrides of fork settings in a patch (each project's set is replaced whole). */
 export const ForkProjectOverridePatchFields = {
+  piFolderLimit: Schema.optionalKey(Schema.NullOr(PiFolderLimit)),
   /** A save refuses a bad check. */
   waitChecks: Schema.optionalKey(WaitChecks),
   /**

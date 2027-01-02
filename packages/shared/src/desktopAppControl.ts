@@ -9,6 +9,7 @@ export interface DesktopAppControlAddress {
   readonly directory: string | null;
   /** Fork: where the app keeps the key it proves itself with (forkPipeProof.ts). */
   readonly stateDir?: string;
+  keyNeeded?: boolean; // Fork: send nothing where the app has no key yet.
 }
 
 function shortHash(value: string): string {

@@ -1,0 +1,7 @@
+{
+  "why": "#3229: With a protected project recorded, the command starts no git (fork/gatedStarts.ts).",
+  "added": [
+    "import * as GatedStarts from \"../fork/gatedStarts.ts\"; // Fork",
+    "Layer.provide(GatedStarts.layerCli), // Fork"
+  ]
+}

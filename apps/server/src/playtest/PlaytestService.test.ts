@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 
+import { recordOfPicks } from "../fork/protectedRecord.testkit.ts";
 import * as PlaytestService from "./PlaytestService.ts";
 import {
   THREAD,
@@ -41,6 +42,36 @@ import {
 describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
   "PlaytestService with a fake adapter",
   () => {
+    it.live("runs every step, release too, only for a protected project once one is recorded", () =>
+      live(
+        Effect.gen(function* () {
+          const fx = yield* fixture;
+          const dir = yield* fx.adapterDir("a");
+          const settings = yield* settingsWith(adapter(fx, dir));
+          const withRecord = (picks: Record<string, string>) =>
+            Object.assign(Object.create(settings), { protectedProjects: recordOfPicks(picks) });
+          const refused = yield* makeService(fx, withRecord({ other: "codex" }));
+          yield* refused.start({ threadId: THREAD, target: "dev-1" });
+          assert.deepStrictEqual(yield* ran(dir), []);
+
+          const fx2 = yield* fixture;
+          const dir2 = yield* fx2.adapterDir("a");
+          const service = yield* makeService(
+            fx2,
+            Object.assign(Object.create(yield* settingsWith(adapter(fx2, dir2))), {
+              protectedProjects: recordOfPicks({ [PROJECT]: "codex" }),
+            }),
+          );
+          yield* service.start({ threadId: THREAD, target: "dev-1" });
+          yield* service.end({ threadId: THREAD, reason: "agent" });
+          assert.deepStrictEqual(
+            (yield* ran(dir2)).filter((line) => !line.startsWith("finished")),
+            ["claim:0", "release:0"],
+          );
+        }),
+      ),
+    );
+
     it.live(
       "start claims, push runs the steps in order, end releases; every step gets the session facts",
       () =>

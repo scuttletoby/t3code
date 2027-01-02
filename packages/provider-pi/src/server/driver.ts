@@ -21,6 +21,7 @@ import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/sel
 import { piUsageReader, type PiUsageReaderEnv } from "./usage.ts";
 import { PiMaintenanceResolver } from "./maintenance.ts";
 import type { PiAdapterDriverEnv } from "./adapter.ts";
+import { hostPiFolderPolicy, PiFolderPolicyAt } from "./forkFolderPolicy.ts";
 import { PiProviderCapabilities } from "./capabilities.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import {
@@ -153,6 +154,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
         Effect.flatMap(({ makePiTextGeneration }) =>
           makePiTextGeneration(effectiveConfig, processEnv, host.compatibility),
         ),
+        Effect.provideService(PiFolderPolicyAt, hostPiFolderPolicy(host)),
       ),
     });
 
@@ -216,6 +218,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
           : Effect.all([
               snapshot.getSnapshot,
               discoverPiCommandsForCwd(effectiveConfig, processEnv, workspaceCwd).pipe(
+                Effect.provideService(PiFolderPolicyAt, hostPiFolderPolicy(host)),
                 Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
                 Effect.mapError(
                   (cause) =>

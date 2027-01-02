@@ -4,6 +4,7 @@ import * as NodeCrypto from "node:crypto";
 import type { OrchestrationV2HistoricalMessage } from "@t3tools/contracts";
 import {
   type AgentFeedbackMode,
+  type PiFolderPolicy,
   ChatAttachment,
   CheckpointId,
   MessageId,
@@ -621,6 +622,8 @@ export const ProviderAdapterError = Schema.Union([
 export type ProviderAdapterError = typeof ProviderAdapterError.Type;
 
 export interface ProviderAdapterOpenSessionInput {
+  /** Fork: read again on each call, including calls from an existing session. */
+  readonly folderPolicy?: (threadId: ThreadId) => Effect.Effect<PiFolderPolicy | undefined>;
   readonly threadId: ThreadId;
   readonly providerSessionId: ProviderSessionId;
   readonly modelSelection: ModelSelection;

@@ -520,6 +520,7 @@ describe("Pi tool discovery permissions", () => {
     const ctx = {
       cwd,
       ui: {
+        input: async () => "anywhere",
         confirm: async () => {
           confirmations++;
           return false;
@@ -551,6 +552,7 @@ describe("Pi tool discovery permissions", () => {
       const confirmations: string[] = [];
       const ctx = {
         ui: {
+          input: async () => "anywhere",
           confirm: async (title: string) => {
             confirmations.push(title);
             return false;
@@ -617,6 +619,7 @@ describe("Pi tool discovery permissions", () => {
     const ctx = {
       signal: controller.signal,
       ui: {
+        input: async () => "anywhere",
         confirm: async (title: string, _detail: string, options: { signal: AbortSignal }) => {
           assert.strictEqual(options.signal, controller.signal);
           confirmations.push(title);
@@ -650,6 +653,7 @@ describe("Pi tool discovery permissions", () => {
     const details: string[] = [];
     const ctx = {
       ui: {
+        input: async () => "anywhere",
         confirm: async (_title: string, detail: string) => {
           details.push(detail);
           return true;

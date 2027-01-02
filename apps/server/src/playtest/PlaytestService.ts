@@ -35,6 +35,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import { projectStartRefusal } from "../fork/protectedGate.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { shouldExcludeTerminalEnvKey } from "../terminal/Manager.ts";
@@ -398,6 +399,15 @@ export const make = Effect.fn("PlaytestService.make")(function* (input: {
     round: number,
     cwd: string,
   ) {
+    // By project: renew and release run in `stepsFolder`.
+    const blocked = yield* projectStartRefusal(settingsService, session.projectId);
+    if (blocked !== undefined) {
+      return {
+        result: "failed",
+        detail: blocked,
+        notStarted: true,
+      } satisfies StepResult as StepResult;
+    }
     const [program, ...args] = step.argv;
     // Windows runs a `.cmd` or `.bat` file only through a shell, which would read the arguments.
     const resolved = yield* resolveSpawnCommand(program!, args);

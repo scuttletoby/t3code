@@ -466,9 +466,11 @@ const layerHttpServer = Layer.unwrap(
   Layer.provide(ManagedPolicy.layer),
   // NodeHttpServer.layer also outputs NodeServices, whose spawner would shadow the wrapped one.
   (layer) => ProcessLauncher.layerServer.pipe(Layer.provideMerge(layer)),
+  (layer) => ForkLayers.gatedStarts.pipe(Layer.provideMerge(layer)), // Fork
 );
 
 const layerPlatformServices = DocumentText.layer.pipe(
+  Layer.provideMerge(ForkLayers.gatedStarts), // Fork
   Layer.provideMerge(ProcessLauncher.layerServer),
   Layer.provideMerge(
     Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, layerSpawner, layerFileSystem),
@@ -601,6 +603,7 @@ const layerPortScanner = PortScanner.layer.pipe(
 const layerTerminal = TerminalManager.layer(
   ProviderInstanceRegistryHydration.deriveProviderInstanceConfigMap,
 ).pipe(
+  Layer.provide(ForkLayers.gatedPty.pipe(Layer.provide(layerServerSettings))), // Fork
   Layer.provide(layerPtyAdapter),
   Layer.provide(layerPortScanner),
   Layer.provide(layerNativeTelemetry),
@@ -1525,6 +1528,7 @@ const layerMakeServer = Layer.unwrap(
 export const runServer = Layer.launch(
   // For the layers above whose spawner requirement is not met by one of them.
   layerMakeServer.pipe(
+    Layer.provide(ForkLayers.gatedStarts), // Fork
     Layer.provide(ProcessLauncher.layerServer.pipe(Layer.provide(layerSpawner))),
   ),
 );

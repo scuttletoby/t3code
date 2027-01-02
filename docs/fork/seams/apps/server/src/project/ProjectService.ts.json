@@ -1,0 +1,8 @@
+{
+  "why": "A project that is added again at a folder takes the Pi folder limit of the project that was last deleted there, in the step that runs just before the project is saved (fork/piLimitKept.ts). (#3229)",
+  "added": [
+    "import * as PiLimitKept from \"../fork/piLimitKept.ts\";",
+    "const piLimit = PiLimitKept.make(projects, serverSettings, ProjectOperationError); // Fork",
+    "...piLimit.beforeCreate(command, beforeCommit), // Fork"
+  ]
+}
