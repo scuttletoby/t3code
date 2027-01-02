@@ -260,6 +260,8 @@
     },
     "./forkSettingsPatch": "./src/forkSettingsPatch.ts",
     "./forkReleases": "./src/forkReleases.ts",
+    "./forkProtected": "./src/forkProtected.ts",
+    "./forkProtectedCopy": "./src/forkProtectedCopy.ts",
     "./waitFor": {
       "types": "./src/waitFor.ts",
       "import": "./src/waitFor.ts"

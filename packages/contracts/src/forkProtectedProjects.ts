@@ -173,6 +173,27 @@ export const PROTECTED_REASONS = {
   "folder-changed": {
     text: "The folder {folder} is not the one that was protected. It was moved or replaced.",
   },
+  // Folders that can never work, and what else a system part finds at setup.
+  "folder-whole-drive": {
+    text: "{folder} is a whole drive. Move the project into a folder of its own.",
+  },
+  "folder-of-system": {
+    text: "{folder} belongs to the computer's own programs. Move the project to another folder.",
+  },
+  "folder-too-wide": {
+    text: "{folder} holds more than one project. Pick the project's own folder.",
+  },
+  "folder-not-yours": { text: "The folder {folder} belongs to another account on this computer." },
+  "account-taken": {
+    text: "{name} is already there and T3 did not make it. Remove it, then set up again.",
+  },
+  "backup-disk": {
+    text: "The backup disk {disk} can hold copies from before the protection. Detach it, or delete its older backups.",
+  },
+  "cannot-look": { text: "This computer does not let T3 look at {file}." },
+  "cannot-close": { text: "T3 could not close {file} to Free time.", repair: "repair" },
+  "step-failed": { text: "A step did not work: {step}.", repair: "finish" },
+  "check-failed": { text: "T3 could not test the protection.", repair: "test-again" },
 } as const satisfies Record<string, { readonly text: string; readonly repair?: string }>;
 export type ProtectedReasonKey = keyof typeof PROTECTED_REASONS;
 

@@ -142,6 +142,7 @@ export const ManagedPolicyDocument = Schema.Struct({
 });
 export type ManagedPolicyDocument = typeof ManagedPolicyDocument.Type;
 export * from "./forkProtectedProjects.ts"; // Fork
+export * from "./forkProtectedScreens.ts"; // Fork
 
 /** What clients learn about the policy: enough to explain a locked control, no values. */
 export const ManagedPolicySummary = Schema.Struct({

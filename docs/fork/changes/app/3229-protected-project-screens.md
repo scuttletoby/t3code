@@ -1,0 +1,5 @@
+- Change: The screens of protected projects, and the same questions as `t3 protect` for a computer nobody sits at. One line for each machine with its true state and the time of its last test; the one account; Free time or no agents for the other projects; linked folders; a click for each device; set up, repair, undo and test again. Only a machine that answers and has a good test that is over and still counts is called protected; everything else says so, with its reason. The sentences are in every language of the app. Hidden: no page, setting or command leads there yet, and nothing answers the screens.
+- Why: A person has to see where a sensitive project is protected and where it is not, in simple words, and must never believe in a protection that is not there.
+- Setting: none
+- Default: off (nothing leads to the screens yet)
+- PR: [#3229](https://github.com/scuttletoby/t3code/issues/3229)

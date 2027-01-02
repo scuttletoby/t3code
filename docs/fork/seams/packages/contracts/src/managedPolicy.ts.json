@@ -4,6 +4,7 @@
     "import { ProtectedProjectsKey } from \"./forkProtectedProjects.ts\"; // Fork",
     "/** Fork: the protected projects of this computer. */",
     "protectedProjects: Schema.optionalKey(ProtectedProjectsKey),",
-    "export * from \"./forkProtectedProjects.ts\"; // Fork"
+    "export * from \"./forkProtectedProjects.ts\"; // Fork",
+    "export * from \"./forkProtectedScreens.ts\"; // Fork"
   ]
 }
