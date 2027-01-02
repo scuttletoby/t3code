@@ -20,11 +20,11 @@ import {
   suggest,
   selectCard,
   install,
-  launchEnv,
+  prepareLaunch,
   tarProgram,
   type Machine,
 } from "./install.ts";
-import { gateway } from "./runtime.ts";
+import { gateway, llamaArgs } from "./runtime.ts";
 
 const GiB = 1024 ** 3;
 const card = { name: "GPU", uuid: "gpu1", vram: 10240, freeVram: 8704 };
@@ -46,15 +46,36 @@ const testHost: Machine = {
 };
 it.each([
   ["room for other programs", {}, "qwen4-room"],
-  ["a large editor", { freeRam: 10 * GiB, cards: [{ ...card, freeVram: 4096 }] }, "qwen35-small"],
+  ["a large editor", { freeRam: 10 * GiB, cards: [{ ...card, freeVram: 4608 }] }, "qwen35-small"],
+  [
+    "a large editor under the 9B peak",
+    { freeRam: 10 * GiB, cards: [{ ...card, freeVram: 4096 }] },
+    undefined,
+  ],
+  [
+    "a large editor for writing at 4 GB free",
+    { freeRam: 10 * GiB, cards: [{ ...card, freeVram: 4096 }] },
+    "qwen35-light",
+    "Writing and questions",
+  ],
   [
     "a 6 GB card",
     { ram: 16 * GiB, freeRam: 10 * GiB, cards: [{ ...card, vram: 6144, freeVram: 5000 }] },
     "qwen35-small",
   ],
   [
-    "an 8 GB card and less RAM",
+    "an 8 GB card and 16 GB RAM",
     { ram: 16 * GiB, freeRam: 12 * GiB, cards: [{ ...card, vram: 8192, freeVram: 7500 }] },
+    "qwen35-small",
+  ],
+  [
+    "an 8 GB card and 32 GB RAM with 6 GB free",
+    { ram: 32 * GiB, freeRam: 16 * GiB, cards: [{ ...card, vram: 8192, freeVram: 6000 }] },
+    "qwen36-compact",
+  ],
+  [
+    "a 12 GB card and 16 GB RAM",
+    { ram: 16 * GiB, freeRam: 11.5 * GiB, cards: [{ ...card, vram: 12288, freeVram: 11000 }] },
     "qwen36-compact",
   ],
   [
@@ -70,10 +91,19 @@ it.each([
     "qwen38-large",
     "Writing and questions",
   ],
-  ["a small writing task", { freeRam: 7 * GiB }, "qwen35-light", "Writing and questions"],
-  ["only a writing model", { freeRam: 7 * GiB }, undefined],
+  ["less RAM and a free card", { freeRam: 7 * GiB }, "qwen35-small"],
+  [
+    "a small writing task",
+    { freeRam: 7 * GiB, cards: [{ ...card, freeVram: 5000 }] },
+    "qwen35-light",
+    "Writing and questions",
+  ],
+  ["only a writing model", { freeRam: 7 * GiB, cards: [{ ...card, freeVram: 5000 }] }, undefined],
   ["the same computer for writing", {}, "qwen35-small", "Writing and questions"],
-  ["unknown free memory", { cards: [{ ...card, freeVram: NaN }] }, undefined],
+  ["unknown free graphics memory", { cards: [{ ...card, freeVram: NaN }] }, undefined],
+  ["unknown free RAM", { freeRam: NaN }, undefined],
+  ["zero free RAM", { freeRam: 0 }, undefined],
+  ["zero free graphics memory", { cards: [{ ...card, freeVram: 0 }] }, undefined],
   ["no card", { cards: [] }, undefined],
   ["unknown graphics memory", { cards: [{ ...card, vram: NaN }] }, undefined],
   [
@@ -88,7 +118,7 @@ it.each([
   ],
   ["a smaller disk", { disk: 10 * GiB }, "qwen35-small"],
   ["a full disk", { disk: GiB }, undefined],
-  ["busy graphics card", { cards: [{ ...card, freeVram: 4000 }] }, "qwen35-small"],
+  ["busy graphics card", { cards: [{ ...card, freeVram: 4500 }] }, "qwen35-small"],
   ["no free memory", { freeRam: GiB }, undefined],
 ] as const)("suggests only what fits with %s", (...[, change, expected, wish]) => {
   const report = suggest(
@@ -97,6 +127,11 @@ it.each([
     wish,
   );
   expect(report.choices).toHaveLength(models.length);
+  expect(report.summary).not.toMatch(/\b(?:MB|MiB)\b/);
+  for (const choice of report.choices) {
+    expect(choice.reason).not.toMatch(/\b(?:MB|MiB)\b/);
+    expect(choice.reason).not.toContain("NaN");
+  }
   if (expected)
     expect(report.choices[0]).toMatchObject({ id: expected, fits: true, suggested: true });
   expect(report.choices.filter((item) => item.suggested).map((item) => item.id)).toEqual(
@@ -105,28 +140,75 @@ it.each([
 });
 
 it("checks the selected model again after a card replacement or a game starting", () => {
-  const busy = suggest({ ...machine, cards: [{ ...card, freeVram: 3072 }] }, "room").choices;
-  expect(busy.find((item) => item.id === "qwen4-room")).toMatchObject({
+  const find = (change: Partial<typeof machine>, id: string, mode: "room" | "full" = "room") =>
+    suggest({ ...machine, ...change }, mode).choices.find((item) => item.id === id);
+  expect(find({ cards: [{ ...card, freeVram: 3072 }] }, "qwen4-room")).toMatchObject({
     fits: false,
     reason: expect.stringMatching(
-      /6144 MB free graphics memory, 3072 MB free now.*Close other programs/,
+      /calculated, not yet tried.*6\.4 GB free graphics memory, 3 GB free now.*Close other programs/,
     ),
   });
-  expect(busy.find((item) => item.id === "qwen38-large")).toMatchObject({
+  expect(find({}, "qwen38-large")?.reason).toMatch(/estimated.*Too big.*23\.4 GB.*10 GB/);
+  expect(find({ freeRam: 10 * GiB }, "qwen35-small")?.reason).toMatch(
+    /failed our coding trial.*measured.*Fits now with room/,
+  );
+  const big = { cards: [{ ...card, vram: 16384, freeVram: 14000 }] };
+  expect(find(big, "qwen4-full")?.reason).toContain("estimated, not yet tried");
+  expect(find(big, "qwen4-room")?.reason).toContain("measured in our trial");
+  const small = {
+    ram: 16 * GiB,
+    freeRam: 12.5 * GiB,
+    cards: [{ ...card, vram: 8192, freeVram: 7900 }],
+  };
+  expect(find(small, "qwen36-compact")).toMatchObject({
     fits: false,
-    reason: expect.stringMatching(/Too big.*24000 MB.*10240 MB/),
+    reason: expect.stringContaining("Try turning on “Use all of this computer”"),
   });
-  expect(
-    suggest({ ...machine, freeRam: 10 * GiB }, "room").choices.find((item) => item.suggested)
-      ?.reason,
-  ).toContain("failed our coding trial");
-  const choice = suggest(machine, "full").choices.find((item) => item.suggested);
-  expect(choice?.id).toBe("qwen4-full");
-  const model = models.find((item) => item.id === choice?.id)!;
-  expect(selectCard([{ ...card, vram: 4096, freeVram: 4096 }], model)).toBeUndefined();
-  expect(selectCard([{ ...card, freeVram: 500 }], model)).toBeUndefined();
-  expect(selectCard([card], model)?.uuid).toBe("gpu1");
+  expect(find(small, "qwen36-compact", "full")).toMatchObject({ fits: true });
+  const setting = models[0]!.settings.full[0]!;
+  expect(selectCard([{ ...card, vram: 4096, freeVram: 4096 }], setting)).toBeUndefined();
+  expect(selectCard([{ ...card, freeVram: 500 }], setting)).toBeUndefined();
+  expect(selectCard([card], setting)?.uuid).toBe("gpu1");
 });
+
+const fixed = "--fit off --n-gpu-layers all --sleep-idle-seconds 600";
+const unmapped = "--load-mode none";
+it.each([
+  ["qwen35-small", "room", 4608, "linux", `${fixed} ${unmapped} --n-cpu-ffn 99`],
+  ["qwen35-small", "room", 8704, "linux", fixed],
+  ["qwen36-compact", "room", 13000, "win32", `${fixed} ${unmapped} --n-cpu-moe 10`],
+  ["qwen36-compact", "room", 11000, "win32", `${fixed} ${unmapped} --n-cpu-moe 17`],
+  ["qwen36-compact", "full", 7800, "linux", `${fixed} ${unmapped} --n-cpu-moe 24`],
+  ["qwen4-room", "room", 7000, "win32", `${fixed} ${unmapped} --n-cpu-moe 36`],
+  // 2 GB stays free. On Windows --fit does not see the 6384 MB other programs hold.
+  ["qwen4-full", "room", 10000, "win32", `--fit-target 8432 --sleep-idle-seconds 600 ${unmapped}`],
+  ["qwen4-full", "room", 10000, "linux", `--fit-target 2048 --sleep-idle-seconds 600 ${unmapped}`],
+] as const)(
+  "starts %s (%s) with %i MB free on %s the way it was checked",
+  async (id, mode, freeVram, platform, expected) => {
+    const model = models.find((item) => item.id === id)!;
+    const host = {
+      ...testHost,
+      platform,
+      cards: async () => [{ ...card, vram: 16384, freeVram }],
+    };
+    const signal = new AbortController().signal;
+    const launch = await prepareLaunch(host, "bin", model, mode, signal);
+    const args = llamaArgs({
+      platform,
+      card: launch.card,
+      setting: launch.setting,
+      context: model.context,
+      weights: "m.gguf",
+      port: 8080,
+      alias: "a",
+    }).join(" ");
+    expect(args).toContain(
+      "--ctx-size 65536 --parallel 1 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --cache-ram 512 --ctx-checkpoints 8",
+    );
+    expect(args.endsWith(expected)).toBe(true);
+  },
+);
 
 async function listen(handler: NodeHttp.RequestListener) {
   const server = NodeHttp.createServer(handler);
@@ -207,11 +289,20 @@ it("uses a separate loopback port, starts once on demand, releases on stop or id
   let starts = 0,
     stops = 0;
   let free = machine.freeRam;
+  let stallStart = false;
   const host = { ...testHost, availableMemory: () => free };
   const proxy = await gateway(
-    async () => {
+    async (signal) => {
       starts++;
-      await launchEnv(host, "bin", models[0]!, new AbortController().signal);
+      if (stallStart) {
+        stallStart = false;
+        await new Promise<void>((_, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("Stopped while starting.")), {
+            once: true,
+          });
+        });
+      }
+      await prepareLaunch(host, "bin", models[0]!, "full", new AbortController().signal);
       const key = NodeCrypto.randomUUID();
       const exit = Promise.withResolvers<void>();
       return {
@@ -237,18 +328,28 @@ it("uses a separate loopback port, starts once on demand, releases on stop or id
     expect(new URL(proxy.baseUrl).port).not.toBe(String(backend.port));
     expect((await post("wrong")).status).toBe(403);
     expect(starts).toBe(0);
+    // A start that stops half-way cleans up and lets the next request start cleanly.
+    stallStart = true;
+    const interrupted = post(proxy.key);
+    await expect.poll(() => starts).toBe(1);
+    await proxy.stop();
+    expect((await interrupted).status).toBe(400);
     const replies = await Promise.all([post(proxy.key), post(proxy.key)]);
     expect(await replies[0].text()).toMatch(/^Bearer /);
     expect(await replies[1].text()).toMatch(/^Bearer /);
-    expect(starts).toBe(1);
+    expect(starts).toBe(2);
     await proxy.stop();
     expect(stops).toBe(1);
     free = 0;
-    expect(await (await post(proxy.key)).text()).toContain("Close a game");
+    const zeroBody = await (await post(proxy.key)).text();
+    expect(zeroBody).toContain("0 GB free now");
+    expect(zeroBody).toContain("Close a game");
+    free = Number.NaN;
+    expect(await (await post(proxy.key)).text()).toContain("Cannot check free RAM");
     free = machine.freeRam;
     expect((await post(proxy.key)).status).toBe(200);
     await expect.poll(() => stops).toBe(2);
-    expect(starts).toBe(3);
+    expect(starts).toBe(5);
   } finally {
     await proxy.close();
     backend.close();
@@ -429,10 +530,31 @@ it.runIf(Context.get(Context.empty(), HostProcess.Platform) === "linux")(
       const second = await setup();
       expect(second.runtime).toBe(first.runtime);
       expect(progress).toEqual([]);
-      await expect(launchEnv(busy, second.bin, model, signal)).rejects.toThrow("Close a game");
-      expect((await launchEnv(testHost, second.bin, model, signal)).CUDA_VISIBLE_DEVICES).toBe(
-        card.uuid,
+      const start = (host: Machine, candidate = model) =>
+        prepareLaunch(host, second.bin, candidate, oldChoice.mode, signal);
+      await expect(start(busy)).rejects.toThrow(
+        /Needs 6\.4 GB free graphics memory, 0 GB free now.*Close a game/,
       );
+      await expect(start({ ...testHost, availableMemory: () => 12 * GiB })).rejects.toThrow(
+        "Needs 15.5 GB free RAM, 12 GB free now",
+      );
+      // A driver that does not answer is not a computer that is too small.
+      await expect(start({ ...testHost, cards: async () => [] })).rejects.toThrow(
+        /^The model did not start\. Cannot check NVIDIA graphics memory\. Send the message again/,
+      );
+      expect((await start(testHost)).env.CUDA_VISIBLE_DEVICES).toBe(card.uuid);
+      // A choice saved under older limits that no longer fits says so and keeps its files.
+      const tighter = [{ ...model.settings.room[0]!, ramGiB: 64 }];
+      const outgrown = { ...model, settings: { room: tighter, full: tighter } };
+      const says =
+        /Too big for this computer\. Needs 13\.7 GB.*64 GB of usable RAM, 32 GB installed\. Your downloaded files are kept/;
+      const files = await NodeFSP.readdir(root);
+      await expect(
+        install(testHost, oldChoice, root, signal, () => {}, { ...catalog, models: [outgrown] }),
+      ).rejects.toThrow(says);
+      await expect(start(testHost, outgrown)).rejects.toThrow(says);
+      expect(await NodeFSP.readdir(root)).toEqual(files);
+      expect(await NodeFSP.readFile(first.weights, "utf8")).toBe(weight);
       await NodeFSP.rm(first.weights + ".verified");
       await setup();
       expect(progress).toEqual([expect.stringContaining("Checking tiny.gguf")]);

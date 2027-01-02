@@ -7,7 +7,14 @@ import * as NodePath from "node:path";
 import * as NodeStreamPromises from "node:stream/promises";
 import * as NodeUtil from "node:util";
 import { recoverRuntimes, inUse } from "./ownership.ts";
-import { archives, models, profile, type Asset, type LocalModel } from "./catalog.ts";
+import {
+  archives,
+  models,
+  type Asset,
+  type Evidence,
+  type LocalModel,
+  type Setting,
+} from "./catalog.ts";
 
 import type { LocalModelMode as Mode, LocalModelWish, LocalModelReport } from "@t3tools/contracts";
 const run = NodeUtil.promisify(NodeChildProcess.execFile);
@@ -23,7 +30,7 @@ export interface Machine {
   cards?: (signal: AbortSignal) => Promise<Card[]>;
 }
 
-interface Card {
+export interface Card {
   uuid: string;
   name: string;
   vram: number;
@@ -33,77 +40,130 @@ interface Hardware {
   ram: number;
   freeRam: number;
   cards: Card[];
-  disk: number;
+  disk?: number;
   runtimeBytes: number;
   unpackBytes?: number;
   remaining: Map<string, number>;
+}
+
+function formatGB(value: number) {
+  const rounded = Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function floorGB(value: number) {
+  const floored = Math.floor(value * 10) / 10;
+  return Number.isInteger(floored) ? String(floored) : floored.toFixed(1);
 }
 
 function usableCards(cards: Card[]) {
   return cards.filter((card) => Number.isFinite(card.vram) && card.vram > 0);
 }
 
-function cardCapacity(model: LocalModel) {
-  return Math.max(model.vramMiB, model.freeVramMiB);
+function cardCapacity(setting: Setting) {
+  return Math.max(setting.cardGiB ?? 0, setting.freeVramGiB);
 }
 
-function bestCard(cards: Card[], model: LocalModel) {
+function bestCard(cards: Card[], setting: Setting) {
   return usableCards(cards)
-    .filter((card) => card.vram >= cardCapacity(model) && Number.isFinite(card.freeVram))
+    .filter(
+      (card) =>
+        card.vram / 1024 >= cardCapacity(setting) &&
+        Number.isFinite(card.freeVram) &&
+        card.freeVram >= 0,
+    )
     .sort((a, b) => b.freeVram - a.freeVram)[0];
 }
 
-export function selectCard(cards: Card[], model: LocalModel) {
-  const best = bestCard(cards, model);
-  return best && best.freeVram >= model.freeVramMiB ? best : undefined;
+export function selectCard(cards: Card[], setting: Setting) {
+  const best = bestCard(cards, setting);
+  return best && best.freeVram / 1024 >= setting.freeVramGiB ? best : undefined;
 }
 
-function assess(hardware: Hardware, model: LocalModel) {
+// Says how we know the numbers, never that this computer was measured.
+function evidenceLabel(evidence: Evidence, fits: boolean, mode: Mode) {
+  const source = {
+    measured: "Memory use measured in our trial.",
+    calculated: "Memory use calculated, not yet tried at this setting.",
+    estimate: "Memory use estimated, not yet tried.",
+  }[evidence];
+  if (!fits) return source;
+  return `${source} Fits now${mode === "room" ? " with room for other programs" : ""}.`;
+}
+
+function assess(hardware: Hardware, candidate: LocalModel, setting: Setting) {
   const { ram, freeRam, cards, disk, runtimeBytes, remaining } = hardware;
   const bytes =
     runtimeBytes +
-    (remaining.get(model.id) ?? model.files.reduce((sum, file) => sum + file.size, 0));
+    (remaining.get(candidate.id) ?? candidate.files.reduce((sum, file) => sum + file.size, 0));
   const required = bytes + (hardware.unpackBytes ?? 2 * GiB);
   const diskGB = Math.ceil(required / 1e9);
-  const capacity = cardCapacity(model);
-  const largest = Math.max(0, ...usableCards(cards).map((card) => card.vram));
-  const best = bestCard(cards, model);
-  const missing = [];
+  const capacity = cardCapacity(setting);
+  const largest = Math.max(0, ...usableCards(cards).map((card) => card.vram)) / 1024;
+  const best = bestCard(cards, setting);
+  const missing: string[] = [];
+  let tooBig = false;
   if (!largest) missing.push("Cannot check NVIDIA graphics memory.");
   else if (largest < capacity) {
-    const why =
-      largest < model.vramMiB
-        ? "Too big for this computer."
-        : "Try turning on “Use all of this computer” when other programs are closed.";
+    tooBig = true;
     missing.push(
-      `${why} This setting needs ${capacity} MB graphics memory on one card, ${largest} MB installed on the largest.`,
+      `Needs ${formatGB(capacity)} GB graphics memory on one card, ${floorGB(largest)} GB installed on the largest.`,
     );
   }
-  if (ram < model.ramGiB * GiB)
-    missing.push(`Needs ${model.ramGiB} GB of usable RAM, ${Math.floor(ram / GiB)} GB installed.`);
-  if (disk < required)
-    missing.push(`Needs ${diskGB} GB free disk space, ${Math.floor(disk / 1e9)} GB free now.`);
+  if (!Number.isFinite(ram) || ram <= 0) missing.push("Cannot check usable RAM.");
+  else if (ram < setting.ramGiB * GiB) {
+    tooBig = true;
+    missing.push(
+      `Needs ${formatGB(setting.ramGiB)} GB of usable RAM, ${floorGB(ram / GiB)} GB installed.`,
+    );
+  }
+  if (disk !== undefined) {
+    if (!Number.isFinite(disk) || disk < 0) missing.push("Cannot check free disk space.");
+    else if (disk < required)
+      missing.push(`Needs ${diskGB} GB free disk space, ${Math.floor(disk / 1e9)} GB free now.`);
+  }
   const canInstall = missing.length === 0;
   if (canInstall) {
     if (!best) missing.push("Cannot check free graphics memory.");
-    else if (best.freeVram < model.freeVramMiB)
+    else if (best.freeVram / 1024 < setting.freeVramGiB)
       missing.push(
-        `Needs ${model.freeVramMiB} MB free graphics memory, ${best.freeVram} MB free now.`,
+        `Needs ${formatGB(setting.freeVramGiB)} GB free graphics memory, ${floorGB(best.freeVram / 1024)} GB free now.`,
       );
-    if (freeRam < model.freeRamGiB * GiB)
+    if (!Number.isFinite(freeRam) || freeRam < 0) missing.push("Cannot check free RAM.");
+    else if (freeRam < setting.freeRamGiB * GiB)
       missing.push(
-        `Needs ${model.freeRamGiB} GB free RAM, ${Math.floor(freeRam / GiB)} GB free now.`,
+        `Needs ${formatGB(setting.freeRamGiB)} GB free RAM, ${floorGB(freeRam / GiB)} GB free now.`,
       );
-    if (best && missing.length) missing.push("Close other programs and check again.");
   }
   return {
+    setting,
     canInstall,
+    tooBig,
     fits: missing.length === 0,
+    canClosePrograms: canInstall && Boolean(best) && Number.isFinite(freeRam) && freeRam >= 0,
     missing,
     diskGB,
     downloadGB: Math.ceil(bytes / 1e8) / 10,
   };
 }
+
+function evaluate(hardware: Hardware, candidate: LocalModel, mode: Mode) {
+  const check = (of: Mode) =>
+    candidate.settings[of].map((setting) => assess(hardware, candidate, setting));
+  const results = check(mode);
+  const result =
+    results.find((item) => item.fits) ??
+    results.findLast((item) => item.canInstall) ??
+    results.at(-1)!;
+  if (!result.tooBig) return result;
+  const why =
+    mode === "room" && check("full").some((item) => !item.tooBig)
+      ? "Try turning on “Use all of this computer” when other programs are closed."
+      : "Too big for this computer.";
+  return { ...result, missing: [why, ...result.missing] };
+}
+
+const keptFiles = "Your downloaded files are kept. Pick another model in Settings → Providers.";
 
 export function suggest(
   hardware: Hardware,
@@ -116,32 +176,42 @@ export function suggest(
     usableCards(cards)
       .map(
         (card) =>
-          `${card.name} (${card.vram} MB, ${Number.isFinite(card.freeVram) ? card.freeVram + " MB free" : "free memory unknown"})`,
+          `${card.name} (${formatGB(card.vram / 1024)} GB, ${Number.isFinite(card.freeVram) && card.freeVram >= 0 ? floorGB(card.freeVram / 1024) + " GB free" : "free memory unknown"})`,
       )
       .join(", ") || "No supported NVIDIA card detected. Check the driver and try again.";
-  const summary = `${gpu} · ${Math.round(ram / GiB)} GB RAM (${Math.floor(freeRam / GiB)} GB free) · ${Math.floor(disk / 1e9)} GB disk free`;
+  const ramSummary =
+    Number.isFinite(ram) && ram > 0
+      ? `${formatGB(ram / GiB)} GB RAM (${Number.isFinite(freeRam) && freeRam >= 0 ? floorGB(freeRam / GiB) + " GB free" : "free memory unknown"})`
+      : "RAM unknown";
+  const diskSummary =
+    disk !== undefined && Number.isFinite(disk) && disk >= 0
+      ? `${Math.floor(disk / 1e9)} GB disk free`
+      : "disk free unknown";
+  const summary = `${gpu} · ${ramSummary} · ${diskSummary}`;
   let suggested = false;
   const choices = candidates.map((candidate) => {
-    const model = profile(candidate, mode);
-    const { fits, missing, diskGB, downloadGB } = assess(hardware, model);
-    const pick = fits && !suggested && model.abilities.includes(wish);
+    const { setting, fits, canClosePrograms, missing, diskGB, downloadGB } = evaluate(
+      hardware,
+      candidate,
+      mode,
+    );
+    const pick = fits && !suggested && candidate.abilities.includes(wish);
     suggested ||= pick;
-    const limits = `${model.freeRamGiB} GB free RAM, ${model.freeVramMiB} MB free graphics memory and ${diskGB} GB free disk space.`;
+    const limits = `Needs ${formatGB(setting.freeRamGiB)} GB free RAM, ${formatGB(setting.freeVramGiB)} GB free graphics memory and ${diskGB} GB free disk space.`;
+    const details = canClosePrograms
+      ? [...missing, "Close other programs and check again."].join(" ")
+      : missing.join(" ");
     const reason = [
-      model.note,
-      fits
-        ? mode === "room"
-          ? "Estimated to fit with room for other programs."
-          : "Estimated to fit now."
-        : "Estimated requirements.",
-      fits ? limits : missing.join(" "),
+      candidate.note,
+      evidenceLabel(setting.evidence, fits, mode),
+      fits ? limits : details,
     ]
       .filter(Boolean)
       .join(" ");
     return {
-      id: model.id,
-      name: model.name,
-      abilities: model.abilities,
+      id: candidate.id,
+      name: candidate.name,
+      abilities: candidate.abilities,
       reason,
       downloadGB,
       fits,
@@ -176,22 +246,33 @@ async function graphicsCards(signal: AbortSignal) {
     .filter((row) => row.uuid && Number.isFinite(row.vram));
 }
 
-export async function launchEnv(
+export async function prepareLaunch(
   machine: Machine,
   bin: string,
-  model: LocalModel,
+  candidate: LocalModel,
+  mode: Mode,
   signal: AbortSignal,
 ) {
-  const gpu = selectCard(await (machine.cards ?? graphicsCards)(signal), model);
-  if (
-    !gpu ||
-    machine.availableMemory() < model.freeRamGiB * GiB ||
-    machine.totalMemory() < model.ramGiB * GiB
-  )
-    throw new Error(
-      "Not enough free memory. Close a game or another large program, or pick a smaller model in Settings → Providers.",
-    );
-  return serverEnv(machine, bin, gpu.uuid);
+  const cards = await (machine.cards ?? graphicsCards)(signal);
+  const hardware: Hardware = {
+    ram: machine.totalMemory(),
+    freeRam: machine.availableMemory(),
+    cards,
+    runtimeBytes: 0,
+    unpackBytes: 0,
+    remaining: new Map([[candidate.id, 0]]),
+  };
+  const { setting, tooBig, canClosePrograms, missing } = evaluate(hardware, candidate, mode);
+  const gpu = missing.length ? undefined : selectCard(cards, setting);
+  if (!gpu) {
+    const next = tooBig
+      ? keptFiles
+      : canClosePrograms
+        ? "Close a game or another large program, or pick a smaller model in Settings → Providers."
+        : "Send the message again to check once more.";
+    throw new Error(["The model did not start.", ...missing, next].join(" "));
+  }
+  return { env: serverEnv(machine, bin, gpu.uuid), card: gpu, setting };
 }
 
 async function length(path: string) {
@@ -504,7 +585,6 @@ async function installFiles(
     throw new Error(
       "This model is no longer available. Go back to setup and choose another model.",
     );
-  const model = profile(candidate, choice.mode);
   const assets = programs(machine, catalog);
   const runtime = runtimePath(root, assets);
   await recoverRuntimes(machine, root, runtime);
@@ -512,20 +592,21 @@ async function installFiles(
   // A saved provider can restart while another program is busy. Only a
   // new selection and a cold launch require free memory right now.
   const hardware = await reportHardware(machine, root, signal, catalog, unpacked);
-  const { canInstall, missing } = assess(hardware, model);
-  if (!canInstall) throw new Error(missing.join(" "));
-  const report: Progress = (message) => progress(`${model.name} · ${message}`);
+  const { canInstall, tooBig, missing } = evaluate(hardware, candidate, choice.mode);
+  if (!canInstall) throw new Error([...missing, ...(tooBig ? [keptFiles] : [])].join(" "));
+  const report: Progress = (message) => progress(`${candidate.name} · ${message}`);
   for (const archive of assets) await download(archive, root, signal, report);
   if (!unpacked) await unpack(machine, root, runtime, assets, signal, report);
   const owner = NodePath.join(runtime, `owner-${process.pid}`);
   await NodeFSP.writeFile(owner, "", { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "EEXIST") throw error;
   });
-  for (const file of model.files) await download(file, root, signal, report);
+  for (const file of candidate.files) await download(file, root, signal, report);
   return {
     ...paths(runtime, machine.platform === "win32"),
-    model,
-    weights: NodePath.join(root, NodePath.basename(model.files[0]!.url)),
+    model: candidate,
+    mode: choice.mode,
+    weights: NodePath.join(root, NodePath.basename(candidate.files[0]!.url)),
   };
 }
 
