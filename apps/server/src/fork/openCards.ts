@@ -15,6 +15,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { isLinkedTaskThread } from "./childPromptAnswer.ts";
 import { type GuardThread, upFrom, withdrawGuardRequest } from "./guardApprovals/guardApprovals.ts";
 import { makeGuardApprovalsStore } from "./guardApprovals/guardApprovalsStore.ts";
+import { stoppedToWait } from "./guardApprovals/guardRequester.ts";
 import { shellOf } from "./guardApprovals/guardThreads.ts";
 import { makeNeedsYouStore } from "./needsYou/needsYouStore.ts";
 import { settleStep } from "./needsYou/needsYouSteps.ts";
@@ -76,11 +77,16 @@ export const listOpenCards = Effect.fn("fork.openCards.list")(function* (
 ) {
   const { cards, unread } = yield* readOpenCards();
   const mine = yield* reach();
+  const { threads } = yield* readCaller();
+  const waits = stoppedToWait(threads);
   const own = yield* Effect.filter(
-    cards.filter((card) => threadId === undefined || card.threadId === threadId),
-    (card) => mine(card.threadId),
+    cards.filter(({ card }) => threadId === undefined || card.threadId === threadId),
+    Effect.fnUntraced(function* ({ card, asked, unasked }) {
+      if (!(yield* mine(card.threadId))) return false;
+      return !unasked || (yield* waits({ ...asked, threadId: card.threadId }));
+    }),
   );
-  return { cards: own, ...(unread ? { cardsUnread: true as const } : {}) };
+  return { cards: own.map(({ card }) => card), ...(unread ? { cardsUnread: true as const } : {}) };
 });
 
 const unknownCard = new OrchestratorMcpFailure({

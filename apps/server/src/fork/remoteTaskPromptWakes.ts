@@ -22,6 +22,7 @@ import { HttpClient } from "effect/http";
 
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -29,7 +30,9 @@ import * as SlotGate from "../slots/SlotGate.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
 import * as PromptWakeRecord from "./promptWakeRecord.ts";
+import * as CardWithdrawalsSend from "./cardWithdrawalsSend.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
+import { makeSteers, makeTeller, type Steers } from "./taskCards.ts";
 
 /** Between two reads of every open remote task. */
 const POLL_INTERVAL = Duration.seconds(5);
@@ -89,6 +92,8 @@ const idOf = (parentThreadId: ThreadId, environmentId: EnvironmentId, key: strin
 
 export interface WakeOptions {
   readonly interval: Duration.Input;
+  /** Whether a parent's turn takes a card's note between two steps (fork/taskCards.ts). */
+  readonly steers?: Steers;
 }
 
 /**
@@ -106,6 +111,11 @@ export const make = Effect.fn("RemoteTaskPromptWakes.make")(function* <E, R>(
   const sql = yield* SqlClient.SqlClient;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
+  const tellCards = makeTeller({
+    threads,
+    receipts,
+    steers: options.steers ?? (() => Effect.succeed(false)),
+  });
   const placeOf = (id: string) => `remote-task-prompt:${id}`;
   const book = PromptWakeRecord.makeBook({
     name: "remote task prompts",
@@ -252,6 +262,20 @@ export const make = Effect.fn("RemoteTaskPromptWakes.make")(function* <E, R>(
       if (outcome === "sent") yield* book.quiet.fine(`send:${id}`);
       if (outcome === "sent") book.add(id, parentThreadId, taskKey);
     }
+    const { threadId, label } = task.remoteChild;
+    yield* tellCards(task, result.prompts.cards ?? [], {
+      threadId,
+      remote: { environmentId, label },
+    }).pipe(
+      Effect.andThen(book.quiet.fine(`cards:${taskKey}`)),
+      Effect.catchCause((cause) =>
+        book.quiet.warn(`cards:${taskKey}`, "a linked task's cards could not be told here", {
+          threadId: parentThreadId,
+          taskId,
+          cause,
+        }),
+      ),
+    );
   });
 
   const tick = Effect.gen(function* () {
@@ -317,8 +341,13 @@ export const layer = Layer.effectDiscard(
       yield* PeerLinks.PeerLinks,
       yield* HttpClient.HttpClient,
     );
-    const watcher = yield* make(reader, PromptWakeRecord.queuedWakeRuns(WAKE_MESSAGE));
+    const watcher = yield* make(reader, PromptWakeRecord.queuedWakeRuns(WAKE_MESSAGE), {
+      interval: POLL_INTERVAL,
+      steers: yield* makeSteers,
+    });
     yield* forkParked(watcher.run());
+    // Cards taken back while their machine was away go once it answers (issue 3377).
+    yield* forkParked(yield* CardWithdrawalsSend.make(reader));
   }),
 ).pipe(
   Layer.provide(
@@ -327,6 +356,7 @@ export const layer = Layer.effectDiscard(
       SlotGate.layer,
       CommandReceiptStore.layerFromApplicationReceipts,
       ProjectionStore.layer,
+      ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
     ),
   ),
 );

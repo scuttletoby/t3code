@@ -42,6 +42,9 @@ export const GuardApproval = Schema.Struct({
   cwd: Schema.String,
   /** Why the guard refused it, one line. Written in the agent's session, so the agent can word it. */
   reason: Schema.String,
+  /** The work that stops without it, and the other ways the agent tried; absent if it did not ask. */
+  why: Schema.optionalKey(Schema.String),
+  tried: Schema.optionalKey(Schema.String),
   /** When the guard refused it (ms since the epoch). */
   createdAt: Schema.Number,
   /** The thread that hit the guard; `null` when the session had no T3 thread id. */

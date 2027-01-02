@@ -24,7 +24,7 @@ import { buildThreadRouteParams } from "~/threadRoutes";
 
 import { ComposerBanner } from "../../chat/ComposerBanner";
 import type { WaitingPlace } from "../ownerQuestions/waitingList.logic";
-import { WaitingRow } from "../ownerQuestions/WaitingRow";
+import { useWaitingAge, WaitingRow } from "../ownerQuestions/WaitingRow";
 import { watchOwnerMachines } from "../ownerViews/ownerViewsApi";
 import { ownerViewCache } from "../ownerViews/ownerViewCache.logic";
 import { decideGuardApproval, readGuardApprovals } from "./guardApprovalsApi";
@@ -314,6 +314,7 @@ function OverrideDetails(props: RowActions) {
   const { approval, unwoken } = row;
   return (
     <div className="flex min-w-0 flex-col gap-1">
+      <AgentAsk approval={approval} />
       {approval.reason === "" ? null : (
         <p className="text-xs break-words text-muted-foreground">
           <T>Reason given in the agent's session (not checked):</T> <Shown text={approval.reason} />
@@ -369,6 +370,7 @@ function CommandCard(props: RowActions) {
   const whole = !size.long || opened;
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
+      <AgentAsk approval={approval} />
       <pre
         className={`rounded-md bg-muted px-2 py-1.5 font-mono text-xs break-all whitespace-pre-wrap ${whole ? "" : "max-h-48 overflow-hidden"}`}
       >
@@ -454,6 +456,24 @@ function CommandCard(props: RowActions) {
 /** More than fits on any line; the whole text is in the details. */
 const LINE_MAX = 300;
 
+/** What its agent said when it asked the owner; a request an older guard kit filed says nothing. */
+function AgentAsk({ approval: { why, tried } }: { readonly approval: GuardApproval }) {
+  return (
+    <>
+      {why ? (
+        <p className="text-xs break-words text-muted-foreground">
+          <T>Stops without it:</T> <Shown text={why} />
+        </p>
+      ) : null}
+      {tried ? (
+        <p className="text-xs break-words text-muted-foreground">
+          <T>Other ways the agent tried:</T> <Shown text={tried} />
+        </p>
+      ) : null}
+    </>
+  );
+}
+
 /** The whole request, where it is approved or declined: the only place that offers it. */
 function GuardRequestDetails(props: RowActions) {
   return props.row.approval.kind === "override" ? (
@@ -469,20 +489,38 @@ function GuardApprovalLine(props: RowActions) {
   const { approval, unwoken } = props.row;
   const [opened, setOpened] = useState(false);
   const isOverride = approval.kind === "override";
+  const age = useWaitingAge(approval.createdAt);
   return (
     <li className="flex min-w-0 flex-col gap-1">
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         {/* On a phone the buttons go under the line, so what they allow can still be read. */}
-        <p
-          className="min-w-0 flex-1 basis-48 truncate text-xs text-muted-foreground"
-          role={unwoken === null ? undefined : "status"}
-        >
-          <span className="font-mono">{approval.guard}</span>{" "}
-          <span className="font-medium text-foreground">
-            <GuardRequestTitle approval={approval} />
-          </span>{" "}
-          {unwoken !== null ? unwoken.text : isOverride ? null : <Shown text={approval.reason} />}
-        </p>
+        <div className="min-w-0 flex-1 basis-48 text-xs text-muted-foreground">
+          <p className="truncate" role={unwoken === null ? undefined : "status"}>
+            <span className="font-mono">{approval.guard}</span>{" "}
+            <span className="font-medium text-foreground">
+              <GuardRequestTitle approval={approval} />
+            </span>{" "}
+            {unwoken !== null ? unwoken.text : isOverride ? null : <Shown text={approval.reason} />}
+          </p>
+          <p className="truncate">
+            {approval.threadId === null ? null : (
+              <>
+                <T>
+                  Asked by{" "}
+                  <Var>
+                    <ThreadLink
+                      environmentId={props.row.environmentId}
+                      threadId={approval.threadId}
+                      title={approval.threadTitle}
+                    />
+                  </Var>
+                </T>
+                {" · "}
+              </>
+            )}
+            {age}
+          </p>
+        </div>
         {/* A request is approved only where all it allows shows: in its card, under the line. */}
         <div className="flex items-center gap-1.5">
           {unwoken !== null ? (

@@ -53,7 +53,8 @@ problem in its answer (systemMessage, and additionalContext where the event take
                        "renderCommands": [{"words": ["blender", "-b"]}, {"words": ["blender", "--background"]}],
                        "typecheckJobs": false, "typecheckKind": "typecheck",
                        "typecheckCommands": [{"words": ["tsc"]}, {"words": ["effect-tsgo", "tsc*"]}, ...]},
-    "issuesNamed":    {"repos": [{"repo": "owner/name", "config": ".github/fork-issue-state.json", "branch": "main"}]},
+    "issuesNamed":    {"repos": [{"repo": "owner/name", "config": ".github/fork-issue-state.json", "branch": "main"}],
+                       "visualRepos": ["owner/name"]},
     "budgetedFiles":  {"stateDir": "~/.local/state/budgeted-files", "minIntervalSeconds": 120,
                        "files": [{"name": "orch-state", "kind": "generated", "path": "~/orch/STATE.md",
                                   "maxBytes": 15000, "parts": [...]}, ...]}
@@ -558,6 +559,7 @@ SPEC = {
     },
     'issuesNamed': {
         'repos': (list, [], _issues_named),
+        'visualRepos': (list, [], _exact_repos),   # a question about a look has its pictures (#3435)
     },
     'budgetedFiles': {
         'stateDir': (str, '~/.local/state/budgeted-files', _path),

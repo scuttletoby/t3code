@@ -662,6 +662,7 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
             threadId: C,
             step: "Supervisor: Run c-r1 completed with a stored final message.",
             why: "report_undelivered thread:c; told p, and it is still so.",
+            ask: null,
             now: 0,
             newId: "step_old",
           });

@@ -37,6 +37,7 @@ The names and colours are SkyRPG's, so a project that already uses them needs no
 | `size`   | `size:small` (about an hour), `size:medium` (contained), `size:big` (multi-part, usually sub-issues) | at most one  |
 | `prio`   | `prio:high`, `prio:medium`, `prio:low`                                                               | at most one  |
 | `status` | `status:needs-owner-decision`, `status:blocked`, `status:in-progress`, `status:needs-labels`         | set by tools |
+| (none)   | `question:visual` (owner question about a look: its pictures are in the issue; `agent-guards` asks)  |              |
 | (none)   | `fork:merge-ready`, `fork:merge-blocked`, `fork:merge-first` (pull requests, the merge conveyor)     |              |
 
 `fork-adopt github plan` and `apply` create the missing ones in an adopting repository from this same list

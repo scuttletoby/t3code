@@ -69,7 +69,7 @@ class AgentGuardsInstaller(kit_install.Installer):
     EXECUTABLE = frozenset([f'bin/{h}' for h in HOOKS + COMMANDS + HELPERS] + ['sbin/agent-guards-install'])
     PACKAGE = 'agent_guards'
     MODULES = ('__init__', 'budgeted', 'check', 'config', 'facts', 'fast', 'issuedup', 'jobrules', 'kitcmds', 'leak',
-               'lenspacket', 'shareddocker', 'wiring')
+               'lenspacket', 'shareddocker', 'visualq', 'wiring')
     # the hooks the fast path runs from bytecode (agent_guards.fast), and the lib they import
     BYTECODE = tuple(f'bin/{h}' for h in wiring.FAST_HOOKS) + tuple(f'lib/agent_guards/{m}.py' for m in MODULES)
     HELP = ('bin/agent-guards', 'agent-guards check')

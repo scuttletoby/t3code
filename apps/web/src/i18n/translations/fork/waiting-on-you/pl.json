@@ -1,6 +1,7 @@
 {
   "015b51f934e60310": ["wiersze: ", ["lines"]],
   "01f9121ad52ab43b": ["Nie można odczytać folderu z prośbami strażników: ", ["issue"]],
+  "0b9a93d21198711a": "Czego jeszcze próbował agent:",
   "0cb03483611df67c": [
     "Do tego czasu ",
     {
@@ -45,6 +46,7 @@
   "2b7d5234a4f581de": "czeka od 1 dnia",
   "2e53db20632e7978": "Nie udało się odczytać próśb strażników (maszyna jest offline lub używa starszego T3).",
   "311a221cf60bf4d2": ["Przyjmij rekomendacje: ", ["count"]],
+  "31d9cdd3f3f84140": "Nie zapisano. Spróbuj ponownie.",
   "32b9a8aee18479fd": "Publikowanie…",
   "39e74f726b08b618": "Sprawdź ponownie: pytanie wymienia zbyt wiele zgłoszeń i plików, aby sprawdzić wszystkie.",
   "3d1757e5e1c71f86": ["Sprawdzono tylko najnowsze otwarte zgłoszenia: ", ["limit"], "."],
@@ -78,6 +80,7 @@
   "5a4cbabc65786024": ["Otwórz Ustawienia → Połączenia na ", ["machine"], "."],
   "5de55a5be6721538": "Nie opublikowano: na to pytanie już odpowiedziano.",
   "5f6bda97ed03d9ec": "Odrzucono wcześniej: ta decyzja obowiązuje.",
+  "61abca5e4391c937": ["Prosi o to ", ["thread"], " na ", ["machine"]],
   "61b982b601f022d8": "Sprawdź ponownie: od zadania tego pytania coś mogło się zmienić.",
   "63a6e6f43bf1dfcb": "Nic na ciebie nie czeka.",
   "64198194d6366afc": "Nie opublikowano: pytanie się zmieniło. Najpierw przeczytaj je ponownie.",
@@ -92,6 +95,7 @@
   "719a3ba7f1191387": ["Czeka na ciebie: ", ["count"]],
   "73a48d391e30f558": ["czeka od ", ["count"], " min"],
   "73f70a205799532f": "Pokaż całe polecenie, aby je zatwierdzić",
+  "7466cd815db7c53e": ["Prosi o to ", ["thread"]],
   "753d7c343e466fe5": "Potem uruchom tam ponownie T3 Code.",
   "796f4529dfb64795": ["wstrzymuje teraz pracę: ", ["count"]],
   "79c92b2ba4a97703": ["Nie wysłano: ", ["problem"]],
@@ -117,8 +121,10 @@
   "9c97dabd1ebce7be": ["Sprawdź ponownie: ", ["issue"], " rozstrzygnięto po zadaniu tego pytania."],
   "9ef8406d8f45e846": ["Czeka jeszcze: ", ["count"], "; najpierw rozstrzygnij te."],
   "a4aa1d903043dd59": ["Podaj „", ["thread"], "” kod parowania dla „", ["label"], "”"],
+  "a5bf95499c07acf1": "Bez tego stoi:",
   "a6aab0204119b0c4": ["Połączenie wygaśnie za ", ["count"], " dni"],
   "a7b237ea07c75137": ["Do tego czasu ", ["provider"], " nie pracuje na ", ["machine"]],
+  "a881f20ee1d07f09": "Oznacz jako zrobione",
   "a98104eb15d946e8": ["Odpowiedz na pytanie w „", ["thread"], "”"],
   "ab7d503a405b6c6a": "Zatrzymaj",
   "abe3fe0f6f3bd800": "Ta maszyna nie mogła odczytać lub zapisać swojej listy kroków.",
@@ -140,6 +146,13 @@
   "cdeb20524193cd43": "Opublikuj odpowiedź",
   "d0d91ad3bac47ea6": ["Nie opublikowano: ", ["problem"]],
   "d1004d2626191a03": ["czeka od ", ["count"], " godz."],
+  "d163d61b1116bec0": [
+    "Prosi o to ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "d2cc512708205db1": "Nie udało się ponownie sprawdzić niektórych odpowiedzi. Te pytania używają ostatnich znanych odpowiedzi.",
   "d2ebeef61d64f220": "Oznaczono jako gotowe",
   "d2fbf5796a829c67": "Krok, który możesz wykonać tylko ty",

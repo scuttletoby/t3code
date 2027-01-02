@@ -38,7 +38,7 @@ import {
   listGuardApprovals,
   sweepGuardApprovals,
 } from "./guardApprovals.ts";
-import { requesterOf } from "./guardRequester.ts";
+import { requesterOf, stoppedToWait } from "./guardRequester.ts";
 import { shellOf } from "./guardThreads.ts";
 import {
   type GuardApprovalsStore,
@@ -48,6 +48,8 @@ import {
 } from "./guardApprovalsStore.ts";
 import * as OwnerViews from "../ownerViews/ownerViewsRpc.ts";
 import type { ProjectTitles } from "../projectTitles.ts";
+import { cleanSteps } from "../needsYou/needsYouSteps.ts";
+import { makeNeedsYouStore } from "../needsYou/needsYouStore.ts";
 
 /** An override lives 15 minutes, so its file is gone at most this long after. */
 const CLEAN_EVERY = "5 minutes";
@@ -191,6 +193,7 @@ export const makeLayer = Effect.fn("fork.guardApprovals.layer")(function* (input
     shell: shellOf(input.threads, input.settings),
     ...(input.projectTitles === undefined ? {} : { projectTitles: input.projectTitles }),
     notify: input.notify,
+    stoppedToWait: stoppedToWait(input.threads),
     textMax: input.textMax,
   };
   // The folders exist from the start (0700): a guard writes requests only where they are read.
@@ -212,10 +215,16 @@ export const makeLayer = Effect.fn("fork.guardApprovals.layer")(function* (input
     );
   }
   const requester = requesterOf(input.threads, yield* Waits);
+  const steps = yield* makeNeedsYouStore;
   const clean = Clock.currentTimeMillis.pipe(
-    Effect.flatMap((now) => cleanGuardRequests(store, now, overrides, requester)),
+    Effect.flatMap((now) =>
+      cleanGuardRequests(store, now, overrides, requester).pipe(
+        // One proof for every card: a step whose own work is over goes the same way (issue 3377).
+        Effect.andThen(cleanSteps(steps, now, requester)),
+      ),
+    ),
     Effect.catchCause((cause) =>
-      Effect.logWarning("guard approvals: old requests could not be removed", { cause }),
+      Effect.logWarning("owner cards: those nobody waits for could not be removed", { cause }),
     ),
   );
   // Requests nobody answered, used or waits for go while the server runs, not only at its start:

@@ -1,0 +1,10 @@
+{
+  "2b7d5234a4f581de": "wartet seit 1 Tag",
+  "31d9cdd3f3f84140": "Nicht gespeichert. Versuche es noch einmal.",
+  "61abca5e4391c937": ["Angefragt von ", ["thread"], " auf ", ["machine"]],
+  "73a48d391e30f558": ["wartet seit ", ["count"], " Min."],
+  "7466cd815db7c53e": ["Angefragt von ", ["thread"]],
+  "a881f20ee1d07f09": "Als erledigt markieren",
+  "c3e5e7a3def85e5d": ["wartet seit ", ["count"], " Tagen"],
+  "d1004d2626191a03": ["wartet seit ", ["count"], " Std."]
+}

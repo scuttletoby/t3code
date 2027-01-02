@@ -27,6 +27,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { TestClock } from "effect/testing";
 import { McpSchema, McpServer } from "effect/ai";
+import { HttpClient, HttpClientResponse } from "effect/http";
 
 import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
@@ -47,6 +48,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { childPromptAnswerCommandId } from "./childPromptAnswer.ts";
+import { makeCardWithdrawals } from "./cardWithdrawals.ts";
 import { approvalSha } from "./guardApprovals/guardApprovalsStore.ts";
 import { makeNeedsYouStore } from "./needsYou/needsYouStore.ts";
 import { recordStep } from "./needsYou/needsYouSteps.ts";
@@ -178,6 +180,8 @@ interface World {
   /** There: the run started from a message with no sender thread (a local MCP credential). */
   readonly noSenderThread?: boolean;
   readonly dispatchError?: OrchestratorV2Error;
+  /** The linked machine does not answer. */
+  readonly away?: boolean;
 }
 
 const run = <A, E>(
@@ -291,7 +295,25 @@ const run = <A, E>(
         Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
         Layer.provide(forwarding),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
-        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(PeerLinks.PeerLinks)({
+              resolve: () => Effect.succeed({ url: "http://there.test", token: "link" } as never),
+            }),
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make((request) =>
+                Effect.succeed(
+                  // An older machine has no such route: the call itself still goes there.
+                  HttpClientResponse.fromWeb(
+                    request,
+                    new Response("", { status: world.away === true ? 503 : 404 }),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
         Layer.provide(
           Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
         ),
@@ -850,11 +872,19 @@ const fileCards = Effect.fnUntraced(function* (threadId: ThreadId, id: string) {
       cwd: "/work",
       reason: "refused",
       createdAt: CARDS_AT,
+      ask: { blocks: "this_task", why: "the build", until: "it is built", tried: "a mirror" },
     }),
     { mode: 0o600 },
   );
   yield* (yield* makeNeedsYouStore).update((records) => {
-    const step = { threadId, step: "Sign in", why: "", now: CARDS_AT, newId: `step_${id}` };
+    const step = {
+      threadId,
+      step: "Sign in",
+      why: "",
+      ask: { blocks: "more", until: "signed in" } as const,
+      now: CARDS_AT,
+      newId: `step_${id}`,
+    };
     const result = recordStep(records, step);
     return { records: result.type === "recorded" ? result.records : null, answer: null };
   });
@@ -931,6 +961,28 @@ it.effect("does a finished linked task's card go to its machine, and only for an
       const refused = yield* call({ ...input, threadId: stranger, environmentId: there });
       expect(failure(refused)).toMatchObject({ code: "capability_denied" });
       expect(forwarded).toHaveLength(1);
+    }),
+  ),
+);
+
+it.effect("is a take-back for a machine that is away kept here, once, and the agent told?", () =>
+  run({ taskStatus: "completed", away: true }, ({ forwarded }) =>
+    Effect.gen(function* () {
+      const take = (requestId: string, environmentId = there, threadId = remoteChild) =>
+        call({ action: "respond", requestId, withdraw: "done", threadId, environmentId });
+      for (let again = 0; again < 2; again++)
+        expect(failure(yield* take("step_1")).message).toContain("Your take-back waits here");
+      expect(failure(yield* take("step_1", there, stranger)).code).toBe("capability_denied");
+      expect(forwarded).toEqual([]);
+      const waiting = yield* (yield* makeCardWithdrawals).read;
+      expect(
+        waiting.map((each) => [
+          each.environmentId,
+          each.threadId,
+          each.requestId,
+          each.parentThreadId,
+        ]),
+      ).toEqual([[there, remoteChild, "step_1", orchestrator]]);
     }),
   ),
 );

@@ -1,0 +1,5 @@
+- Change: A card waits for you only when work stops without you. An agent must say what stops, why and what would make the card unnecessary; an optional step goes to the agent that started the helper instead. A command a guard refused is no card by itself: only when the agent then says it cannot go on without exactly that command, and what else it tried. The agent that started a helper hears of each card once. A card leaves by itself when its work was cancelled or finished without it; a sign-in that other work needs stays. The card shows which thread asks and since when, also in both phone apps, which showed no steps before.
+- Why: Cards stayed or appeared although nothing waited for the person.
+- Setting: none
+- Default: always
+- PR: [#3377](https://github.com/scuttletoby/t3code/issues/3377)

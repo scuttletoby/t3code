@@ -1,18 +1,23 @@
 /**
- * Fork (issue 3364): a finished helper's result names the cards it left open and what becomes of
- * each, so the orchestrator notices them. A card that cannot be read never holds a result back.
+ * Fork (issues 3364, 3377): a finished helper's result names the cards it left open, what becomes of
+ * each, and its optional steps, so the orchestrator notices them. A card that cannot be read never
+ * holds a result back. A helper on a linked machine: linkedCardsNote.ts.
  */
 import type { OrchestrationV2Subagent } from "@t3tools/contracts";
+import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import type * as Context from "effect/Context";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { isEndedTask } from "./delegatedResults/delegatedResults.ts";
-import { REQUESTER_ITEMS, wentOnWithout } from "./guardApprovals/wentOnWithout.ts";
+import { REQUESTER_ITEMS } from "./guardApprovals/wentOnWithout.ts";
 import { readOpenCards } from "./openCardsRead.ts";
+import { CARDS_PREFIX, cardsText, type Place, type TaskCard, taskCards } from "./taskCards.ts";
 
-const PREFIX = "[open cards]";
+export const noted = (result: string, cards: ReadonlyArray<TaskCard>, place: Place) =>
+  cards.length === 0
+    ? result
+    : `${result}\n\n${cardsText("This task ended and left for the owner or you", cards, place)}`;
 
 /** The updated task, with the note in its result when its helper left a card open. */
 export const make = Effect.gen(function* () {
@@ -27,30 +32,23 @@ export const make = Effect.gen(function* () {
       childThreadId === null ||
       result === null ||
       !isEndedTask(task) ||
-      result.includes(PREFIX)
+      result.includes(CARDS_PREFIX)
     ) {
       return task;
     }
-    const { cards, requests } = yield* readCards;
-    const own = cards.filter((card) => card.threadId === childThreadId);
-    if (own.length === 0) return task;
-    const turnItems = own.some((card) => card.kind === "guard")
-      ? (yield* projections.value.getThreadRecords(childThreadId, ["turnItems"], {
-          turnItemTypes: REQUESTER_ITEMS,
-        })).turnItems
-      : [];
-    const lines = own.map((card) => {
-      const request = requests.find((each) => each.id === card.requestId);
-      if (request !== undefined && wentOnWithout(turnItems, request))
-        return `- ${request.guard} request ${card.requestId}: the task went on without it, so T3 clears the card.`;
-      return `- ${request === undefined ? `step ${card.requestId} (${JSON.stringify(card.text)})` : `${request.guard} request ${card.requestId}`}: still shown to the owner.`;
-    });
-    const keep = lines.some((line) => line.endsWith("owner."))
-      ? "\nIf nothing needs one still shown, take it back: t3_pending_request respond with its requestId and `withdraw` (the reason)."
-      : "";
-    return {
-      ...task,
-      result: `${result}\n\n${PREFIX} This task ended with cards open for the owner:\n${lines.join("\n")}${keep}`,
-    };
+    const store = projections.value;
+    const cards = yield* taskCards(
+      {
+        threadId: childThreadId,
+        runs: store.getThreadRecords(childThreadId, ["runs"]).pipe(Effect.map(({ runs }) => runs)),
+        items: store
+          .getThreadRecords(childThreadId, ["turnItems"], { turnItemTypes: REQUESTER_ITEMS })
+          .pipe(Effect.map(({ turnItems }) => turnItems)),
+      },
+      yield* readCards,
+    );
+    return cards.length === 0
+      ? task
+      : { ...task, result: noted(result, cards, { threadId: childThreadId }) };
   });
 });

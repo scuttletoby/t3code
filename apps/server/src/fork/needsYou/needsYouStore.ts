@@ -45,6 +45,9 @@ const isRecord = (value: unknown): value is StepRecord => {
     typeof record.why === "string" &&
     (record.link === undefined || typeof record.link === "string") &&
     (record.code === undefined || typeof record.code === "string") &&
+    (record.blocks === undefined || record.blocks === "this_task" || record.blocks === "more") &&
+    (record.until === undefined || typeof record.until === "string") &&
+    (record.note === undefined || record.note === true) &&
     typeof record.createdAt === "number" &&
     (record.state === "open" || record.state === "done" || record.state === "withdrawn") &&
     (record.settledAt === null || typeof record.settledAt === "number")

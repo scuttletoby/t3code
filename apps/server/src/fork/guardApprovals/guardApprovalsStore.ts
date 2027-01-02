@@ -16,6 +16,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import * as ServerConfig from "../../config.ts";
+import { checkAsk, type OwnerAsk } from "../needsYou/ownerAsk.ts";
 
 /** The shared folder in the server's state folder; the guard writes `requests/`, the server `decisions/`. */
 const GUARD_APPROVALS_FOLDER = "guard-approvals";
@@ -106,7 +107,13 @@ export interface GuardRequest {
   readonly commandSha256: string;
   readonly cwd: string;
   readonly reason: string;
+  /** When the agent asked; of a request an older guard kit filed, when the guard refused. */
   readonly createdAt: number;
+  /**
+   * What the agent said when it asked (issue 3377). `null`: an older kit filed the request by itself,
+   * so it is no card until its thread stopped and waits (guardRequester.ts `stoppedToWait`).
+   */
+  readonly ask: OwnerAsk | null;
 }
 
 /**
@@ -321,6 +328,21 @@ const decodeScripts = (value: unknown): ReadonlyArray<GuardScript> | null => {
   return scripts;
 };
 
+/** The ask in a request file, by the one rule for cards; anything else is no ask. */
+const decodeAsk = (value: unknown): OwnerAsk | null => {
+  if (typeof value !== "object" || value === null) return null;
+  const { blocks, why, until, tried } = value as Record<string, unknown>;
+  const text = (field: unknown) => (typeof field === "string" ? field : undefined);
+  const checked = checkAsk({
+    blocks: blocks === "this_task" || blocks === "more" ? blocks : undefined,
+    why: text(why),
+    until: text(until),
+    tried: text(tried),
+    needsTried: true,
+  });
+  return checked.type === "ask" ? checked.ask : null;
+};
+
 /**
  * A request file's text as a request, or what is wrong with it. `file` is its name in `requests/`.
  * Only `typeof` and patterns touch the values: nothing in a file can throw or run long here.
@@ -409,6 +431,7 @@ function decodeGuardRequest(file: string, text: string): Decoded {
       // One line of at most 300 characters, as the contract has it, whatever the file holds.
       reason: r.reason.replace(/\s+/g, " ").trim().slice(0, 300),
       createdAt,
+      ask: decodeAsk(r.ask),
     },
   };
 }
@@ -629,6 +652,17 @@ export interface GuardApprovalsStore {
   readonly writeLedger: (entry: GuardLedgerEntry) => Effect.Effect<"written" | "already", string>;
   /** Best effort: a mark that is not written means one more wake at worst, never a lost one. */
   readonly markWoken: (id: string, threadId: string | null, at: number) => Effect.Effect<void>;
+  /**
+   * Makes a refused command a card (issue 3377): moves the file the guard left in `refused/` (or an
+   * older kit in `requests/`) to `requests/` with the agent's ask and the time of it. Only for the
+   * thread the guard refused. Stopped half-way, the next call finds the card (`already`).
+   */
+  readonly ask: (input: {
+    readonly id: string;
+    readonly threadId: string;
+    readonly ask: OwnerAsk;
+    readonly now: number;
+  }) => Effect.Effect<"asked" | "already" | "unknown", string>;
   /** Removes a request's file (one that is gone is fine); its ledger entry and decision stay. */
   readonly removeRequest: (id: string) => Effect.Effect<void>;
   /** Ids in the ledger, for the start's sweep. */
@@ -652,6 +686,7 @@ const NO_STORE: GuardApprovalsStore = {
   ledger: () => Effect.succeed({ type: "none" }),
   writeLedger: () => Effect.fail("This server keeps no guard approvals."),
   markWoken: () => Effect.void,
+  ask: () => Effect.fail("This server keeps no guard approvals."),
   removeRequest: () => Effect.void,
   ledgerIds: Effect.succeed([]),
   tidy: () => Effect.void,
@@ -873,6 +908,18 @@ export const guardApprovalsDir: Effect.Effect<string | null> = Effect.gen(functi
   return paths.value.resolve(paths.value.join(config.value.stateDir, GUARD_APPROVALS_FOLDER));
 });
 
+/** A parked refusal as the request a person answers, in the guard's own file format. */
+const askedText = (request: GuardRequest, ask: OwnerAsk, now: number) => {
+  const { title, toolName, kind, ...fields } = request;
+  return JSON.stringify({
+    ...fields,
+    version: 1,
+    ...(kind === "override" ? { kind, title, toolName } : {}),
+    createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
+    ask,
+  });
+};
+
 /** The store of this server's state folder; without the server's config, none. */
 export const makeGuardApprovalsStore: Effect.Effect<GuardApprovalsStore> = Effect.gen(function* () {
   const dir = yield* guardApprovalsDir;
@@ -880,6 +927,8 @@ export const makeGuardApprovalsStore: Effect.Effect<GuardApprovalsStore> = Effec
   if (dir === null || Option.isNone(config)) return NO_STORE;
   const requestsDir = NodePath.join(dir, "requests");
   const decisionsDir = NodePath.join(dir, "decisions");
+  /** What a guard refused and nobody asked the owner for: never listed, only `ask` reads it. */
+  const refusedDir = NodePath.join(dir, "refused");
   const ledgerDir = NodePath.resolve(config.value.stateDir, GUARD_APPROVALS_LEDGER_FOLDER);
   const host = {
     windows: (yield* HostProcess.Platform) === "win32",
@@ -893,15 +942,15 @@ export const makeGuardApprovalsStore: Effect.Effect<GuardApprovalsStore> = Effec
     } catch {
       // folderIssue names it
     }
-    for (const folder of [dir, requestsDir, decisionsDir, ledgerDir]) {
+    for (const folder of [dir, requestsDir, decisionsDir, refusedDir, ledgerDir]) {
       const issue = folderIssue(folder, host);
       if (issue !== null) return issue;
     }
     return null;
   };
 
-  const readRequest = (id: string): RequestRead => {
-    const file = readGuarded(NodePath.join(requestsDir, `${id}.json`));
+  const readRequest = (id: string, folder = requestsDir): RequestRead => {
+    const file = readGuarded(NodePath.join(folder, `${id}.json`));
     if (file.type === "missing") return { type: "none" };
     if (file.type === "skip") return { type: "skipped", issue: file.issue };
     const decoded = decodeGuardRequest(`${id}.json`, file.text);
@@ -1012,6 +1061,36 @@ export const makeGuardApprovalsStore: Effect.Effect<GuardApprovalsStore> = Effec
       ),
   );
 
+  const ask: GuardApprovalsStore["ask"] = ({ id, threadId, ask: said, now }) =>
+    Effect.try({
+      try: () => {
+        const issue = foldersIssue();
+        if (issue !== null) throw new Error(issue);
+        const parked = NodePath.join(refusedDir, `${id}.json`);
+        for (const folder of [requestsDir, refusedDir]) {
+          const found = readRequest(id, folder);
+          if ("issue" in found) throw new Error(found.issue);
+          if (found.type === "none" || found.request.threadId !== threadId) continue;
+          if (found.request.ask !== null) {
+            NodeFS.rmSync(parked, { force: true });
+            return "already" as const;
+          }
+          const { request } = found;
+          const temp = writeTemp(requestsDir, id, askedText(request, said, now));
+          try {
+            NodeFS.renameSync(temp, NodePath.join(requestsDir, `${id}.json`));
+          } catch (error) {
+            NodeFS.rmSync(temp, { force: true });
+            throw error;
+          }
+          NodeFS.rmSync(parked, { force: true });
+          return "asked" as const;
+        }
+        return "unknown" as const;
+      },
+      catch: (error) => (error instanceof Error ? error.message : codeOf(error)),
+    });
+
   const removeRequest = (id: string) =>
     Effect.try({
       try: () => {
@@ -1055,7 +1134,9 @@ export const makeGuardApprovalsStore: Effect.Effect<GuardApprovalsStore> = Effec
       const issue = foldersIssue();
       if (issue !== null) return [issue];
       // `used/` is the guard's: never touched here.
-      return [requestsDir, decisionsDir, ledgerDir].flatMap((folder) => prune(folder, now) ?? []);
+      return [requestsDir, decisionsDir, refusedDir, ledgerDir].flatMap(
+        (folder) => prune(folder, now) ?? [],
+      );
     }).pipe(
       Effect.flatMap((issues) =>
         issues.length === 0
@@ -1073,6 +1154,7 @@ export const makeGuardApprovalsStore: Effect.Effect<GuardApprovalsStore> = Effec
     ledger,
     writeLedger,
     markWoken,
+    ask,
     removeRequest,
     ledgerIds,
     tidy,

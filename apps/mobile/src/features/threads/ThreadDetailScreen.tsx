@@ -28,6 +28,7 @@ import type { useMissingWorkspace } from "./useThreadWorkspace";
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
 import { ForkLimitTurnNote } from "../../fork/limitTurn/ForkLimitTurnNote"; // Fork (limit turn)
 import { ForkUsageHoldNote } from "../../fork/usageHold/ForkUsageHoldNote"; // Fork (usage hold)
+import { ForkStepCards } from "../../fork/stepCards/ForkStepCards"; // Fork (step cards)
 import { threadHandoffClosesComposer } from "@t3tools/client-runtime/state/peerLinks";
 import { ThreadHandoffCard } from "./ThreadHandoffCard";
 import { useFocusEffect, useIsFocused, useNavigation } from "@react-navigation/native";
@@ -2078,6 +2079,7 @@ function ThreadDetailBody(
                     />
                     <ForkLimitTurnNote screen={props} />
                     <ForkUsageHoldNote screen={props} />
+                    <ForkStepCards threadRef={props.selectedThreadDetailRef} />
                     <ChildThreadApprovals
                       threadRef={props.selectedThreadDetailRef}
                       maxHeight={pendingUserInputMaxHeight}

@@ -50,6 +50,7 @@ import { followUpOwnerRun } from "../orchestration-v2/CommandPolicy.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as LinkedCardsNote from "../fork/linkedCardsNote.ts"; // Fork: cards left there
 import * as RemoteReplyRead from "../fork/remoteReplyRead.ts"; // Fork: replies across versions
 import * as RemoteMcpProfile from "../fork/remoteMcpProfile.ts"; // Fork: MCP profile carry
 import * as ForkPlacedWorktree from "../fork/placedWorktree.ts"; // Fork: placement P7
@@ -186,6 +187,7 @@ const make = Effect.gen(function* () {
   const followers = yield* Scope.Scope;
   const resultLocks = yield* KeyedLock.make<string>();
   const carryMcpProfile = yield* RemoteMcpProfile.makeCarry(links); // Fork: MCP profile carry
+  const openCards = yield* LinkedCardsNote.make(threads); // Fork: cards left there
 
   // One follower runs per open task and holds what it read across a wait of
   // up to FOLLOW_WAIT_MS, so it reads its own task, never the parent's whole
@@ -610,6 +612,7 @@ const make = Effect.gen(function* () {
       readonly executedModel: string | undefined;
     },
   ) {
+    result = yield* openCards(parentThreadId, taskId, status, result); // Fork: cards left there
     const attempt = yield* random.uuidV4();
     yield* threads
       .dispatch({
