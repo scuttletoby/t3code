@@ -208,3 +208,80 @@ export function ownerQuestionStatus(
     ? "answered"
     : "waiting";
 }
+
+/** What a question's text says, by the template's labelled parts (docs/fork/owner-questions.md). */
+export interface OwnerQuestionParts {
+  readonly question: string | null;
+  readonly recommendation: string | null;
+  readonly ifNoAnswer: string | null;
+  /** The issue says a yes is enough, and has a recommendation to say yes to. */
+  readonly quickYes: boolean;
+}
+
+// `Recommendation: x`, `**Recommendation: x**`, `**Recommendation:** x`, `## Recommendation: x`, `## Recommendation`.
+const PART =
+  /^ {0,3}(#{1,6}[ \t]+)?(?:\*\*|__)?(Question|Recommendation|Options|If no answer|Not checked|Quick yes)(?:\*\*|__)?[ \t]*(:)?(?:\*\*|__)?[ \t]*(.*)$/i;
+const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+// `yes, it can be undone` says so; a copied `yes or no` does not.
+const SAYS_YES = /^yes\b(?!\s*(?:\/|or\b))/i;
+
+/** Each part is its first line of text, on the label's own line or below it. Code blocks are not read. */
+export function ownerQuestionParts(body: string): OwnerQuestionParts {
+  const found = new Map<string, string>();
+  let current: string | null = null;
+  let fence: string | null = null;
+  for (const line of body.split(/\r\n|\n|\r/)) {
+    const mark = FENCE.exec(line)?.[1];
+    if (fence !== null) {
+      if (mark?.startsWith(fence)) fence = null;
+      continue;
+    }
+    if (mark !== undefined) {
+      fence = mark;
+      current = null;
+      continue;
+    }
+    const part = PART.exec(line);
+    const rest = part?.[4]?.replace(/[*_\s]+$/, "") ?? "";
+    if (part && (part[3] !== undefined || (part[1] !== undefined && rest === ""))) {
+      const name = part[2]!.toLowerCase();
+      // The first one counts, as a later quote or example cannot change the question.
+      current = found.has(name) ? null : name;
+      if (current !== null && rest !== "") {
+        found.set(current, rest);
+        current = null;
+      }
+      continue;
+    }
+    if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(line)) current = null;
+    else if (current !== null && line.trim() !== "") {
+      found.set(current, line.trim().replace(/^[-*+][ \t]+/, ""));
+      current = null;
+    }
+  }
+  const recommendation = found.get("recommendation") ?? null;
+  return {
+    question: found.get("question") ?? null,
+    recommendation,
+    ifNoAnswer: found.get("if no answer") ?? null,
+    quickYes: recommendation !== null && SAYS_YES.test(found.get("quick yes") ?? ""),
+  };
+}
+
+/** Since when the question waits (ms): a person's last labelling asks again, else when it was made. */
+export function ownerQuestionAskedAt(
+  createdAt: string,
+  labelEvents: ReadonlyArray<OwnerQuestionLabelEvent>,
+  rule: OwnerQuestionRule,
+): number | null {
+  const label = rule.label.toLowerCase();
+  const asked = [
+    createdAt,
+    ...labelEvents
+      .filter((event) => !event.byBot && (event.label ?? "").toLowerCase() === label)
+      .map((event) => event.createdAt),
+  ]
+    .map((at) => Date.parse(at))
+    .filter((at) => !Number.isNaN(at));
+  return asked.length === 0 ? null : Math.max(...asked);
+}

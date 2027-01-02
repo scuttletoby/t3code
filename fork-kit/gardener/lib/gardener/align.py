@@ -14,7 +14,8 @@ What it does about it:
   release's own fork-kit/adopt/project.py `pin --open-pr` in a fresh shallow clone (the same pin pull request a
   project's scheduled workflow would open), once per release; a bump pull request closed without merging is
   reported, never reopened. It also runs, as this user, the release's own installer of each kit in "userKits" that is
-  not on that release: from a tree of the protected release tip only, and a failed (kit, release) once;
+  not on that release, unless that release changes nothing in it: from a tree of the protected release tip only, and
+  a failed (kit, release) once;
 - `kits --apply` (root, the system timer): checks the protected release tip once, runs each kit's installer
   from that release and its self-check, and on failure restores the previous copy from disk. A failed (kit, release)
   is not tried again until a newer release.
@@ -28,8 +29,8 @@ State: every file is written whole (temporary file, then rename), so a stop half
 version; a missing or unreadable state file is an empty one (everything is read again); one run at a time (a
 lock), and a run again with nothing changed reads only the heads.
 """
-import base64, contextlib, datetime, fcntl, glob, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time
-import urllib.request
+import base64, contextlib, datetime, fcntl, glob, hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile
+import time, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 _common = os.path.join(_kit, 'common')
@@ -788,6 +789,37 @@ def user_kit_folder(kit):
     return expand(f'~/.local/share/fork-kit/{kit["dir"]}')
 
 
+def files_id(*folders):
+    """One hash of every file (path, content, executable or not) in `folders`, but not of tests and docs, which no
+    installer uses. '' when a folder or file is not there or cannot be read."""
+    def unread(error):
+        raise error
+    h = hashlib.sha256()
+    try:
+        for top in folders:
+            for folder, dirs, names in os.walk(top, onerror=unread):
+                dirs[:] = sorted(d for d in dirs if d not in ('tests', '__pycache__'))
+                for name in sorted(names):
+                    if name.endswith('.md') or name == 'test-select.json':
+                        continue
+                    path = os.path.join(folder, name)
+                    with open(path, 'rb') as f:
+                        data = f.read()
+                    runs = bool(os.stat(path).st_mode & 0o100)
+                    h.update(json.dumps([os.path.relpath(path, top), runs, len(data)]).encode() + data)
+            h.update(b'\0')
+    except OSError:
+        return ''
+    return h.hexdigest()
+
+
+def user_kit_source(top, name):
+    """What an install of the kit is made from: its own folder and common/ in the release, and the Python that the
+    installers write into units and #! lines."""
+    found = files_id(*(os.path.join(top, 'fork-kit', part) for part in (name, 'common')))
+    return found and f'{found} {getattr(sys, "_base_executable", None) or sys.executable}'
+
+
 def check_user_kits(cfg, latest, today, records):
     out = []
     for k in cfg['userKits']:
@@ -802,7 +834,8 @@ def apply_user_kits(env, cfg, latest, tags, records, now, parent, save):
     """Runs, as this user, the latest release's own <kit>-user-install of each configured kit that is not on it. The
     installers check the new copy and the settings before they change anything and put the old copy back on an error,
     so a failure leaves the kit as it was. save() writes `records` before and after each install: a run stopped
-    half-way is done again, a failed one waits for a newer release or other args."""
+    half-way is done again, a failed one waits for a newer release or other args. A release that is made of the same
+    files as the last good install, whose copy is still as that install left it, only moves the record (#3388)."""
     for gone in set(records) - {k['dir'] for k in cfg['userKits']}:
         del records[gone]
     today = now.date().isoformat()
@@ -816,7 +849,13 @@ def apply_user_kits(env, cfg, latest, tags, records, now, parent, save):
         return                                       # the tag is there before the branch moved: the next tick
     with release_tree(env, cfg['source'], parent, latest, tags, root=False) as top:
         for k in todo:
-            name, runs = k['dir'], (records.get(k['dir']) or {}).get('runs', '')
+            name, was = k['dir'], records.get(k['dir']) or {}
+            source, runs = user_kit_source(top, name), was.get('runs', '')
+            if (source and was.get('copy') and (was.get('result'), was.get('args'), was.get('source')) == (
+                    'installed', k['args'], source) and was['copy'] == files_id(user_kit_folder(k))):
+                was.update(sha=latest['sha'], runs=latest['sha'])
+                save()
+                continue
             rec = records[name] = {'result': 'installing', 'sha': latest['sha'], 'args': k['args'], 'runs': runs,
                                    'at': now.isoformat()}
             save()
@@ -830,7 +869,8 @@ def apply_user_kits(env, cfg, latest, tags, records, now, parent, save):
                 elif not os.path.isdir(user_kit_folder(k)):
                     rec.update(result='failed', error=f'the installer left no {user_kit_folder(k)}')
                 else:
-                    rec.update(result='installed', runs=latest['sha'])
+                    rec.update(result='installed', runs=latest['sha'], source=source,
+                               copy=files_id(user_kit_folder(k)))
             save()
 
 

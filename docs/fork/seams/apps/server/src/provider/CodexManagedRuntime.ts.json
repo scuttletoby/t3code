@@ -1,0 +1,7 @@
+{
+  "why": "Hands the token helper the key of this server's token listener (fork/tokenPipeKey.ts).",
+  "added": [
+    "import { tokenPipeKey } from \"../fork/tokenPipeKey.ts\"; // Fork",
+    "tokenPipeKey, // Fork"
+  ]
+}

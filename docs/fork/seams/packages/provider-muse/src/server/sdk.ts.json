@@ -1,0 +1,12 @@
+{
+  "why": "Muse's own launcher code starts an npm script launcher as node, and a bare name from PATH only (#3229).",
+  "added": [
+    "import { nodeLauncherCommand, windowsLaunchByPath } from \"@t3tools/shared/shell\";",
+    "const findNode = () => resolveExecutable(\"node\", \"win32\", env);",
+    "const direct = yield* Effect.promise(() => nodeLauncherCommand(resolved, findNode));",
+    "if (direct) return direct;",
+    "const started = options.launch ?? (yield* museLaunch(options.binaryPath, options.environment));",
+    "const launch = windowsLaunchByPath(started, options.environment, yield* HostProcess.Platform);",
+    "if (launch) options = { ...options, launch };"
+  ]
+}

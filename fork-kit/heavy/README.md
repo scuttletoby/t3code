@@ -588,6 +588,7 @@ Containers started any other way (a script, a test, a compose file: `docker comp
 | a container without the label, or with another scope's               | not the job's: counted as before (its memory in the machine's reading, the job owes all)                        |
 | a job without containers                                             | no note, no Docker call (one stopped to start again: a check before the new start)                              |
 | a container that outlives its job (`HEAVY_KEEP=1`, a failed removal) | the job's note goes when it ends: the container's memory is in the machine's reading only, counted once         |
+| a `--hold` job's containers named with `--containers` (below)        | what those started since use comes off the hold; they run on when it ends, heavy never removes them             |
 | `heavy docker run --rm`, its docker CLI killed (container runs on)   | labelled by heavy: removed when the job ends, or by heavy's guard after a `kill -9` of heavy                    |
 | `HEAVY_KEEP=1 heavy docker run --rm ...`; Docker missing for heavy   | not labelled by heavy (a kept scope's containers are not the job's; no Docker: nothing to count)                |
 | Docker missing, stopped or slow (5 s per call)                       | only previously seen scope labels keep their credit until the next successful lookup                            |
@@ -1195,7 +1196,7 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   their peak; neither learning nor the rule reads it). It is as fine as the readings are frequent; a
   scope a kit before it followed keeps none unless its peak rises again. **Growth at once (#1816 item 6):** a reading also writes,
   at most every 15 s, one line to `agent-growth.jsonl` beside it: `{"atS", "agents", "tagged", "growMb", "untagged",
-  "otherGrowMb", "agentsMb", "availableMb", "level", "waiting", "usedMb"}`, the live agents, the tagged ones, how far each tagged one is above its
+  "otherGrowMb", "agentsMb", "availableMb", "level", "waiting", "usedMb", "starting"}`, the live agents, the tagged ones, how far each tagged one is above its
   kind's usual use (largest first, at most 8), the same for the untagged ones (lines before them have neither: their
   growth was not seen), the demand of the agents' slices and the machine's MemAvailable. The log covers every
   user's agents counted by capacity. Each slice counts once, with scope demand for agents outside it or when
@@ -1210,7 +1211,7 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   their scope (Docker containers, `systemd-run` units) is in none of these (kept 30 days: [The log files](#the-log-files)). A run's peak has no duration, so the runs cannot show how many agents are above their
   usual use at the same time; these lines do, and that number is what `growthRoom.agentsPerKeptGrowth` should
   follow. `usedMb` is what all agents use, each counted up to its charge: `heavy.capacity.mode` (below) measures
-  their growth together from it. Each run also keeps `ranS`, how long it ran (#2850). **Per project (#882):** each run also
+  their growth together from it. `starting` is how many of the agents were younger than 10 minutes. Each run also keeps `ranS`, how long it ran (#2850). **Per project (#882):** each run also
   keeps its agent's `project`, an opaque key (a hash, never a path) of the working folder of the scope's first
   process (the agent; T3 starts it in its thread's folder), a git worktree counted as its main checkout. A project with at least 10 runs in
   the window costs what its own runs give (the same rule); any other project, an agent whose folder cannot be read
@@ -1572,6 +1573,17 @@ slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
   20 minutes and even with past successful runs. The holder's own size never trains the history. This needs
   an outer, non-kept scope without `--step`, `--measure` or `--restartable`. Older readers ignore the ticket
   flag, so use a dedicated kind with no successful measurements while updating the kit.
+  **Name the containers a hold is for** (#2467), for example servers that start and stay up:
+  `heavy --hold --containers com.docker.compose.project=NAME --kind server.wake --mb 9100 -- command` (any
+  `LABEL=VALUE` the containers carry). Without it heavy cannot know what runs for the hold, so the memory the servers
+  already use is counted a second time until the command ends: heavy says so when the job starts, and `heavy queue`
+  and the notes of `heavy facts` and `t3-capacity --long` while it runs. With it, every 10 s, what those containers
+  use comes off the hold. Only containers started after the hold began count: `--mb` is for what still has to start.
+  A start that is half up keeps the rest, a container that stops gives its part back to the hold, and the end of
+  the command (a crash too) frees it. Two holds with the same label never both count one container. Docker out of
+  reach, or no such container: the whole amount stays held. The label must not be heavy's own (`heavy docker-label`):
+  heavy removes those containers when the command ends. Ask `heavy --help` for `--containers` first where an older
+  kit may be installed: it refuses the option.
   At age A the job can still reach the highest peak (`needMb`) of the runs whose peak came after A (`peakAtS` where a
   row has it, else the run's whole length, since a peak never comes after the end), x 1.15 rounded up to 128 MB as
   every learned charge, less what it uses now. With 1 to 4 successful runs, the job holds its whole charge for
@@ -1590,6 +1602,13 @@ slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
   the count: were each further agent to grow like the measured ones, all at once, that is what they would need.
   Proportion is the safe side (growth that is not all at once adds up to less), and it ends by itself once the
   machine has run that many agents for 2 hours.
+- **While agents start** (`byStarting` in the answer and in the kept file, #2523): the p99 of the same growth over the
+  readings of the last 7 days with at least that many agents younger than 10 minutes, for each number with 2 hours of
+  such readings. New agents then share the one amount, which is at least that much. New agents beyond the highest
+  measured number, and those not read yet, owe their whole cost less their use, as all new ones do before there is a
+  measurement. Lines of a kit before `starting` take the number from the runs still on file (`ranS`); a run no longer
+  there makes it too low, which only raises the amount of fewer. So an update counts at once. Linux only, like the
+  recorder: on macOS and Windows nothing is measured and new agents owe their whole cost.
 - **No amount, so today's rule:** less than a day of readings with agents in them, a recorder that sees no agents
   (#2841), or agents that never grew. Each user reads their own log. `heavy facts`
   and `t3-capacity --long` say so in a note.

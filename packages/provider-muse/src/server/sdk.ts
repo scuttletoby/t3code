@@ -13,6 +13,7 @@ import type { RuntimeMode } from "@t3tools/contracts";
 import { envTrampoline, supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import { nodeLauncherCommand, windowsLaunchByPath } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -110,6 +111,9 @@ export const museLaunch = Effect.fn("museLaunch")(function* (
   const resolveExecutable = yield* SpawnExecutableResolution;
   const resolved =
     (yield* Effect.promise(async () => resolveExecutable(binaryPath, "win32", env))) ?? binaryPath;
+  const findNode = () => resolveExecutable("node", "win32", env);
+  const direct = yield* Effect.promise(() => nodeLauncherCommand(resolved, findNode));
+  if (direct) return direct;
   if (!/\.(?:cmd|bat)$/i.test(resolved)) return { command: resolved, args: [] };
   const systemRoot = windowsEnvironmentValue(env, "SystemRoot");
   return {
@@ -221,6 +225,9 @@ export const createMuseSdkHostEffect = Effect.fn("createMuseSdkHostEffect")(func
   options: Omit<MuseSdkHostOptions, "signal">,
   createHost: typeof createMuseSdkHost = createMuseSdkHost,
 ) {
+  const started = options.launch ?? (yield* museLaunch(options.binaryPath, options.environment));
+  const launch = windowsLaunchByPath(started, options.environment, yield* HostProcess.Platform);
+  if (launch) options = { ...options, launch };
   const native = options.launch ?? (yield* museLaunch(options.binaryPath, options.environment));
   // The Muse SDK hands libuv the cwd and the PATH search, which freeze the server while a
   // mount under either hangs; `env` does both in the child.

@@ -47,6 +47,7 @@ import {
   type OverrideMemoryStore,
 } from "./guardApprovalsStore.ts";
 import * as OwnerViews from "../ownerViews/ownerViewsRpc.ts";
+import type { ProjectTitles } from "../projectTitles.ts";
 
 /** An override lives 15 minutes, so its file is gone at most this long after. */
 const CLEAN_EVERY = "5 minutes";
@@ -166,6 +167,7 @@ export const makeLayer = Effect.fn("fork.guardApprovals.layer")(function* (input
   readonly settings: Settings;
   readonly notify: GuardApprovalsWorld["notify"];
   readonly textMax: number;
+  readonly projectTitles?: ProjectTitles;
   readonly sweep: boolean;
 }) {
   const store = yield* makeGuardApprovalsStore;
@@ -187,6 +189,7 @@ export const makeLayer = Effect.fn("fork.guardApprovals.layer")(function* (input
               ),
             ),
     shell: shellOf(input.threads, input.settings),
+    ...(input.projectTitles === undefined ? {} : { projectTitles: input.projectTitles }),
     notify: input.notify,
     textMax: input.textMax,
   };

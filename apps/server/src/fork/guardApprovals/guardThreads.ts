@@ -28,6 +28,7 @@ export const shellOf =
           : orchestratorOf(settings, threadId).pipe(
               Effect.map((orchestratorThreadId): GuardThread => ({
                 title: shell.deletedAt === null ? shell.title : null,
+                projectId: shell.projectId,
                 parentThreadId: shell.lineage.parentThreadId ?? null,
                 fork: shell.lineage.relationshipToParent === "fork",
                 archived: inactiveThread(shell),

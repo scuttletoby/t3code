@@ -24,6 +24,7 @@ export const FORK_FEATURES = [
   "activityProbe",
   "stopFinishedChildren",
   "childPullRequestWatch",
+  "checkoutCleanupCommand",
   "armedSweep",
   "limitReportOnce",
 ] as const;
@@ -77,6 +78,7 @@ export function forkFeaturesWhere(
     activityProbe: server(settings.activityProbe),
     stopFinishedChildren: server(settings.stopFinishedChildren.enabled),
     childPullRequestWatch: server(settings.childPullRequestWatch),
+    checkoutCleanupCommand: server(settings.checkoutCleanupCommand.length > 0),
     armedSweep: server(settings.armedSweep.mode !== "off"),
     limitReportOnce: server(settings.limitReportOnce),
   };

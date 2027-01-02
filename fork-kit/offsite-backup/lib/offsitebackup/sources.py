@@ -41,6 +41,12 @@ def reparse(s):
     return os.name == "nt" and s.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
 
 
+def history_key(provider, native):
+    # Agent history names a Codex session by its rollout file, the archive by its UUIDs.
+    match = CODEX.fullmatch(f"archived_sessions/{native}.jsonl") if provider == "codex" else None
+    return "_".join(filter(None, match.groups())) if match else native
+
+
 def signature(s):
     if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or reparse(s):
         raise ValueError("unsafe file")
@@ -551,6 +557,7 @@ def scan(config, archive):
         # A registered but unreachable scope never falls back to a cache.
         if not source.get("root"):
             counts["unverified"] += 1
+            archive.unread.add(scope)
             continue
         root = Path(source["root"]).expanduser()
         try:
@@ -578,11 +585,13 @@ def scan(config, archive):
                         "SELECT source,account,session_id FROM sessions WHERE machine=? AND is_subagent=0",
                         (origin,),
                     ):
-                        archive.expected.add((provider, origin, owner, label, native))
+                        key = history_key(provider, native)
+                        archive.expected.add((provider, origin, owner, label, key))
                 if len(archive.expected) == before:
                     counts["empty"] += 1
             else:
                 archive.provider_scopes.add(scope)
+                unverified = counts["unverified"]
                 found = 0
                 for sub in {
                     "claude": [""],
@@ -595,8 +604,11 @@ def scan(config, archive):
                         counts["unverified"] += 1
                 if not found:
                     counts["empty"] += 1
+                if not found or counts["unverified"] != unverified:
+                    archive.unread.add(scope)
         except ERRORS:
             counts["unverified"] += 1
+            archive.unread.add(scope)
 
     # A missing configuration entry is still a gap even for a source which never
     # returned a file. Its registration is independent of the source inventory.

@@ -37,6 +37,7 @@ FEATURE_OFF = {
     'activityProbe': False,
     'stopFinishedChildren': {'enabled': False},
     'childPullRequestWatch': False,
+    'checkoutCleanupCommand': [],   # the clone's database holds the live worktree paths: it would delete real ones
     'armedSweep': {'mode': 'off'},
     'limitReportOnce': False,
 }

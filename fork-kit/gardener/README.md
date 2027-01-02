@@ -252,6 +252,9 @@ All report only, and none needs root. Options as in each script's header.
   link cards on active threads. After seven days, reports those whose ID no run message in that thread named in
   the past seven days. The local report identifies the thread and card. Public reports only count them. A missing
   step file means no steps. An unreadable database or unknown step format fails the check.
+  With `stateDir` set, the “Check again” marks of the project's `repo` are also saved in
+  `<stateDir>/question-checks/`, where that server's “Waiting on you” page reads them. A dry run saves nothing. A
+  failed GitHub read keeps the last run's marks.
 - **label-hygiene**: open issues of `repos` (default the project's `repo`) that still carry `status:needs-labels`
   (the [label check](../labels/README.md#status) flagged a missing required group and nobody fixed it:
   `label-hygiene.needs-labels`, warn) or no label at all (the issue-labels workflow did not run for them:
@@ -725,7 +728,10 @@ or the release changed.
   `fork-kit/<dir>/bin/<dir>-user-install`, from a tree of the exact protected `ci-release` tip in the private
   `stateDir` (the branch is read with the user's `gh` login, once per release). Those installers refuse root, and root
   never runs code from that tree. Each one tries the new copy with the kit's settings beside the installed one and
-  switches only when that works, so a failed install keeps the old version running. A failure is reported once: that
+  switches only when that works, so a failed install keeps the old version running. A release that changes nothing in
+  the kit's folder or `common/` (tests and docs aside) runs no installer: the kit only counts as on that release. It
+  does run when the last install failed or stopped, when `args` or the Python changed, or when the installed copy is
+  not as the last install left it. A failure is reported once: that
   tick exits 2, and the `align` check has one finding for the kit (`align.user-kit-failed`) until it is fixed. It is
   not tried again until there is a newer release or the entry's `args` change. An update leaves the kit's own timer on
   or off, as it was.

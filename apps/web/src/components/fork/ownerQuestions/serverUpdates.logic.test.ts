@@ -2,11 +2,7 @@ import { EnvironmentId, markRunsNewestBuild, type ServerConfig } from "@t3tools/
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  type ServerUpdateMachine,
-  serverUpdatesNeedYou,
-  serverUpdatesTitle,
-} from "./serverUpdates.logic";
+import { type ServerUpdateMachine, serverUpdatesNeedYou } from "./serverUpdates.logic";
 
 const laptop = EnvironmentId.make("laptop");
 const server = EnvironmentId.make("server");
@@ -59,7 +55,6 @@ describe("serverUpdatesNeedYou", () => {
           serverVersion: "0.1.12",
           targetVersion: APP,
           route: "here",
-          step: `Update it from here; Server restarts its server on ${APP}.`,
           state: null,
         },
       ],
@@ -93,16 +88,7 @@ describe("serverUpdatesNeedYou", () => {
       ],
       APP,
     );
-    expect(view.rows.map(({ route, step }) => ({ route, step }))).toEqual([
-      {
-        route: "manual",
-        step: "It cannot update itself: copy the command, run it on Server, then restart t3 there.",
-      },
-      {
-        route: "desktop-app",
-        step: "Update the T3 Code desktop app on Laptop; its server updates with it.",
-      },
-    ]);
+    expect(view.rows.map((row) => row.route)).toEqual(["manual", "desktop-app"]);
   });
 
   it("updates a desktop-managed server from here when its desktop app takes the update", () => {
@@ -157,7 +143,6 @@ describe("serverUpdatesNeedYou", () => {
       expect.objectContaining({
         kind: "running",
         targetVersion: "0.1.13",
-        step: "Server is updating to 0.1.13.",
         state: running,
       }),
     ]);
@@ -173,13 +158,5 @@ describe("serverUpdatesNeedYou", () => {
       APP,
     );
     expect(view.rows).toEqual([]);
-  });
-});
-
-describe("serverUpdatesTitle", () => {
-  it("counts the rows", () => {
-    const one = serverUpdatesNeedYou([machine(server, "Server", "0.1.12")], APP).rows;
-    expect(serverUpdatesTitle(one)).toBe("1 T3 update on your machines");
-    expect(serverUpdatesTitle([...one, ...one])).toBe("2 T3 updates on your machines");
   });
 });

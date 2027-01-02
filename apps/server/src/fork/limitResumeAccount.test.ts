@@ -38,6 +38,8 @@ import * as UsagePacer from "../usage/UsagePacer.ts";
 import { adapterRegistry } from "./handoff/handoff.testkit.ts";
 import type { AccountMove } from "./handoff/handoffAccount.ts";
 import * as HandoffAccountMoves from "./handoff/handoffAccountMoves.ts";
+import type { ProtectedRecord } from "./protectedRecord.ts";
+import { recordOfPicks } from "./protectedRecord.testkit.ts";
 import {
   earlyResumeDue,
   type LimitMoveInput,
@@ -294,6 +296,7 @@ interface World {
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly settings?: Partial<ServerSettingsValue>;
   readonly candidates?: ReadonlyArray<Candidate> | ((sweep: number) => ReadonlyArray<Candidate>);
+  readonly protectedProjects?: ProtectedRecord;
   readonly failSend?: boolean;
   readonly lastMove?: AccountMove | null;
   /** The thread as read (over a top-level thread on MAIN). */
@@ -387,6 +390,7 @@ const runSweeps = (world: World, sweeps: number, gapMs = 0) => {
         accountOrder: [MAIN, SECOND],
         ...world.settings,
       }),
+      protectedProjects: world.protectedProjects,
     }),
     Layer.mock(ProviderRegistry.ProviderRegistry)({
       getProviders: Effect.succeed(world.providers),
@@ -558,6 +562,14 @@ describe("the sweep", () => {
         },
         1,
       );
+      assert.strictEqual(sent.length, 0);
+    }),
+  );
+
+  it.effect("a protected project's thread waits for the reset, whatever the order says", () =>
+    Effect.gen(function* () {
+      const protectedProjects = recordOfPicks({ [PROJECT]: MAIN, "protected-too": SECOND });
+      const { sent } = yield* runSweeps({ providers: spentMain, protectedProjects }, 1);
       assert.strictEqual(sent.length, 0);
     }),
   );

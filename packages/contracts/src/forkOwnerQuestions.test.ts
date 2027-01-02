@@ -9,6 +9,7 @@ import {
   isOwnerQuestionAnswered,
   type OwnerDecisionComment,
   type OwnerQuestionLabelEvent,
+  ownerQuestionParts,
   ownerQuestionStatus,
   ownerQuestionTitleForms,
   type OwnerQuestionRule,
@@ -156,6 +157,11 @@ describe("ownerQuestionStatus", () => {
 // Do this rule and the fork-ci owner-questions action's copy answer every shared case alike?
 describe("the cases shared with the owner-questions action", () => {
   const cases = JSON.parse(RULE_CASES_SOURCE) as {
+    readonly quickYes: ReadonlyArray<{
+      readonly "//": string;
+      readonly body: string;
+      readonly expect: boolean;
+    }>;
     readonly defaultRule: OwnerQuestionRule;
     readonly renamedRule: OwnerQuestionRule;
     readonly questions: ReadonlyArray<{
@@ -217,6 +223,13 @@ describe("the cases shared with the owner-questions action", () => {
         isOwnerDecisionComment(comment, ruleOf(entry.rule)),
         `${entry.authorAssociation} ${entry.body}`,
       ).toBe(entry.expect);
+    }
+  });
+
+  it("lets one yes settle a question exactly in the shared quick yes cases", () => {
+    expect(cases.quickYes.length).toBeGreaterThan(0);
+    for (const entry of cases.quickYes) {
+      expect(ownerQuestionParts(entry.body).quickYes, entry["//"]).toBe(entry.expect);
     }
   });
 

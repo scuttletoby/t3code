@@ -359,6 +359,24 @@ class Ledger(Case):
             json.dump({'v': 1, 'scope': 'run-j1.scope', 'pid': os.getpid(), 'cgroups': [container]}, f)
         self.assertEqual(self.facts('--kind', build, '--fresh')[1]['memory']['owedMb'], self.cost(build) - 1011)
 
+    def test_a_hold_without_named_containers_says_so_and_named_ones_come_off_it(self):
+        """#2467: 9100 MB held for a server start whose servers already used 4600 MB of it."""
+        ticket = {'v': 1, 'kind': 'server.wake', 'mb': 9100, 'pid': os.getpid(), 'seq': 1, 'state': 'admitted',
+                  'scope': 'run-j1.scope', 'hold': True}
+        build = 'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job']
+        self.m.job('server.wake', 9100, demand_mb=0, raw=json.dumps(ticket))
+        before = self.facts('--kind', build)[1]
+        self.assertEqual(len([n for n in before['notes'] if 'server.wake' in n and '--containers' in n]), 1)
+        with open(os.path.join(self.m.queue, 'heavy.slice', f't-1-{os.getpid()}.json'), 'w') as f:
+            json.dump(dict(ticket, containers='net=a'), f)
+        container = '/docker/' + 'c' * 64
+        self.m.write('/sys/fs/cgroup' + container + '/memory.stat', f'anon {4600 * MB}\nshmem 0\n')
+        with open(os.path.join(self.m.queue, 'heavy.slice', 'c-run-j1.scope.json'), 'w') as f:
+            json.dump({'v': 1, 'scope': 'run-j1.scope', 'pid': os.getpid(), 'cgroups': [container], 'hold': True}, f)
+        after = self.facts('--kind', build, '--fresh')[1]
+        self.assertEqual(before['memory']['owedMb'] - after['memory']['owedMb'], 4600)
+        self.assertFalse([n for n in after['notes'] if '--containers' in n])
+
     def test_a_heavy_scope_whose_heavy_is_gone_is_no_job_and_the_first_job_still_starts(self):
         """#2624: a cancelled CI job left a plain heavy scope whose heavy (and guard) were gone: counted as a running
         job owing unknownKinds.job's whole cost, it took the first-job floor and ~3 GB from every job of its slice for
@@ -1294,6 +1312,10 @@ class Reservations(Case):
             self.assertEqual(sum(credits[:3]), min(amount, 3 * (self.cost(WRITER) - 100)))
             self.assertEqual(out['memory']['owedMb'], sum(credits) + self.cost(WRITER))
             self.assertEqual(out['memory']['holdMb'], 5 * 924 - sum(credits))
+        # Measured with one starting, the starting agent shares the amount: its folder is credited its share only.
+        out = hf.answer(RULE, data, kind=WRITER, mode='real', points=[{'agents': 6, 'mb': 300}],
+                        starts=[{'agents': 1, 'mb': 400}])[1]
+        self.assertEqual([r['owedMb'] for r in out['reservations']], [100] * 4 + [self.cost(WRITER)])
         # A depleted agent has no claim on the pool. Without a matching folder the other agent's
         # share stays charged in addition to the holds, even if an old credit lingers in the cache.
         pieces[0]['demandMb'] = self.cost(WRITER)
@@ -3144,8 +3166,48 @@ class AgentCosts(Case):
         )
         for name, rows, want in cases:
             with self.subTest(name):
-                got = hf.growth_amounts(RULE, rows, NOW_S)[0]
+                got, starts, _seen = hf.growth_amounts(RULE, rows, NOW_S)
                 self.assertEqual(got and [(p['agents'], p['mb']) for p in got], want)
+                self.assertIsNone(starts, 'no line says how many agents started')
+
+    def test_what_all_agents_grow_while_some_start_is_measured_from_the_same_lines(self):
+        # 25 h of lines: calm agents grow 300, with one starting (hours 2 and 3) 900, with three (hours 6 to 8) 2000.
+        def hour(i):
+            return i // 60
+
+        def began(i):
+            return 1 if 2 <= hour(i) < 4 else 3 if 6 <= hour(i) < 9 else 0
+
+        def step(i):
+            return {0: 300, 1: 900, 3: 2000}[began(i)] if i % 20 == 15 else 0
+        day = self.growth_log(25, step)
+        told = [dict(row, starting=began(i)) for i, row in enumerate(day)]
+        # The same starts from the runs still on file, for the lines of a kit before `starting`: one that ends a minute
+        # after its start is new for that minute only, the others for 10 minutes, then the next ones start.
+        at = [row['atS'] for row in day]
+        runs = [(at[i], at[i] + 7200) for i in range(0, 25 * 60, 10) for _ in range(began(i))]
+        runs += [(at[i], at[i] + 60) for i in range(360, 540, 10)]
+        cases = (
+            ('told by the lines', told, (), [(1, 2000), (3, 2000)]),
+            ('from the runs of a kit before', day, runs, [(1, 2000), (3, 2000)]),
+            ('the lines win over the runs', [dict(row, starting=0) for row in day], runs, None),
+            ('no run known', day, (), None),
+            ('one hour of starts is too little', [dict(r, starting=int(i < 60)) for i, r in enumerate(day)], (), None),
+            ('broken counts', [dict(r, starting='3') for r in told], (), None),
+            ('less than a day of lines', told[:720], (), None),
+        )
+        for name, rows, known, want in cases:
+            with self.subTest(name):
+                points, starts, _ = hf.growth_amounts(RULE, rows, NOW_S, known)
+                if want is None:
+                    self.assertIsNone(starts)
+                    continue
+                self.assertEqual(points, [{'agents': 2, 'mb': 2000}])
+                self.assertEqual(starts, [{'agents': want[-1][0], 'mb': want[-1][1]}], 'the most that three were seen for')
+        # Three starting hold more than one: 21 hours with one starting grow 900, then 2 hours with three grow 2000 once.
+        rows = [dict(row, starting=1 if i < 1260 else 3 if i < 1380 else 0) for i, row in enumerate(
+            self.growth_log(25, lambda i: 2000 if i == 1320 else 900 if i % 20 == 15 and i < 1260 else 0))]
+        self.assertEqual(hf.growth_amounts(RULE, rows, NOW_S)[1], [{'agents': 1, 'mb': 900}, {'agents': 3, 'mb': 2000}])
 
     def test_growth_uses_dated_pieces_once_and_caches_the_result(self):
         path = os.path.join(self.tmp, hf.AGENT_GROWTH_FILE)
@@ -3159,16 +3221,16 @@ class AgentCosts(Case):
                     hq.hist.rotate(path, now=NOW_S)
         self.assertEqual(len(hq.hist.dated(path)), 2)
         with mock.patch.object(hf, 'writable_state_home', return_value=True):
-            points, seen = hf.agent_growth(hq, RULE, self.tmp, NOW_S)
-            self.assertEqual((points, seen), ([{'agents': 2, 'mb': 900}], 25 * 3600))
+            points, starts, seen = hf.agent_growth(hq, RULE, self.tmp, NOW_S)
+            self.assertEqual((points, starts, seen), ([{'agents': 2, 'mb': 900}], None, 25 * 3600))
             for i in range(2):
                 self.m.agent(str(i), 100)
             self.facts('--mb', '0')
             out = hf.answer(RULE, read_json(self.m.cache), need_mb=0, mode='real', points=points)[1]
             self.assertEqual(out['memory']['owedMb'], 900)
             with mock.patch.object(hq.hist, 'rows', side_effect=AssertionError('rescanned fresh history')):
-                self.assertEqual(hf.agent_growth(hq, RULE, self.tmp, NOW_S + 1), (points, seen))
-            self.assertEqual(hf.agent_growth(hq, RULE, self.tmp, NOW_S + 8 * 86400), (None, 0))
+                self.assertEqual(hf.agent_growth(hq, RULE, self.tmp, NOW_S + 1), (points, None, seen))
+            self.assertEqual(hf.agent_growth(hq, RULE, self.tmp, NOW_S + 8 * 86400), (None, None, 0))
 
     def shadow_machine(self):
         """The reading of test_growth_blocks: today's rule owes 6112 (free 1444), with 900 MB for both agents 368 + 900
@@ -3201,11 +3263,11 @@ class AgentCosts(Case):
         state = self.shadow_machine()
         log, kept = os.path.join(state, 'agent-growth.jsonl'), os.path.join(state, hf.AGENT_AMOUNT_FILE)
         os.rename(log, log + '.away')
-        none = {'mb': None, 'byAgents': None}
+        none = {'mb': None, 'byAgents': None, 'byStarting': None}
         self.assertEqual(self.ask_mode('real'), (75, 6112, dict(none, mode='real')), 'no log yet: today\'s rule')
         os.unlink(kept)
         os.rename(log + '.away', log)
-        both = {'mb': 900, 'byAgents': [{'agents': 2, 'mb': 900}], 'heldMb': 0, 'reserveAdmit': False,
+        both = {'mb': 900, 'byAgents': [{'agents': 2, 'mb': 900}], 'byStarting': None, 'heldMb': 0, 'reserveAdmit': False,
                 'reserveOwedMb': 6112, 'realAdmit': True, 'realOwedMb': 1268}
         for mode, want in ((None, (75, 6112, dict(none, mode='reserve'))),
                            ('shadow', (75, 6112, dict(both, mode='shadow'))),
@@ -3228,6 +3290,33 @@ class AgentCosts(Case):
         self.assertEqual(self.ask_mode('real', job=2, mb=7100, zeroAgentGrowth=True)[:2], (0, 368))
         self.assertEqual(self.ask_mode('real', zeroAgentGrowth='true')[1], 6112)
         self.assertEqual(self.ask_mode('reserve', zeroAgentGrowth=True)[1], 6112)
+
+    def test_mode_real_holds_what_starting_agents_were_measured_to_grow(self):
+        # #2523: two agents that just started owe their whole debts (the 6112 of the reading, as in mode reserve) until
+        # two starting ones were measured. Then all agents hold the 900 measured while two started, beside the job.
+        state = self.shadow_machine()
+        log, kept = os.path.join(state, 'agent-growth.jsonl'), os.path.join(state, hf.AGENT_AMOUNT_FILE)
+        for i in range(2):
+            os.utime(self.m.root + f'{AGENTS}/{self.unit(i)}', (NOW_S, NOW_S))
+        whole = self.ask_mode('reserve')[1]
+        self.assertEqual(self.ask_mode('real')[1], whole, 'not measured: the whole debts')
+        os.unlink(log)                          # the recorder's line of these readings is no part of the day below
+        with open(log, 'w') as f:
+            f.writelines(json.dumps(dict(r, starting=2)) + '\n'
+                         for r in self.growth_log(25, lambda i: 900 if i % 100 == 50 else 0))
+        with open(kept) as f:                   # the amount a kit before `byStarting` kept is worked out again
+            old = json.load(f)
+        del old['byStarting']
+        with open(kept, 'w') as f:
+            json.dump(old, f)
+        code, owed, growth = self.ask_mode('real')
+        self.assertEqual((code, owed, growth['byStarting']), (0, 1268, [{'agents': 2, 'mb': 900}]))
+        self.assertEqual(self.ask_mode('reserve')[1], whole)
+        self.assertEqual(self.ask_mode('shadow')[2]['realOwedMb'], 1268)
+        self.assertEqual(self.ask_mode('real', zeroAgentGrowth=True)[1], whole, 'zero is for settled agents only')
+        # Memory really short: the same starting agents, and nothing starts.
+        self.m.write('/proc/meminfo', self.m.meminfo(15720, 2900))
+        self.assertEqual(self.ask_mode('real', after_s=60)[0], 75)
 
     def test_mode_real_charges_a_running_job_only_what_it_can_still_grow(self):
         """#2850: a build charged 4992 that uses 1000; its kind has 5 runs that peaked at 2000 MB by 300 s."""
@@ -3304,6 +3393,7 @@ class AgentCosts(Case):
         self.m.agent(None, usual + 200, unit='t3code-claude-0000000a.scope')     # untagged (an orchestrator): #1816
         box = MANAGER + '/app.slice/app-t3code.slice'                   # T3's whole agents slice: its demand
         self.m.write(box + '/memory.stat', f'anon {(3 * usual + 440) * MB}\nfile 999999999\nshmem 0\n')
+        os.utime(self.m.root + f'{AGENTS}/{self.unit(2)}', (NOW_S, NOW_S))      # one of them just started
         path = os.path.join(os.path.dirname(self.state()), 'agent-growth.jsonl')
         for at in (NOW, NOW + datetime.timedelta(seconds=10), NOW + datetime.timedelta(seconds=16)):
             self.facts('--kind', WRITER, '--fresh', now=at)
@@ -3315,6 +3405,7 @@ class AgentCosts(Case):
                           for x in lines],
                          [{'atS': NOW_S + d, 'agents': 4, 'tagged': 3, 'growMb': [500, 40], 'untagged': 1,
                            'otherGrowMb': [200]} for d in (0, 16)])
+        self.assertEqual([x['starting'] for x in lines], [1, 1])
         for x in lines:
             self.assertEqual((x['level'], x['waiting']), ('ok', 0))
             self.assertEqual(x['agentsMb'], 3 * usual + 440)
