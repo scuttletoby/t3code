@@ -12,6 +12,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as References from "effect/References";
 import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -21,9 +22,10 @@ import * as ServerSettings from "../serverSettings.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import { projectFolders } from "./piFolderPolicyAt.ts";
 import { ProtectedAccountError, recordIn } from "./protectedAccount.ts";
-import { windowsPolicyInWsl } from "./protectedPolicy.ts";
+import { recordText, UNFINISHED, windowsPolicyInWsl } from "./protectedPolicy.ts";
 import { type ProjectFolders, protectedRecordOf } from "./protectedRecord.ts";
-import { isWsl, LINUX_RECORD_FILE } from "./protectedSystem.ts";
+import { knowRecord } from "./protectedRepositories.ts";
+import { isWsl } from "./protectedSystem.ts";
 
 const NO_FOLDER =
   "Only protected projects start here: this computer has a protected project, and this command belongs to no project.";
@@ -67,10 +69,12 @@ export const assertProjectStarts = (settings: RecordCarrier, projectId: ProjectI
  * Whether a protected project is recorded, for a command in a process of its own that has no
  * settings. A policy T3 cannot use counts only when it names protected projects.
  */
-const recordIsThere = Effect.gen(function* () {
+export const recordIsThere = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   return yield* ManagedPolicy.ManagedPolicy.pipe(
     Effect.provide(ManagedPolicy.layer),
+    // A company's policy would otherwise announce itself in the command's output.
+    Effect.provideService(References.MinimumLogLevel, "None"),
     Effect.map((policy) => protectedRecordOf(policy).kind !== "none"),
     Effect.catchTags({
       ManagedPolicyFileError: (error) =>
@@ -173,51 +177,50 @@ export const layerProjects = Layer.effectDiscard(
     const record = recordIn(yield* ServerSettings.ServerSettingsService);
     if (record.kind !== "recorded") return;
     yield* record.usesProjects(yield* projectsOn(yield* SqlClient.SqlClient));
+    // Before this every folder was refused, and git may have asked already.
+    yield* knowRecord(record);
   }),
 );
-
-/** The record as the file holds it now: its text, "" without one, undefined when it cannot be told. */
-const recordText = (text: string): string | undefined => {
-  if (!text.includes("protectedProjects")) return "";
-  try {
-    const parsed: unknown = JSON.parse(text);
-    return parsed !== null && typeof parsed === "object" && "protectedProjects" in parsed
-      ? JSON.stringify(parsed.protectedProjects)
-      : "";
-  } catch {
-    return undefined;
-  }
-};
 
 /**
  * Protection switched on, changed or taken away while T3 runs: what runs now started under the old
  * answer, so this server stops, and with it its agents and terminals. The app and the service start
- * it again with the new record. `stop` runs once.
+ * it again with the new record. `stop` runs once. A setup that only begins stops nothing: nothing was
+ * promised yet, and its record follows.
  */
 export const watchRecord = Effect.fn("ProtectedGate.watchRecord")(function* (
   file: {
     readonly path: string;
-    /** The whole file is the record, not one key in it. */
-    readonly whole?: boolean;
-    /** The loaded policy had no record: one that is there already came in between. */
-    readonly loadedNone: boolean;
+    /** What the loaded policy said. Anything else that is there already came in between. */
+    readonly loaded: "none" | "unfinished" | "recorded";
+    /** The file does not hold the record (Linux): written again, it speaks of another one. */
+    readonly recordElsewhere?: boolean;
   },
   stop: Effect.Effect<void>,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const read = fs.readFileString(file.path).pipe(
-    Effect.map((text) => (file.whole === true ? text : recordText(text))),
+    Effect.flatMap((text) =>
+      file.recordElsewhere === true
+        ? Effect.map(fs.stat(file.path), ({ ino, mtime }) => {
+            const written = `${Option.getOrUndefined(ino)} ${Option.getOrUndefined(mtime)?.getTime()}`;
+            return `${recordText(text)} ${written}`;
+          })
+        : Effect.succeed(recordText(text)),
+    ),
     Effect.catchTags({
       PlatformError: (error) => Effect.succeed(error.reason._tag === "NotFound" ? "" : undefined),
     }),
   );
-  const atStart = file.loadedNone ? "" : yield* read;
+  const atStart =
+    file.loaded === "none" ? "" : file.loaded === "unfinished" ? UNFINISHED : yield* read;
   let unread = 0;
   yield* read.pipe(
     Effect.map((now) => {
       // A file that is just being written is read again; one that stays unreadable is a change.
       unread = now === undefined ? unread + 1 : 0;
-      return now === undefined ? atStart !== undefined && unread > 2 : now !== atStart;
+      if (now === undefined) return atStart !== undefined && unread > 2;
+      return now !== atStart && !(atStart === "" && now === UNFINISHED);
     }),
     Effect.repeat({ schedule: Schedule.spaced("2 seconds"), until: (changed) => changed }),
   );
@@ -237,15 +240,16 @@ export const layerWatch = Layer.effectDiscard(
         : undefined;
     // Stop as a SIGTERM would: runMain's listener interrupts the server, so its shutdown path runs.
     const stop = Effect.sync(() => void process.emit("SIGTERM"));
-    const loadedNone = protectedRecordOf(policy).kind === "none";
-    for (const path of [policy.path, ...(windows === undefined ? [] : [windows])]) {
-      yield* watchRecord({ path, loadedNone }, stop).pipe(Effect.forkScoped);
-    }
     const key = policy.document?.protectedProjects;
-    if (key !== undefined && "recordedElsewhere" in key) {
-      yield* watchRecord({ path: LINUX_RECORD_FILE, whole: true, loadedNone: false }, stop).pipe(
-        Effect.forkScoped,
-      );
+    const own = {
+      path: policy.path,
+      loaded: key === undefined ? "none" : "setup" in key ? "unfinished" : "recorded",
+      recordElsewhere: key !== undefined && !("setup" in key) && !("projects" in key),
+    } as const;
+    yield* watchRecord(own, stop).pipe(Effect.forkScoped);
+    if (windows !== undefined) {
+      const loaded = protectedRecordOf(policy).kind === "none" ? "none" : "recorded";
+      yield* watchRecord({ path: windows, loaded }, stop).pipe(Effect.forkScoped);
     }
   }),
 );

@@ -83,19 +83,29 @@ export const ProtectedProjectsRecord = Schema.Struct({
 export type ProtectedProjectsRecord = typeof ProtectedProjectsRecord.Type;
 
 /**
- * The key where everybody may read the policy file (Linux): it says that there is a record, and
- * names no folder. The record itself is the system's own second file, for administrators to change.
+ * The key where the policy file names no folder (Linux): it only says that there is a protected
+ * project. T3 asks the system part for the record itself.
  */
-export const ProtectedProjectsNotice = Schema.Struct({
-  version: Schema.Literal(1),
-  recordedElsewhere: Schema.Literal(true),
-});
+export const ProtectedProjectsNotice = Schema.Struct({ version: Schema.Literal(1) });
 export type ProtectedProjectsNotice = typeof ProtectedProjectsNotice.Type;
+
+/**
+ * The key while a system part sets up, changes or undoes the protection. It writes this before it
+ * changes anything and puts the record (or nothing, after undo) in its place last, so a run that was
+ * cut off leaves it behind and no agent starts.
+ */
+export const ProtectedProjectsUnfinished = Schema.Struct({
+  version: Schema.Literal(1),
+  setup: Schema.Literal("unfinished"),
+});
+export type ProtectedProjectsUnfinished = typeof ProtectedProjectsUnfinished.Type;
 
 export const ProtectedProjectsKey = Schema.Union([
   ProtectedProjectsRecord,
+  ProtectedProjectsUnfinished,
   ProtectedProjectsNotice,
 ]);
+export type ProtectedProjectsKey = typeof ProtectedProjectsKey.Type;
 
 /**
  * Why a machine or a project is not protected, as English text with its blanks. The screens take the

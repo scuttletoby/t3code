@@ -2,6 +2,9 @@
  * Fork: the answers of the system this test runs on, for a protected project's record. CI asks Linux
  * and the nightly suites Windows and a Mac; the other systems' rules are protectedGate.test.ts.
  */
+// oxlint-disable effecttsgo/node-builtin-import -- which drive this is, as the system says it.
+import * as NodeFS from "node:fs";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -20,8 +23,11 @@ it.live("knows a folder by its number, whatever its name, and never takes anothe
     const [folder, moved] = [`${root}/app`, `${root}/moved`];
     yield* fs.makeDirectory(folder);
     const number = yield* system!.folderNumber(folder);
-    // Some Linux drives give no lasting number. There a record is refused.
-    if (number === undefined) return assert.strictEqual(platform, "linux");
+    // Some Linux drives give no lasting number. There a record is refused. btrfs is not one of them.
+    if (number === undefined) {
+      assert.strictEqual(platform, "linux");
+      return assert.notStrictEqual(NodeFS.statfsSync(root).type, 0x9123683e);
+    }
     assert.deepStrictEqual(yield* system!.folderNumber(folder), number);
     yield* fs.rename(folder, moved);
     assert.isUndefined(yield* system!.folderNumber(folder));
