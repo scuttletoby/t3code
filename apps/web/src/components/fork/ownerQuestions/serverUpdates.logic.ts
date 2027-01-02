@@ -4,7 +4,6 @@
  * until the machine's server runs this app's version, so a dismissed or failed update is still
  * listed somewhere. Pure: the page passes what the app already holds for each machine.
  */
-/* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import { type EnvironmentId, runsNewestBuild, type ServerConfig } from "@t3tools/contracts";
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
 
@@ -34,7 +33,6 @@ export interface ServerUpdateRow {
   readonly serverVersion: string;
   readonly targetVersion: string;
   readonly route: ServerUpdateRoute;
-  readonly step: string;
   /** The running or failed update, for upstream's progress line; null when none started. */
   readonly state: Exclude<ServerUpdateState, { status: "idle" }> | null;
 }
@@ -50,17 +48,6 @@ function routeOf(serverConfig: Pick<ServerConfig, "environment">): ServerUpdateR
     return "desktop-app";
   }
   return "here";
-}
-
-function stepOf(route: ServerUpdateRoute, machine: string, targetVersion: string): string {
-  switch (route) {
-    case "here":
-      return `Update it from here; ${machine} restarts its server on ${targetVersion}.`;
-    case "manual":
-      return `It cannot update itself: copy the command, run it on ${machine}, then restart t3 there.`;
-    case "desktop-app":
-      return `Update the T3 Code desktop app on ${machine}; its server updates with it.`;
-  }
 }
 
 /**
@@ -91,10 +78,6 @@ export function serverUpdatesNeedYou(
         serverVersion,
         targetVersion: state.targetVersion,
         route,
-        step:
-          state.status === "running"
-            ? `${machine.label} is updating to ${state.targetVersion}.`
-            : stepOf(route, machine.label, state.targetVersion),
         state,
       });
       continue;
@@ -108,16 +91,8 @@ export function serverUpdatesNeedYou(
       serverVersion,
       targetVersion: mismatch.clientVersion,
       route,
-      step: stepOf(route, machine.label, mismatch.clientVersion),
       state: null,
     });
   }
   return { rows };
-}
-
-/** The section's heading. */
-export function serverUpdatesTitle(rows: ReadonlyArray<ServerUpdateRow>): string {
-  return rows.length === 1
-    ? "1 T3 update on your machines"
-    : `${rows.length} T3 updates on your machines`;
 }

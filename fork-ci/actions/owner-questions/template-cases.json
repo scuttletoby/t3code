@@ -1,5 +1,5 @@
 {
-  "about": "The owner-question template check (docs/fork/owner-questions.md): each body (a list of lines joined by \"\\n\", or one string) and the parts it lacks, in this order: recommendation, recommendation first, options, option costs, if no answer, not checked. owner_questions.test.py runs every case; a later TypeScript copy must run them too.",
+  "about": "The owner-question template check (docs/fork/owner-questions.md): each body (a list of lines joined by \"\\n\", or one string) and the parts it lacks, in this order: recommendation, recommendation first, options, option costs, if no answer, not checked, quick yes. owner_questions.test.py runs every case; a later TypeScript copy must run them too.",
   "cases": [
     {
       "name": "a full question with bold labels and numbered options",
@@ -205,6 +205,19 @@
         "Not checked: z"
       ],
       "missing": ["option costs"]
+    },
+    {
+      "name": "a quick yes line that says neither yes nor no",
+      "body": [
+        "Recommendation: a",
+        "Options:",
+        "- a, cost: x",
+        "- b, cost: y",
+        "If no answer: a",
+        "Not checked: z",
+        "Quick yes: maybe"
+      ],
+      "missing": ["quick yes"]
     }
   ]
 }

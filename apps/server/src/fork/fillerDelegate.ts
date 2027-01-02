@@ -50,6 +50,7 @@ import { admitSend } from "./agentSlotRoutes.ts";
 import * as FillerParentRun from "./fillerParentRun.ts";
 import * as GuardApprovalsRoutes from "./guardApprovals/guardApprovalsRoutes.ts";
 import * as HeldMessages from "./heldMessages.ts";
+import { makeProjectTitles } from "./projectTitles.ts";
 import * as MachineRoom from "./machineRoom.ts";
 import * as PacingExemption from "./pacingExemption.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
@@ -1548,6 +1549,7 @@ export const layerRoutes = Layer.unwrap(
         : roomThere(environment, ask);
     // Issue 1824: a person's tap on a refused guard command wakes its thread through this notify.
     const guardApprovals = yield* GuardApprovalsRoutes.makeLayer({
+      projectTitles: yield* makeProjectTitles,
       auth,
       threads,
       settings: yield* ServerSettingsService,

@@ -65,6 +65,7 @@ import * as PromptMirror from "./promptMirror.ts";
 import * as QueuedRunsAtReady from "./queuedRunsAtReady.ts";
 import * as RemoteTaskMachineLost from "./remoteTaskMachineLost.ts";
 import * as NeedsYouRoutes from "./needsYou/needsYouRoutes.ts";
+import * as WaitingFacts from "./waitingFacts.ts";
 import * as OwnerQuestionStore from "./ownerQuestionStore.ts";
 import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RoleQuestionRoutes from "./roleQuestionRoutes.ts";
@@ -298,6 +299,8 @@ export const layerRoutes = Layer.mergeAll(
   // GET /api/fork/needs-you-steps and POST .../done: steps only a person at this machine can take,
   // for the Waiting on you page; a signed-in session only.
   NeedsYouRoutes.layer,
+  // Since when things wait here and the daily check's flags, for that page (issue 3290).
+  WaitingFacts.layer,
   // GET /api/fork/role-questions and POST .../answer, .../dismiss: the answer card of a role
   // thread's kept questions (issue 808); a signed-in session only.
   RoleQuestionRoutes.layer.pipe(Layer.provide(OwnerQuestionStore.layer)),
