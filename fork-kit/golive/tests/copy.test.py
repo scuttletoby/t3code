@@ -2,7 +2,8 @@
 (tests/golive_fixture.py): the service manager is faked (stop kills a fake server, start spawns a new one), the T3
 home is a temp folder, hooks and the quiet command are stub scripts. Nothing here stops, starts or reads a real T3.
 python3 -I -B fork-kit/golive/tests/copy.test.py"""
-import errno, hashlib, io, itertools, json, os, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time
+import contextlib, errno, hashlib, io, itertools, json, os, shutil, signal, sqlite3, struct, subprocess, sys, tempfile
+import threading, time
 import unittest
 from unittest import mock
 
@@ -801,6 +802,8 @@ class PreCopy(CopyBase):
         self.assertEqual(self.steps(run)[:2], [('pre-copy', 'started'), ('pre-copy', 'done')])
         [cold] = [s['data'] for s in run['steps'] if s['step'] == 'cold-copy' and s['phase'] == 'done']
         self.assertEqual(cold['copiedAtStop'], 2)
+        [pre] = [s['data'] for s in run['steps'] if s['step'] == 'pre-copy' and s['phase'] == 'done']
+        self.assertEqual(set(pre['copied']['statev2.sqlite']), {'bytes', 'how', 'seconds', 'longestCallSeconds'})
 
     def test_at_the_stop_only_the_changed_chunks_of_a_pre_copied_file_are_written_into_it(self):
         # #2198: the stop's checkpoint always changes the database; its size must not decide how long T3 is down
@@ -823,6 +826,94 @@ class PreCopy(CopyBase):
         [cold] = [s['data'] for s in self.last_run()['steps'] if s['step'] == 'cold-copy' and s['phase'] == 'done']
         self.assertEqual(cold['bytesAtStop'], 4096 + 1000 + 100)
         self.assertEqual(os.stat(os.path.join(result['copy'], 'userdata/statev2.sqlite')).st_ino, inode[0])
+
+    @contextlib.contextmanager
+    def clone_calls(self, before_call=lambda n: None, held=contextlib.nullcontext()):
+        """Linux's two clone calls on any disk, by the kernel's rules for a range; held: what the kernel locks for the
+        whole of one call; before_call(n) runs before call n (from 0), outside it. Yields the list of ranges cloned."""
+        ranges = []
+
+        def ioctl(dst, request, arg):
+            src, at, length, to = (arg, 0, 0, 0) if request == 0x40049409 else struct.unpack('qQQQ', arg)
+            before_call(len(ranges))
+            with held:
+                size = os.fstat(src).st_size
+                length = length or size - at
+                if at >= size > 0 or at + length > size or (at + length < size and length % 4096):
+                    raise OSError(errno.EINVAL, 'test')
+                os.pwrite(dst, os.pread(src, length, at), to)
+                ranges.append((at, length))
+        with mock.patch.object(coldcopy.sys, 'platform', 'linux'), mock.patch.object(coldcopy.fcntl, 'ioctl', ioctl):
+            yield ranges
+
+    def assert_the_final_pass_ends_with(self, src, dst, got):
+        size, digest = got[:2]
+        self.assertEqual((size, digest), (os.path.getsize(dst), sha(dst)), 'the pre-copy answers for what it wrote')
+        coldcopy._patch_file(src, dst, None, 0o600, coldcopy._hash_blocks(dst)[1], coldcopy._sig(os.stat(dst)))
+        self.assertEqual(sha(dst), sha(src))
+
+    def test_a_reader_and_a_writer_of_the_live_file_get_in_while_it_is_cloned(self):
+        # #3459: btrfs before Linux 6.10 locks the file for the whole of one clone call; T3 waited up to 186 s
+        src, dst = self.m.write('live.bin', os.urandom((4 << 20) + 5)), self.m.path('live-copy.bin')
+        file_lock, stop, done = threading.Lock(), threading.Event(), {'read': 0, 'write': 0}
+
+        def use(kind):
+            with open(src, 'r+b', buffering=0) as f:
+                while not stop.is_set():
+                    with file_lock:
+                        os.pread(f.fileno(), 4096, 4096) if kind == 'read' else os.pwrite(f.fileno(), os.urandom(64), 9)
+                        done[kind] += 1
+                    time.sleep(0.0005)
+
+        def both_get_in(n):  # the lock is free here; give each its turn
+            until, was = time.monotonic() + 10, dict(done)
+            while n and any(done[k] == was[k] for k in done) and time.monotonic() < until:
+                time.sleep(0.0005)
+            during.append(dict(done))
+        during, users = [], [threading.Thread(target=use, args=(k,)) for k in done]
+        for t in users:
+            t.start()
+        try:
+            with self.clone_calls(both_get_in, file_lock):
+                got = coldcopy._precopy_file(src, dst)
+        finally:
+            stop.set()
+            for t in users:
+                t.join()
+        for kind in done:
+            self.assertGreater(during[-1][kind], during[0][kind], f'no {kind} got in between the first and last call')
+        self.assert_the_final_pass_ends_with(src, dst, got)
+
+    def test_a_live_file_of_any_size_or_one_that_changes_size_is_copied_to_its_end(self):
+        part, data = coldcopy.CLONE_RANGE, os.urandom(3 * coldcopy.CLONE_RANGE + 5)
+
+        def refuse(_n):
+            raise OSError(errno.EOPNOTSUPP, 'test')
+
+        def append(path, more):
+            with open(path, 'ab') as f:
+                f.write(more)
+
+        def at_second_call(do):
+            return lambda n: do() if n == 1 else None
+        src, dst = self.m.path('sized.bin'), self.m.path('sized-copy.bin')
+        cases = [(f'{n} bytes', n, None, None) for n in (0, 1, 4096, part, part + 5, 3 * part)]
+        cases += [('grows', 2 * part + 5, at_second_call(lambda: append(src, data[:part])), 4),
+                  ('shrinks', 3 * part, at_second_call(lambda: os.truncate(src, 100)), 1),
+                  ('shrinks to a block', 3 * part, at_second_call(lambda: os.truncate(src, part + 4096)), 1),
+                  ('no clone support', 2 * part + 5, refuse, 0),
+                  ('clone support ends half-way', 2 * part + 5, at_second_call(lambda: refuse(1)), 1)]
+        for name, size, before_call, ranges in cases:
+            with self.subTest(name):
+                self.m.write('sized.bin', data[:size])
+                if before_call is None:  # this disk's own clone call, or its plain copy
+                    got = coldcopy._precopy_file(src, dst)
+                else:
+                    with self.clone_calls(before_call) as cloned:
+                        got = coldcopy._precopy_file(src, dst)
+                    self.assertEqual(len(cloned), ranges)
+                self.assert_the_final_pass_ends_with(src, dst, got)
+                os.unlink(dst)
 
     def test_a_file_changed_less_than_two_seconds_before_the_pre_copy_is_copied_again_at_the_stop(self):
         # Its ctime may not move on a write in the same clock tick as the pre-copy's read: never trusted.
