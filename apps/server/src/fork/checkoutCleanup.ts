@@ -4,9 +4,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -14,25 +12,19 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ServerConfig from "../config.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../serverActivation.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { threadPullRequestKeyOf } from "../sourceControl/threadPullRequests.ts";
 import { isDelegatedTask, isEndedTask } from "./delegatedResults/delegatedResults.ts";
 
-const decodeCommand = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.NonEmptyArray(Schema.NonEmptyString)),
-);
-
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
-    const raw = (yield* HostProcess.Environment).T3_CHECKOUT_CLEANUP_COMMAND?.trim();
-    if (!raw) return;
     const path = yield* Path.Path;
-    const command = Option.getOrUndefined(decodeCommand(raw));
-    if (!command || !path.isAbsolute(command[0]) || command.some((word) => word.includes("\0"))) {
-      return yield* Effect.logWarning(
-        "T3_CHECKOUT_CLEANUP_COMMAND must be a JSON argument array starting with an absolute executable path",
-      );
-    }
-    const [program, ...prefix] = command;
+    const settings = yield* ServerSettingsService;
+    // Read for each batch, so a change needs no restart.
+    const readCommand = settings.getSettings.pipe(
+      Effect.map((current) => current.checkoutCleanupCommand),
+      Effect.orElseSucceed((): ReadonlyArray<string> => []),
+    );
     const { stateDir } = yield* ServerConfig.ServerConfig;
     const threads = yield* ThreadManagement.ThreadManagementService;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -125,6 +117,12 @@ export const layer = Layer.effectDiscard(
       const batch = [...pending];
       pending.clear();
       size = 0;
+      const [program, ...prefix] = yield* readCommand;
+      if (program === undefined) {
+        overflow = false;
+        warned = false;
+        return;
+      }
       if (overflow) {
         overflow = false;
         yield* Effect.logWarning(
@@ -132,6 +130,15 @@ export const layer = Layer.effectDiscard(
         );
       }
       if (!batch.length) return;
+      if (!path.isAbsolute(program)) {
+        if (!warned) {
+          yield* Effect.logWarning(
+            "checkout-cleanup not run: checkoutCleanupCommand must start with the full path of a program",
+          );
+        }
+        warned = true;
+        return;
+      }
       const child = ChildProcess.make(program, [...prefix, "event", ...batch], {
         cwd: stateDir,
         shell: false,

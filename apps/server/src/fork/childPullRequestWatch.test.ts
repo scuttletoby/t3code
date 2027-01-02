@@ -6,13 +6,13 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  DEFAULT_SERVER_SETTINGS,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   ThreadId,
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -377,13 +377,19 @@ it.effect("batches checkout events off the lifecycle stream and bounds a stuck c
   return Effect.gen(function* () {
     const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
     const { stateDir } = yield* ServerConfig.ServerConfig;
-    let subscriptions = 0;
-    const start = (env: NodeJS.ProcessEnv) =>
+    let command: ReadonlyArray<string> = [];
+    const start = () =>
       Layer.build(
         CheckoutCleanup.layer.pipe(
           Layer.provide(
             Layer.mergeAll(
               Path.layer,
+              Layer.mock(ServerSettingsService)({
+                getSettings: Effect.sync(() => ({
+                  ...DEFAULT_SERVER_SETTINGS,
+                  checkoutCleanupCommand: command,
+                })),
+              }),
               Layer.mock(ThreadManagement.ThreadManagementService)({
                 getThreadShell: () =>
                   Effect.succeed({
@@ -391,7 +397,6 @@ it.effect("batches checkout events off the lifecycle stream and bounds a stuck c
                   } as OrchestrationV2ThreadShell),
                 streamReactorEvents: (channel) => {
                   expect(channel).toBe("lifecycle");
-                  subscriptions++;
                   return Stream.fromQueue(events);
                 },
               }),
@@ -408,11 +413,9 @@ it.effect("batches checkout events off the lifecycle stream and bounds a stuck c
             ),
           ),
         ),
-      ).pipe(Effect.provideService(HostProcess.Environment, env));
+      );
 
-    yield* start({});
-    expect(subscriptions).toBe(0);
-    yield* start({ T3_CHECKOUT_CLEANUP_COMMAND: '["/bin/fixture","--dry-run"]' });
+    yield* start();
     const send = (type: OrchestrationV2DomainEvent["type"], payload: object) =>
       Queue.offer(events, { type, threadId: PARENT, payload } as OrchestrationV2DomainEvent);
     const pr = (state: "merged" | "closed" | "open") =>
@@ -428,6 +431,9 @@ it.effect("batches checkout events off the lifecycle stream and bounds a stuck c
         },
       });
     yield* send("thread.pull-request-link-updated", pr("open"));
+    yield* send("thread.archived", { worktreePath: "/trees/while-off" });
+    yield* TestClock.adjust("1 second");
+    command = ["/bin/fixture", "--dry-run"]; // set while the server runs
     yield* send("thread.settled", { worktreePath: "/trees/with spaces" });
     yield* send("thread.archived", { worktreePath: "/trees/with spaces" });
     yield* send("subagent.updated", delegatedTask());
@@ -467,6 +473,16 @@ it.effect("batches checkout events off the lifecycle stream and bounds a stuck c
     expect(calls[3]?.args).toEqual(["--dry-run", "event", `--thread=${PARENT}`]);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("checkout-cleanup");
+
+    command = []; // off again, then a program without its full path: nothing runs
+    yield* send("thread.archived", { worktreePath: "/trees/off-again" });
+    yield* TestClock.adjust("1 second");
+    command = ["fixture"];
+    yield* send("thread.archived", { worktreePath: "/trees/relative" });
+    yield* TestClock.adjust("1 second");
+    expect(calls).toHaveLength(4);
+    expect(warnings).toHaveLength(2);
+    expect(warnings[1]).toContain("full path");
   }).pipe(
     Effect.scoped,
     Effect.provide(
