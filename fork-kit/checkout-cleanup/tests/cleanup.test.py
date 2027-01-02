@@ -245,15 +245,15 @@ class Deletes(Case):
         self.commit(mine, 'only-here.txt')
         real, said = tool.run_git, []
 
-        def failing(cwd, *args, stdin=None):
-            done = real(cwd, *args, stdin=stdin)
+        def failing(cwd, *args, stdin=None, **options):
+            done = real(cwd, *args, stdin=stdin, **options)
             said.append(done.stderr)
             return subprocess.CompletedProcess(done.args, 1, done.stdout, done.stderr) if '--batch-all-objects' in args else done
         with mock.patch.object(tool, 'run_git', failing):
             self.kept(pushed, 'could not read', code=1)
 
-        def watched(cwd, *args, stdin=None):
-            done = real(cwd, *args, stdin=stdin)
+        def watched(cwd, *args, stdin=None, **options):
+            done = real(cwd, *args, stdin=stdin, **options)
             said.append(done.stderr)
             return done
         with mock.patch.object(tool, 'run_git', watched):
@@ -261,6 +261,47 @@ class Deletes(Case):
         self.assertEqual((code, os.path.exists(pushed), os.path.exists(mine)), (0, False, True), text)
         self.assertIn('unpushed commits', text)
         self.assertFalse([e for e in said if 'not allowed' in e or 'lazy fetch' in e], text)
+
+    def test_a_partial_clone_without_the_committed_content_is_judged_by_the_hash_of_its_files(self):
+        """The times in the index are not those of the files (a move to another disk) and the blobs are not there."""
+        seed = self.at('seed')
+        self.write(os.path.join(seed, '.gitattributes'), '* text=auto eol=lf\n')
+        self.commit(seed, 'b.txt')
+        self.git(seed, 'push', '-q', 'origin', 'HEAD:main')
+        self.git(self.hub, 'config', 'uploadpack.allowFilter', 'true')
+        main = self.at('home', 'main')
+        self.git(self.top, 'clone', '-q', '--no-checkout', '--filter=blob:none', self.url(), main)
+        trees = {}
+        for name in ('same', 'edited', 'gone', 'staged', 'new'):
+            path = trees[name] = os.path.join(self.root, name)
+            self.git(main, 'worktree', 'add', '-q', '--detach', '--no-checkout', path)
+            self.git(path, 'read-tree', 'HEAD')
+            for day in (9, 8):                  # the index learns the first copies, then the folder moves
+                for file in ('.gitignore', '.gitattributes', 'a.txt', 'b.txt'):
+                    shutil.copyfile(os.path.join(seed, file), os.path.join(path, file))
+                    os.utime(os.path.join(path, file), (self.now - day * DAY,) * 2)
+                if day == 9:
+                    tree = self.git(path, 'hash-object', '-t', 'tree', '/dev/null')
+                    with mock.patch.dict(os.environ, GIT_ATTR_SOURCE=tree):
+                        self.git(path, 'update-index', '--refresh')
+            self.thread(path, self.now - 3 * DAY)
+        self.write(os.path.join(trees['edited'], 'a.txt'), 'A.txt')
+        os.unlink(os.path.join(trees['gone'], 'a.txt'))
+        self.git(trees['staged'], 'update-index', '--force-remove', 'a.txt')    # git rm would fetch its blob
+        self.write(os.path.join(trees['new'], 'c.txt'), 'c')
+        index = self.git(trees['edited'], 'rev-parse', '--git-path', 'index')
+        with open(index, 'rb') as f:
+            before = f.read()
+        objects = self.git(main, 'count-objects', '-v')
+        for _ in range(2):                      # a second run says the same and is not red either
+            code, text = self.run_tool()
+            self.assertEqual((code, sorted(os.listdir(self.root))), (0, ['edited', 'gone', 'new', 'staged']), text)
+            self.assertIn(f'kept {trees["edited"]}: a file that is not as committed', text)
+            self.assertIn('lacks the committed one (a.txt)', text)
+            self.assertEqual(text.count('uncommitted or untracked changes'), 3, text)
+        with open(index, 'rb') as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(self.git(main, 'count-objects', '-v'), objects)
 
     def test_a_dry_run_names_it_and_changes_nothing(self):
         path = self.clone('owner')
@@ -1401,6 +1442,57 @@ class Stops(Case):
             if replay:
                 self.assertTrue(os.path.isfile(record), lines)
 
+    def test_what_others_do_in_the_root_during_the_scan_stops_no_checkout(self):
+        """#3438: a busy host saves files, adds and removes checkouts in the root all the time."""
+        follow = tool.Dependencies.follow
+        for stage in ('file', 'folder', 'removed', 'borrower', 'deep-borrower', 'inside'):
+            with self.subTest(stage):
+                self.root = self.at('home', 'busy-' + stage)
+                os.mkdir(self.root)
+                self.section.update(roots=[{'path': self.root}], stateDir=self.at('state-busy-' + stage))
+                path, other = self.clone(stage), self.clone('other', thread=False)
+                scans = []
+
+                def late(inventory, original):
+                    follow(inventory, original)
+                    scans.append(1)
+                    name = os.path.join(self.root, f'late-{len(scans)}')
+                    if stage == 'file':
+                        self.write(name, 'x')               # in every scan, also the one right before the rename
+                    elif stage == 'removed':
+                        shutil.rmtree(other, True)
+                    elif stage == 'inside' and len(scans) == 1:
+                        self.write(os.path.join(path, 'late.txt'), 'mine')
+                    elif len(scans) == 1:
+                        deep = os.path.join(name, 'deep') if stage == 'deep-borrower' else name
+                        self.git(self.top, 'clone', '-q', *([] if stage == 'folder' else ['--shared']),
+                                 self.url() if stage == 'folder' else path, deep)
+                with mock.patch.object(tool.Dependencies, 'follow', late):
+                    code, text = self.event(path=[path])
+                why = {'borrower': 'borrows its objects', 'deep-borrower': 'borrows its objects',
+                       'inside': 'uncommitted or untracked changes (1: late.txt'}.get(stage)
+                self.assertEqual((code, os.path.exists(path)), (0, why is not None), text)
+                self.assertIn(why or f'deleted {path}', text)
+
+    def test_two_runs_in_a_row_that_keep_most_checkouts_for_a_change_are_for_a_person(self):
+        path, other = self.clone(), self.clone('mine')
+        self.write(os.path.join(other, 'mine.txt'), 'mine')
+
+        def changes(inventory):
+            raise tool.Busy('changed while checking Git dependencies: x')
+        said = 'two runs in a row kept most checkouts (2 of 2 now)'
+        with mock.patch.object(tool.Dependencies, 'verify', changes):
+            self.assertEqual(self.run_tool(really=False)[0], 0)             # a dry run leaves no mark
+            code, text = self.run_tool()
+            self.assertEqual((code, said in text), (0, False), text)
+            self.assertIn('kept 2 (2 only because something changed during the check)', text)
+            self.assertEqual(self.event(path=[path])[0], 0)                 # an event is no run of all
+            self.kept(path, said, code=1)
+        self.assertEqual(self.run_tool()[0], 0)
+        self.assertEqual(os.listdir(self.root), ['mine'])
+        with mock.patch.object(tool.Dependencies, 'verify', changes):
+            self.assertEqual(self.run_tool()[0], 0)                         # a quiet run between: it counts anew
+
     def test_a_present_root_must_still_name_the_same_directory(self):
         for stage in ('judge', 'during', 'replay', 'replaced', 'missing', 'inaccessible', 'stable'):
             with self.subTest(stage):
@@ -2041,7 +2133,7 @@ class Stops(Case):
             self.stays(safe, 'borrows its objects or Git directory')
         elif stage == 'appears':
             with mock.patch.object(tool.Dependencies, 'follow', late):
-                self.stays(safe, 'changed while checking Git dependencies', code=1)
+                self.stays(safe, 'changed while checking Git dependencies')
             self.assertEqual(scans, 2)
         else:
             os.chmod(away, 0)

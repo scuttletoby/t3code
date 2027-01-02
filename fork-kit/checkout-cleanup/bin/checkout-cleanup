@@ -18,11 +18,13 @@ Anything it cannot read or tell is kept. A delete is written to a journal in sta
 `.checkout-cleanup-deleting-<name>` beside it, looks once more and removes it: a delete that stops half-way is never
 read as a checkout again, and the next run finishes it (or puts it back) from the journal.
 
-Exit 0 done; 1 something needs a person (a delete that failed, a half-deleted folder with no journal, an answer that
-could not be read); 2 refused, nothing deleted (bad settings, run as root; `check`: also a T3 database it cannot read).
+Exit 0 done, also when checkouts were kept for a reason the log names; 1 something needs a person (a delete that
+failed, a half-deleted folder with no journal, an answer that could not be read, two runs in a row that kept most
+checkouts because something changed during the check); 2 refused, nothing deleted (bad settings, run as root; `check`:
+also a T3 database it cannot read).
 """
 import argparse, collections, datetime, errno, fnmatch, glob, hashlib, json, os, re, shutil, socket, sqlite3, stat
-import subprocess, sys, time  # noqa: E401
+import subprocess, sys, tempfile, time  # noqa: E401
 
 sys.dont_write_bytecode = True
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -70,6 +72,10 @@ ENDED_V1_TURNS = ('completed', 'interrupted', 'error', 'failed', 'cancelled')
 
 class Keep(Exception):
     """Why a checkout stays."""
+
+
+class Busy(Keep):
+    """It stays because something it depends on changed during the check: no error, the next run looks again."""
 
 
 class Unreadable(Keep):
@@ -264,12 +270,12 @@ class Settings:
 
 
 # --- git ------------------------------------------------------------------------------------------------------------
-def run_git(cwd, *args, stdin=None, binary=False):
+def run_git(cwd, *args, stdin=None, binary=False, more=None):
     """Git with no optional lock, no prompt and no search above `cwd`; only ls-remote may reach another machine (a
-    partial clone never fetches what it lacks). `binary`: bytes in and out."""
+    partial clone never fetches what it lacks). `binary`: bytes in and out. `more`: GIT_ variables of this command."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     env.update(GIT_CEILING_DIRECTORIES=os.path.dirname(cwd), GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0',
-               GCM_INTERACTIVE='never', LC_ALL='C')
+               GCM_INTERACTIVE='never', LC_ALL='C', **(more or {}))
     options = ['--literal-pathspecs', '-c', 'core.fsmonitor=false', '-c', 'core.longpaths=true', '-c', 'core.quotePath=false',
                '-c', 'log.showRoot=true', '-c', 'log.showSignature=false']
     if args[0] != 'ls-remote':
@@ -286,8 +292,14 @@ def run_git(cwd, *args, stdin=None, binary=False):
 def git(cwd, *args, stdin=None):
     done = run_git(cwd, *args, stdin=stdin)
     if done.returncode:
-        raise Unreadable(f'git {args[0]}: {(done.stderr.strip().splitlines() or ["failed"])[0][:200]}')
+        raise Unreadable(f'git {args[0]}: {cause(done.stderr)}')
     return done.stdout
+
+
+def cause(stderr):
+    """The line of git's that says why it failed. Warnings may come first."""
+    lines = stderr.strip().splitlines() or ['failed']
+    return next((line for line in lines if line.startswith(('fatal: ', 'error: '))), lines[0])[:200]
 
 
 def elsewhere(url):
@@ -365,30 +377,105 @@ def pointer(path):
     return os.fsdecode(value)
 
 
-def stamp(st):
-    return None if st is None else (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+def stamp(st, exact=True):
+    """What tells a changed file or folder. Not `exact`: a folder is only its identity, because its times move with
+    every file somebody saves in it. What matters in a folder is watched by its own path."""
+    if st is None:
+        return None
+    if not exact and stat.S_ISDIR(st.st_mode):
+        return st.st_dev, st.st_ino, st.st_mode
+    return st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def folders_in(folder):
+    """The plain folders in it. One that another job removes meanwhile is none."""
+    found = []
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            try:
+                if entry.name != '.git' and entry.is_dir(follow_symlinks=False) \
+                        and not is_link(entry.stat(follow_symlinks=False)):
+                    found.append(entry.path)
+            except FileNotFoundError:
+                continue
+    return found
 
 
 class Dependencies:
     """One bounded inventory. Remember missing inputs too, including a not-yet-created alternates file."""
 
-    def __init__(self, cfg, original=None):
+    def __init__(self, cfg, original=None, children=None):
         self.cfg, self.original = cfg, original     # original: where a renamed candidate was
         cfg.verify_roots()
-        self.inputs = {}
+        self.inputs, self.exact = {}, set()
         self.users = collections.defaultdict(set)
         self.stores = []
+        self.children = {} if children is None else children    # {folder: (its stamp, the folders in it)}, for a run
+        self.listed = {}                        # {folder: (remaining depth, its stamp, the folders in it)}
+        self.seen = set()
 
-    def watch(self, path, read=optional):
+    def watch(self, path, read=optional, exact=False):
+        """`exact`: a folder whose own entries were read, where an entry more or less is a change."""
         st = read(path)
-        self.inputs.setdefault(path, stamp(st))
+        if exact:
+            self.exact.add(path)
+            self.inputs[path] = stamp(st)
+        self.inputs.setdefault(path, stamp(st, False))
         return st
 
+    def scan(self, todo):
+        """Every checkout in `todo` ({remaining depth: [folders]}) and below."""
+        while todo:
+            depth = max(todo)
+            for folder in todo.pop(depth):
+                if folder in self.seen:
+                    continue
+                self.seen.add(folder)
+                try:
+                    self.checkout(folder)
+                    if depth:
+                        todo[depth - 1].extend(self.list(folder, depth))
+                except FileNotFoundError:
+                    if any(folder == real for real, _, _ in self.cfg.roots):
+                        raise
+                    if optional(folder) is not None:
+                        raise Busy(f'changed while checking Git dependencies: {folder}') from None
+                    # Another job removed it. What it needed so far stays noted.
+
+    def list(self, folder, depth):
+        before = stamp(self.watch(folder, directory))
+        directory(folder)
+        cached = self.children.get(folder)
+        if not cached or cached[0] != before:
+            cached = self.children[folder] = before, folders_in(folder)
+        self.listed[folder] = depth, *cached
+        return cached[1]
+
+    def appeared(self):
+        """{remaining depth: [folders that came into a listed folder since]}."""
+        new = collections.defaultdict(list)
+        for folder, (depth, before, known) in list(self.listed.items()):
+            st = optional(folder)
+            if st is not None and stamp(st) != before:
+                new[depth - 1].extend(set(self.list(folder, depth)) - set(known))
+        return {depth: sorted(folders) for depth, folders in new.items() if folders}
+
     def verify(self):
-        for path, before in self.inputs.items():
-            if stamp(optional(path)) != before:
-                raise Unreadable(f'changed while checking Git dependencies: {path}')
-        self.cfg.verify_roots()
+        """Busy when an answer changed since it was read. Files saved beside the checkouts change none, a new folder is
+        looked at like the others, and something that is gone needs nothing (what it needed stays noted)."""
+        for _ in range(20):
+            for path, before in self.inputs.items():
+                st = optional(path)
+                if stamp(st, path in self.exact) != before and (st is not None or path in self.exact):
+                    raise Busy(f'changed while checking Git dependencies: {path}')
+            self.cfg.verify_roots()
+            new = self.appeared()
+            if not new:
+                return
+            self.seen.difference_update(*new.values())      # removed and made again
+            self.scan(collections.defaultdict(list, new))
+            self.follow(self.original)
+        raise Busy('new folders kept coming while checking Git dependencies')
 
     def folder(self, path, read=directory):
         self.watch(path, read)
@@ -595,12 +682,12 @@ def linked_worktrees(git_dir, planned, restoring, dependencies):
     """Even a missing worktree can have private history under its admin folder. Only a dry run can count an
     entry as gone before it is actually removed."""
     top = os.path.join(git_dir, 'worktrees')
-    if dependencies.watch(top) is None:
+    if dependencies.watch(top, exact=True) is None:
         return
     directory(top)
     for name in sorted(os.listdir(top)):
         admin = os.path.join(top, name)
-        dependencies.watch(admin, directory)
+        dependencies.watch(admin, directory, exact=True)
         back = os.path.join(admin, 'gitdir')
         dependencies.watch(back)
         target = os.path.join(admin, pointer(back))
@@ -748,7 +835,7 @@ def only_in_a_reflog(path, kind, git_dir, here, local, expected_logs):
     named = set()
     logs = reflogs(path, kind, git_dir)
     if hashlib.sha256(b''.join(logs)).hexdigest() != expected_logs:
-        raise Keep('a reflog changed during the check')
+        raise Busy('a reflog changed during the check')
     for log in logs:
         for line in filter(None, log.split(b'\n')):
             ids = REFLOG_LINE.fullmatch(line)
@@ -903,16 +990,61 @@ def origin(path, cfg):
             cfg.taken_off.get('/'.join(ends[-2:]), ()))
 
 
+def status(path):
+    """What git status says, NUL-separated. When the times or inodes of the files are not those in the index (the folder
+    was moved or copied), git compares each file again, and under `text=auto` or core.autocrlf it reads the committed
+    content for that. A partial clone may lack it and may not fetch it here. But a file whose own bytes hash to the
+    object name in the index is unchanged, whatever git lacks. So in a partial clone a private copy of the index first
+    learns which files those are, with every conversion off, and git status reads that copy."""
+    ask = ('status', '--porcelain', '-z', '--no-renames', '--untracked-files=normal', '--ignored=matching',
+           '--ignore-submodules=none')
+    partial = run_git(path, 'config', '--get-regexp',
+                      r'^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$')
+    if partial.returncode not in (0, 1):
+        raise Unreadable('git config: cannot tell whether it is a partial clone')
+    index = os.path.join(path, git(path, 'rev-parse', '--git-path', 'index')[:-1])
+    if partial.returncode or optional(index) is None:
+        return git(path, *ask)
+    with tempfile.TemporaryDirectory(prefix=f'{NAME}-') as folder:
+        copy = {'GIT_INDEX_FILE': os.path.join(folder, 'index')}
+        shutil.copy2(index, copy['GIT_INDEX_FILE'])     # with its time: git compares a file changed since then again
+        nothing = os.path.join(folder, 'attributes')
+        open(nothing, 'w').close()
+        tree = git(path, 'hash-object', '-t', 'tree', '--stdin').strip()        # the empty tree: no .gitattributes
+        # A git before 2.41 does not know GIT_ATTR_SOURCE: it converts, and fails as it would without the copy.
+        plain = {**copy, 'GIT_ATTR_SOURCE': tree, 'GIT_ATTR_NOSYSTEM': '1'}
+        off = ('-c', 'core.autocrlf=false', '-c', f'core.attributesFile={nothing}', '-c', 'core.splitIndex=false')
+        compared = run_git(path, *off, 'update-index', '-q', '--refresh', more=plain)
+        done = run_git(path, *ask, more=copy)
+        if done.returncode == 0:
+            return done.stdout
+        if compared.returncode in (0, 1):               # 1: some files differ
+            differ = run_git(path, *off, 'ls-files', '-m', '-z', more=plain)
+            name = differ.returncode == 0 and lacking(path, differ.stdout.split('\0'))
+            if name:
+                raise Keep(f'a file that is not as committed, and this partial clone lacks the committed one ({name})')
+        raise Unreadable(f'git status: {cause(done.stderr)}')
+
+
+def lacking(path, names):
+    """The first of these files that is there while the repository lacks the object the index names for it, or None."""
+    wanted = {name for name in names if name and os.path.lexists(os.path.join(path, name))}
+    here = wanted and set(git(path, 'cat-file', '--batch-all-objects', '--unordered',
+                              '--batch-check=%(objectname)').split())
+    for entry in git(path, 'ls-files', '-s', '-z').split('\0') if wanted else ():
+        about, _, name = entry.partition('\t')
+        if name in wanted and not about.startswith('160000 ') and about.split(' ')[1] not in here:
+            return name
+    return None
+
+
 def no_changes(path, cfg):
     """Keep for an uncommitted, untracked, hidden or precious ignored file. Returns the ignored entries that may go."""
     changed, ignored = [], []
-    fields = git(path, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignored=matching',
-                 '--ignore-submodules=none').split('\0')
+    fields = status(path).split('\0')
     while fields:
         field = fields.pop(0)
         if len(field) > 3:
-            if field[0] in 'RC':
-                fields.pop(0)
             (ignored if field[:2] == '!!' else changed).append(field[3:])
     if changed:
         raise Keep(f'uncommitted or untracked changes ({len(changed)}: {changed[0]}, ...)')
@@ -1263,6 +1395,11 @@ class Checkout:
         return (st.st_dev, st.st_ino) == self.parent
 
 
+def half_deleted(path):
+    """Where a delete moves the checkout first."""
+    return os.path.join(os.path.dirname(path), DELETING + os.path.basename(path))
+
+
 class Run:
     def __init__(self, settings, really, say, now=None):
         self.cfg, self.really, self.say, self.now = settings, really, say, now or time.time()
@@ -1363,33 +1500,12 @@ class Run:
         gitfiles or alternates. Recheck all inputs after following the transitive dependencies."""
         if self.cfg.inaccessible:
             raise Unreadable(self.cfg.inaccessible[0])
-        borrowed = Dependencies(self.cfg, original)
+        borrowed = Dependencies(self.cfg, original, self.children)
         # Visit once with the greatest remaining depth, including overlapping roots and their own Git metadata.
-        todo, seen = collections.defaultdict(list), set()
+        todo = collections.defaultdict(list)
         for root, depth, _ in self.cfg.roots:
             todo[depth].append(root)
-        while todo:
-            depth = max(todo)
-            for folder in todo.pop(depth):
-                if folder in seen:
-                    continue
-                seen.add(folder)
-                borrowed.checkout(folder)
-                if not depth:
-                    continue
-                before = stamp(borrowed.watch(folder, directory))
-                cached = self.children.get(folder)
-                if not cached or cached[0] != before:
-                    with os.scandir(folder) as entries:
-                        children = [
-                            e.path
-                            for e in entries
-                            if e.name != '.git'
-                            and e.is_dir(follow_symlinks=False)
-                            and not is_link(e.stat(follow_symlinks=False))
-                        ]
-                    self.children[folder] = before, children
-                todo[depth - 1].extend(self.children[folder][1])
+        borrowed.scan(todo)
         borrowed.follow(original)
         return borrowed
 
@@ -1398,7 +1514,7 @@ class Run:
         current = gone or path
         own = os.path.join(current, '.git') if kind == 'clone' else admin
         exclude = {(same(own), same(current))}
-        if isinstance(borrowed, Unreadable):
+        if isinstance(borrowed, Keep):
             raise borrowed
         fresh = borrowed is None
         if fresh:
@@ -1481,7 +1597,7 @@ class Run:
         puts it back. The journal is written before the rename, so a run that stops anywhere after it leaves what
         the next run needs to finish or undo the delete."""
         path = checkout.path
-        gone = os.path.join(os.path.dirname(path), DELETING + os.path.basename(path))
+        gone = half_deleted(path)
         if optional(gone) is not None:
             raise Keep(f'{gone} is in the way')
         self.guard(path, checkout.root, now=True)
@@ -1497,7 +1613,7 @@ class Run:
         try:
             self.dependencies(path, checkout.kind, checkout.git_dir)
             if checkout.kind == 'worktree' and shared_tips(path) != checkout.tips:
-                raise Keep('shared branches or tags changed during the check')
+                raise Busy('shared branches or tags changed during the check')
         except (Keep, OSError, ValueError):
             os.unlink(record)
             raise
@@ -1518,7 +1634,7 @@ class Run:
         process uses it. Returns the ignored entries that go with it."""
         gone = entry['gone']
         if git_state(gone, entry['kind'], entry['gitDir']) != tuple(entry['state']):
-            raise Keep('a commit or ref in it changed during the check')
+            raise Busy('a commit or ref in it changed during the check')
         ignored = no_changes(gone, self.cfg)
         now = Threads(self.cfg.databases)       # read again: a thread may have taken the folder since the first look
         now.ended(same(entry['path']), same(entry['root']))
@@ -1698,11 +1814,17 @@ class Run:
             self.kept, found = len(found) if pick is None else 0, []
         borrowed = None
         if found:
-            try:
-                borrowed = self.borrowers()
-                borrowed.verify()
-            except (OSError, ValueError, Unreadable) as ex:
-                borrowed = Unreadable(f'cannot check borrowers: {ex}')
+            for _ in range(3):                  # a change is looked at again: others work in the roots all the time
+                try:
+                    borrowed = self.borrowers()
+                    borrowed.verify()
+                    break
+                except Busy as ex:
+                    borrowed = Busy(f'cannot check borrowers: {ex}')
+                except (OSError, ValueError, Unreadable) as ex:
+                    borrowed = Unreadable(f'cannot check borrowers: {ex}')
+                    break
+        busy = 0
         for checkout in found:
             begun = False
             try:
@@ -1726,17 +1848,39 @@ class Run:
                     self.trouble.append(f'FAILED {checkout.path}: {ex}')
                     continue
                 self.say(f'kept {checkout.path}: {"could not read: " if isinstance(ex, Unreadable) else ""}{ex}')
-                if isinstance(ex, Unreadable):
+                busy += isinstance(ex, Busy)
+                # A delete that stopped after its rename left its journal: not kept on purpose.
+                if isinstance(ex, Unreadable) or begun and optional(self.record(half_deleted(checkout.path))) is not None:
                     self.unread.append(checkout.path)
+        if self.really and pick is None:
+            try:
+                self.mostly_busy(busy, len(found))
+            except OSError as ex:               # a full disk: what was judged and deleted still counts
+                self.trouble.append(f'could not note how many checkouts were kept for a change: {ex}')
         low = self.low_disks()
         for line in (*self.trouble, *low):
             self.say(line)
-        self.say(f'total: {"deleted" if self.really else "would delete"} {self.deleted}, kept {self.kept}')
+        self.say(f'total: {"deleted" if self.really else "would delete"} {self.deleted}, kept {self.kept}'
+                 + (f' ({busy} only because something changed during the check)' if busy else ''))
         if self.really:
             for event, lines in (('low-disk', low), ('needs-a-person', self.trouble)):
                 if lines:
                     self.send(event, lines)
         return 1 if self.trouble or self.unread else 0
+
+    def mostly_busy(self, busy, judged):
+        """One busy run is nothing. Two in a row that kept most checkouts for it are for a person: the disk fills."""
+        mark = os.path.join(self.cfg.state, 'mostly-busy')
+        before = optional(mark) is not None
+        if 2 * busy <= judged:
+            if before:
+                os.unlink(mark)
+            return
+        if before:
+            self.trouble.append(f'two runs in a row kept most checkouts ({busy} of {judged} now) only because something '
+                                'changed during the check')
+        os.makedirs(self.cfg.state, mode=0o700, exist_ok=True)
+        open(mark, 'w').close()
 
     def send(self, event, lines):
         """Through the machine file's alert channel; without one the log line is all."""
