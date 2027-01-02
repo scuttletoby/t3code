@@ -79,6 +79,8 @@ class Install(unittest.TestCase):
                     self.install('one', platform)
                     self.install('two', platform)
                     self.assertEqual(self.runs(), ['two', 'two'])
+                    python = (self.commands / 'slot-filler').read_text().splitlines()[0]
+                    self.assertEqual(python, f'#!{getattr(sys, "_base_executable", None) or sys.executable} -IB')
                     after = self.files()
                     self.assertEqual(after['.config/slot-filler/config.json'], before)
                     self.install('two', platform)

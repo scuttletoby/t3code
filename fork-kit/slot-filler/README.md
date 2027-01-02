@@ -1876,7 +1876,8 @@ its work from a linked Linux or macOS machine.
 
 - **The copy:** both tools and the `common/` they import, in `~/.local/share/fork-kit/slot-filler`, switched as one
   folder. The commands `~/.local/lib/slot-filler/slot-filler` and `.../catch-up-rebase` become links to it, so units and
-  other kits keep their paths. A copy an older installer left at those paths is replaced; its `~/.local/lib/common`
+  other kits keep their paths. Their first line names the Python that ran the installer; run them as commands on
+  macOS, where `/usr/bin/python3` is too old for them. A copy an older installer left at those paths is replaced; its `~/.local/lib/common`
   is no longer used.
 - **Your settings stay:** no install writes the config, also not to add a new key; a key that is missing has its
   default ([Config](#config)). The new copy first reads the config: a key it does not know is ignored, and with a
@@ -1888,7 +1889,7 @@ Install this filler before a config without `maxAgents`: an older filler reads a
 starts nothing. A linked machine without `maxAgents` also waits until this machine's T3 has the memory route.
 
 The units belong to the machine's private config: a user service running
-`/usr/bin/python3 -I -B %h/.local/lib/slot-filler/slot-filler run --if-due --config <config>` (`Type=oneshot`), a path unit that starts it
+`%h/.local/lib/slot-filler/slot-filler run --if-due --config <config>` (`Type=oneshot`), a path unit that starts it
 when the queue or backlog folder changes (`PathChanged=`, so a queued item runs it at once) and when a delegated
 child ends (`PathChanged=<T3 home>/userdata/agent-ended.json`: T3 writes that file beside its
 `server-runtime.json` each time one ends, so the freed slot fills at once), and a timer with

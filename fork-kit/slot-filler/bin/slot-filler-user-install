@@ -31,14 +31,23 @@ class Refused(Exception):
     pass
 
 
-def files():
-    """All of common/*.py: a list of the imports would miss the next one, and the filler then does not start."""
-    return {f'bin/{name}': os.path.join(KIT, 'bin', name) for name in TOOLS} | {
-        f'common/{os.path.basename(path)}': path for path in glob.glob(os.path.join(glob.escape(COMMON), '*.py'))}
+def stage(kit):
+    """The new copy beside the old one. All of common/*.py: a list of the imports would miss the next one, and the
+    filler then does not start. The tools' first line names the Python of this install: the /usr/bin/python3 of macOS is
+    too old for them."""
+    folder = kit.stage({f'common/{os.path.basename(path)}': path
+                        for path in glob.glob(os.path.join(glob.escape(COMMON), '*.py'))})
+    python = getattr(sys, '_base_executable', None) or sys.executable      # not a virtual environment's: that may go
+    for name in TOOLS:
+        with open(os.path.join(KIT, 'bin', name), 'rb') as f:
+            code = f.read().split(b'\n', 1)[1]
+        kit.stage({f'bin/{name}': f'#!{python} -IB\n'.encode() + code})      # -IB as one word: Linux passes one
+        os.chmod(os.path.join(folder, 'bin', name), 0o755)
+    return folder
 
 
 def check(folder, config, run):
-    """Each tool runs as units and other kits run it: by its own first line, which may name another Python than ours."""
+    """Each tool is run as a command, by its own first line, as other kits run it."""
     for name, args in TOOLS.items():
         argv = [os.path.join(folder, 'bin', name), '--config', config, *args]
         try:
@@ -64,7 +73,7 @@ def install(config, home, platform=sys.platform, run=subprocess.run):
                       '(fork-kit/slot-filler/README.md, Config), or name them with --config.')
     dest = os.path.join(home, *HOME_DIR)
     with user_kit.Install(dest) as kit:
-        check(kit.stage(files()), config, run)
+        check(stage(kit), config, run)
         kit.switch()
         for name in TOOLS:
             kit.link(os.path.join(dest, 'bin', name), os.path.join(home, *COMMANDS, name))
