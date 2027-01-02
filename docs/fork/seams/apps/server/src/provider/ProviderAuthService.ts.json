@@ -1,7 +1,7 @@
 {
-  "why": "#3229: The T3 of Free time signs in by code only, as nobody sits at its account (fork/freeTimePass.ts). One import; one argument goes through the fork's function.",
+  "why": "#3229: Free time signs in to Claude and Codex by a code on the person's device (fork/freeTimePass.ts).",
   "added": [
     "import * as FreeTimePass from \"../fork/freeTimePass.ts\"; // Fork",
-    "yield* FreeTimePass.signInMode(input.callbackMode), // Fork: Free time signs in by code"
+    "input = yield* FreeTimePass.signInByCode(input); // Fork"
   ]
 }

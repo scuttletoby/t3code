@@ -1,9 +1,9 @@
 {
-  "why": "#3229: The machine names come from fork/protectedSides.ts, which adds Free time by Work's word; without a protected project it hands on the catalog's own entries.",
+  "why": "#3229: A machine's name says Work or Free time on every device (fork/protectedSides.ts).",
   "added": [
-    "import { createNamedEntriesAtom } from \"../fork/protectedSides.ts\"; // Fork",
-    "const namedEntriesAtom = createNamedEntriesAtom(input); // Fork: \"Free time\" in the name",
-    "const entry = get(namedEntriesAtom).get(environmentId); // Fork",
-    "label: get(input.presentationAtom(environmentId))?.entry.target.label ?? entry.target.label, // Fork"
+    "import { createNamedCatalogAtom, shownName } from \"../fork/protectedSides.ts\"; // Fork",
+    "input = { ...input, catalogValueAtom: createNamedCatalogAtom(input) }; // Fork: \"Free time\" in the name",
+    "namedCatalogAtom: input.catalogValueAtom, // Fork",
+    "...shownName(get(input.presentationAtom(environmentId))), // Fork"
   ]
 }

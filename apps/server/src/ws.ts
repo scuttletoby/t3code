@@ -2700,6 +2700,7 @@ export const layerServerConfigWsRpc = (options: {
                     issues: event.issues,
                   },
                 })),
+                Stream.merge(sideUpdates), // Fork
               );
               const providerStatuses = Stream.zipLatestWith(
                 // Seed the changes-only stream so early source refreshes pair with current providers.
@@ -2815,7 +2816,7 @@ export const layerServerConfigWsRpc = (options: {
               };
               const updates = withLateConfigDiscovery(
                 initialConfig,
-                Stream.merge(liveUpdates, sideUpdates), // Fork
+                liveUpdates,
                 {
                   // The snapshot may hold stale editors or targets from an expired cache; deliver its refresh.
                   resolveAvailableEditors: () => externalLauncher.resolveSettledAvailableEditors(),

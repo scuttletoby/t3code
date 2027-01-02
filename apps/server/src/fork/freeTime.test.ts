@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  FREE_TIME_OF,
   PROTECTED_CHECK_VERSION,
   PROTECTED_RECORD_ORGANIZATION,
   type ProtectedHostKind,
@@ -50,7 +51,14 @@ import {
   keepOnce,
   makeControl,
 } from "./freeTimeKeeper.ts";
-import { FREE_TIME_OF, makeDesk, signInMode, startValueOf, workKeyOf } from "./freeTimePass.ts";
+import {
+  makeDesk,
+  noRootStep,
+  signInByCode,
+  startValueOf,
+  TAILSCALE_OPERATOR,
+  workKeyOf,
+} from "./freeTimePass.ts";
 import { answerAsk, inConfig } from "./freeTimeSide.ts";
 import { Ask, signOrder } from "./freeTimeTalk.ts";
 import { startRefusal } from "./protectedGate.ts";
@@ -495,10 +503,13 @@ describe("the T3 of Free time", () => {
 
   it.effect("signs in by code only; every other T3 as the device asks", () =>
     Effect.gen(function* () {
-      assert.strictEqual(yield* signInMode("server").pipe(asFreeTime), "client");
-      assert.strictEqual(yield* signInMode(undefined).pipe(asFreeTime), "client");
-      assert.strictEqual(yield* signInMode("server").pipe(asBefore), "server");
-      assert.isUndefined(yield* signInMode(undefined).pipe(asBefore));
+      const page = { callbackMode: "server" as const };
+      assert.deepStrictEqual(yield* signInByCode(page).pipe(asFreeTime), {
+        callbackMode: "client",
+      });
+      assert.deepStrictEqual(yield* signInByCode({}).pipe(asFreeTime), { callbackMode: "client" });
+      assert.strictEqual(yield* signInByCode(page).pipe(asBefore), page);
+      assert.deepStrictEqual(yield* signInByCode({}).pipe(asBefore), {});
     }),
   );
 
@@ -532,6 +543,18 @@ describe("the T3 of Free time", () => {
         yield* service.start(input, "device").pipe(asBefore);
       }
       assert.deepStrictEqual(modes, ["client", "server", "client", "server"]);
+    }),
+  );
+
+  it.effect("says who has to do a step as root, and names no command for it", () =>
+    Effect.gen(function* () {
+      const offers = Effect.fail({ _tag: "Offers", message: "Run `sudo t3`" }).pipe(
+        noRootStep("Offers", TAILSCALE_OPERATOR),
+        Effect.flip,
+      );
+      assert.match((yield* offers.pipe(asFreeTime)).message, /from your own T3/);
+      assert.notInclude((yield* offers.pipe(asFreeTime)).message, "sudo");
+      assert.strictEqual((yield* offers.pipe(asBefore))._tag, "Offers");
     }),
   );
 

@@ -1,0 +1,7 @@
+{
+  "why": "#3229: The browser's setup as root is refused in Free time, in plain words.",
+  "added": [
+    "import * as FreeTimePass from \"../fork/freeTimePass.ts\"; // Fork",
+    "yield* FreeTimePass.refuseRootStep(FreeTimePass.BROWSER_SETUP); // Fork"
+  ]
+}

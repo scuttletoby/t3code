@@ -267,6 +267,7 @@ export const makeWithRelease = Effect.fn("ProviderAuthService.makeWithRelease")(
       );
     }),
     start: Effect.fn("ProviderAuthService.start")(function* (input, ownerSessionId) {
+      input = yield* FreeTimePass.signInByCode(input); // Fork
       return yield* credentialChanges.withPermit(
         Effect.gen(function* () {
           const { auth, snapshot } = yield* getAuthInstance(input.instanceId, "start");
@@ -277,7 +278,7 @@ export const makeWithRelease = Effect.fn("ProviderAuthService.makeWithRelease")(
             stopSessions(input.instanceId, auth.credentialBinding),
             input.methodId,
             input.returnUrl,
-            yield* FreeTimePass.signInMode(input.callbackMode), // Fork: Free time signs in by code
+            input.callbackMode,
           );
           // Starting again while a sign-in runs rejoins the same flow.
           if (lastAttempts.get(input.instanceId)?.flowId !== state.flowId)

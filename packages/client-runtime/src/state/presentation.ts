@@ -10,6 +10,7 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
+import { createNamedCatalogAtom, shownName } from "../fork/protectedSides.ts"; // Fork
 import { AVAILABLE_CONNECTION_STATE, type SupervisorConnectionState } from "../connection/model.ts";
 import {
   connectionCatalogDisplayUrl,
@@ -21,7 +22,6 @@ import {
 } from "../connection/presentation.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import { hasRelayRoute } from "../connection/routes.ts";
-import { createNamedEntriesAtom } from "../fork/protectedSides.ts"; // Fork
 
 function mapsEqual<K, V>(left: ReadonlyMap<K, V>, right: ReadonlyMap<K, V>): boolean {
   if (left.size !== right.size) {
@@ -117,10 +117,10 @@ export function createEnvironmentPresentationAtoms<E>(input: {
   ) => Atom.Atom<AsyncResult.AsyncResult<SupervisorConnectionState, E>>;
   readonly serverConfigValueAtom: (environmentId: EnvironmentId) => Atom.Atom<ServerConfig | null>;
 }) {
-  const namedEntriesAtom = createNamedEntriesAtom(input); // Fork: "Free time" in the name
+  input = { ...input, catalogValueAtom: createNamedCatalogAtom(input) }; // Fork: "Free time" in the name
   const presentationAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
-      const entry = get(namedEntriesAtom).get(environmentId); // Fork
+      const entry = get(input.catalogValueAtom).entries.get(environmentId);
       if (entry === undefined) {
         return null;
       }
@@ -243,6 +243,7 @@ export function createEnvironmentPresentationAtoms<E>(input: {
   }).pipe(Atom.withLabel("environment-presentations-with-providers"));
 
   return {
+    namedCatalogAtom: input.catalogValueAtom, // Fork
     presentationAtom,
     connectionAtom,
     connectionPhaseAtom,
@@ -325,7 +326,8 @@ export function createEnvironmentSummaryAtoms(input: {
     const next = orderedCatalogEntries(get(input.catalogValueAtom).entries).map(
       ([environmentId, entry]) => ({
         environmentId,
-        label: get(input.presentationAtom(environmentId))?.entry.target.label ?? entry.target.label, // Fork
+        label: entry.target.label,
+        ...shownName(get(input.presentationAtom(environmentId))), // Fork
       }),
     );
     const previous = Option.getOrNull(

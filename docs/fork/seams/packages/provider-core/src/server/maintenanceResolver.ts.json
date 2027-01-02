@@ -1,0 +1,7 @@
+{
+  "why": "#3229: Free time does not offer an update through MacPorts, which needs root.",
+  "added": [
+    "import { FREE_TIME_OF } from \"@t3tools/contracts\"; // Fork",
+    "if (macPortsName !== null && (yield* HostProcess.Environment)[FREE_TIME_OF]) return manual; // Fork"
+  ]
+}

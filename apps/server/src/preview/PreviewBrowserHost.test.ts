@@ -1,5 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
+import { FREE_TIME_OF } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -82,6 +84,23 @@ describe("diagnoseLaunchFailure", () => {
       });
       expect(error).toBeInstanceOf(PreviewBrowserHost.PreviewBrowserSandboxError);
       expect(error?.message).toContain("Run `sudo t3 browser setup` on the host");
+    }),
+  );
+
+  it.effect("sends the person to their own T3 in Free time, with no command for root", () =>
+    Effect.gen(function* () {
+      for (const failure of [
+        { output: PreviewBrowserHost.NO_SANDBOX_SIGNATURE, ldd: "" },
+        { output: "", ldd: "\tlibnss3.so => not found\n" },
+      ]) {
+        const { error } = yield* diagnose({ platform: "linux", ...failure }).pipe(
+          Effect.provide(
+            ConfigProvider.layer(ConfigProvider.fromUnknown({ [FREE_TIME_OF]: "key" })),
+          ),
+        );
+        expect(error?.message).toContain("from your own T3");
+        expect(error?.message).not.toContain("sudo");
+      }
     }),
   );
 

@@ -6,6 +6,7 @@
  */
 import * as NodeCrypto from "node:crypto";
 
+import { FREE_TIME_OF } from "@t3tools/contracts";
 import { hostKeyThumbprint } from "@t3tools/shared/hostRequest";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
@@ -18,9 +19,6 @@ export const PASS_MINUTES = 15;
 const PASS_MS = PASS_MINUTES * 60_000;
 /** A clock is set right by a little all the time; more than this backwards and its time means nothing. */
 const CLOCK_SLACK_MS = 5_000;
-
-/** Work's public key in the one start of Free time, which only an administrator can change. */
-export const FREE_TIME_OF = "T3CODE_FREE_TIME_OF";
 
 const PEM = /-----(?:BEGIN|END) PUBLIC KEY-----|\s/gu;
 
@@ -49,12 +47,18 @@ export const freeTimeOf = Config.option(Config.String(FREE_TIME_OF)).pipe(
   Effect.orElseSucceed(() => Option.none<string>()),
 );
 
+export const isFreeTime = Effect.map(freeTimeOf, Option.isSome);
+
 /**
  * Nobody sits at Free time's account, and a sign-in page that answers to `localhost` answers to
  * whoever listens there. So its sign-ins are always by a code on the person's own device.
  */
-export const signInMode = <Mode extends "server" | "client">(asked: Mode | undefined) =>
-  Effect.map(freeTimeOf, (work) => (Option.isSome(work) ? ("client" as const) : asked));
+export const signInByCode = <
+  Input extends { readonly callbackMode?: "server" | "client" | undefined },
+>(
+  input: Input,
+): Effect.Effect<Input> =>
+  Effect.map(isFreeTime, (free) => (free ? { ...input, callbackMode: "client" } : input));
 
 const NO_OWN_START =
   "This is Free time: Work starts it after a good test, so it has no background service of its own.";
@@ -71,9 +75,33 @@ export class FreeTimeHasNoServiceError extends Schema.TaggedError<FreeTimeHasNoS
 
 /** In front of everything that sets up a background service. */
 export const refuseOwnStart = <E>(refusal: (message: string) => E) =>
-  Effect.flatMap(freeTimeOf, (work) =>
-    Option.isSome(work) ? Effect.fail(refusal(NO_OWN_START)) : Effect.void,
-  );
+  Effect.flatMap(isFreeTime, (free) => (free ? Effect.fail(refusal(NO_OWN_START)) : Effect.void));
+
+/** In place of each offer of a command for root: the agents of Free time could have changed it. */
+export class FreeTimeRootStepError extends Schema.TaggedError<FreeTimeRootStepError>()(
+  "FreeTimeRootStepError",
+  { needs: Schema.String },
+) {
+  override get message() {
+    return `${this.needs} needs a step as administrator, and this is Free time, which never asks for one. Do it from your own T3 on this computer (Work).`;
+  }
+  override get [CliError.userMessage]() {
+    return this.message;
+  }
+}
+export const BROWSER_SETUP = new FreeTimeRootStepError({ needs: "T3's browser" });
+export const TAILSCALE_OPERATOR = new FreeTimeRootStepError({ needs: "Tailscale Serve" });
+
+export const refuseRootStep = (refusal: FreeTimeRootStepError) =>
+  Effect.flatMap(isFreeTime, (free) => (free ? Effect.fail(refusal) : Effect.void));
+
+/** The failure with the tag `offers` names such a command: in Free time `refusal` comes instead. */
+export const noRootStep =
+  (offers: string, refusal: FreeTimeRootStepError) =>
+  <A, E extends { readonly _tag: string }, R>(self: Effect.Effect<A, E, R>) =>
+    Effect.tapError(self, (error) =>
+      error._tag === offers ? refuseRootStep(refusal) : Effect.void,
+    );
 
 const WAITING =
   "Free time starts nothing yet: Work on this computer first has to test that your protected projects are closed. If this stays, open Work and look there.";

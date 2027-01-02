@@ -424,6 +424,7 @@ const serviceProtectCommand = Command.make("protect", {
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
+      yield* refuseOwnStart((message) => new FreeTimeHasNoServiceError({ message })); // Fork
       const unsupported = "Service protection needs Linux with systemd.";
       if ((yield* HostProcess.Platform) !== "linux") return yield* Console.log(unsupported);
       // Before resolving config, which creates T3 directories that root would then own.

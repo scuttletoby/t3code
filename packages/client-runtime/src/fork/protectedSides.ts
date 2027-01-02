@@ -9,6 +9,7 @@ import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
+import type { EnvironmentCatalogState } from "../state/connections.ts";
 
 interface Machine {
   readonly label: string;
@@ -63,11 +64,9 @@ const named = (entry: ConnectionCatalogEntry, label: string): ConnectionCatalogE
   ) as ConnectionCatalogEntry["target"],
 });
 
-/** The connections by the names a person reads: the catalog's own map while no name differs. */
-export const createNamedEntriesAtom = (input: {
-  readonly catalogValueAtom: Atom.Atom<{
-    readonly entries: ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>;
-  }>;
+/** The catalog with the names a person reads: the same one while no name differs. */
+export const createNamedCatalogAtom = (input: {
+  readonly catalogValueAtom: Atom.Atom<EnvironmentCatalogState>;
   readonly serverConfigValueAtom: (environmentId: EnvironmentId) => Atom.Atom<ServerConfig | null>;
 }) => {
   // One per machine, so that a push of its providers ends here.
@@ -79,7 +78,8 @@ export const createNamedEntriesAtom = (input: {
     }),
   );
   return Atom.make((get) => {
-    const { entries } = get(input.catalogValueAtom);
+    const catalog = get(input.catalogValueAtom);
+    const { entries } = catalog;
     const names = sideNames(
       new Map(
         [...entries].map(([id, entry]) => [
@@ -88,12 +88,21 @@ export const createNamedEntriesAtom = (input: {
         ]),
       ),
     );
-    if (names.size === 0) return entries;
-    return new Map(
-      [...entries].map(([id, entry]) => {
-        const name = names.get(id);
-        return [id, name === undefined ? entry : named(entry, name)];
-      }),
-    );
-  }).pipe(Atom.withLabel("environment-entries-with-side"));
+    if (names.size === 0) return catalog;
+    return {
+      ...catalog,
+      entries: new Map(
+        [...entries].map(([id, entry]) => {
+          const name = names.get(id);
+          return [id, name === undefined ? entry : named(entry, name)];
+        }),
+      ),
+    };
+  }).pipe(Atom.withLabel("environment-catalog-with-sides"));
 };
+
+/** The name in a presentation, over the machine's own. */
+export const shownName = (
+  presentation: { readonly entry: ConnectionCatalogEntry } | null,
+): { readonly label?: string } =>
+  presentation === null ? {} : { label: presentation.entry.target.label };

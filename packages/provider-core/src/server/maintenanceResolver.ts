@@ -13,6 +13,7 @@ import {
   type ServerProvider,
   type ServerProviderVersionAdvisory,
 } from "@t3tools/contracts";
+import { FREE_TIME_OF } from "@t3tools/contracts"; // Fork
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
 import { compareSemverVersions, satisfiesSemverRange } from "@t3tools/shared/semver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -984,6 +985,7 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
     return manual;
   }
   const macPortsName = yield* resolveMacPortsOwner(context);
+  if (macPortsName !== null && (yield* HostProcess.Environment)[FREE_TIME_OF]) return manual; // Fork
   if (macPortsName !== null) {
     return makeManualOnlyProviderMaintenanceCapabilities({
       provider: definition.provider,

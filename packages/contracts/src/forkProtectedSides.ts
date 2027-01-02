@@ -6,6 +6,9 @@ import * as Schema from "effect/Schema";
 
 import { EnvironmentId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
+/** Set in the one start of Free time, and so in all it starts: the public key of its Work. */
+export const FREE_TIME_OF = "T3CODE_FREE_TIME_OF";
+
 /** One T3: its environment, and the thumbprint of the key it proved to have. */
 export const FreeTimeEntry = Schema.Struct({
   environmentId: EnvironmentId,

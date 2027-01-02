@@ -1,3 +1,4 @@
+import { FREE_TIME_OF } from "@t3tools/contracts"; // Fork
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
@@ -58,6 +59,7 @@ export const makeFxMaintenance = (
       });
     }
     const macPortsName = yield* resolveMacPortsOwner(context);
+    if (macPortsName !== null && (yield* HostProcess.Environment)[FREE_TIME_OF]) return manualOnly; // Fork
     if (macPortsName !== null) {
       return makeManualOnlyProviderMaintenanceCapabilities({
         ...input,

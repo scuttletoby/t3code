@@ -8,6 +8,7 @@
     "alwaysOn: bootFlag,",
     "...(flags.alwaysOn ? { alwaysOn: true } : {}),",
     "import { FreeTimeHasNoServiceError, refuseOwnStart } from \"../fork/freeTimePass.ts\"; // Fork",
+    "yield* refuseOwnStart((message) => new FreeTimeHasNoServiceError({ message })); // Fork",
     "yield* refuseOwnStart((message) => new FreeTimeHasNoServiceError({ message })); // Fork"
   ]
 }

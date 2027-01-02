@@ -28,9 +28,9 @@
     "deferOpenDiscovery: false,",
     "omitKeybindings,",
     "catalogsPerCwd: yield* currentCatalogsPerCwd,",
+    "Stream.merge(sideUpdates), // Fork",
     "catalogDigests,",
-    "}),",
     ");",
-    "Stream.merge(liveUpdates, sideUpdates), // Fork"
+    "}),"
   ]
 }

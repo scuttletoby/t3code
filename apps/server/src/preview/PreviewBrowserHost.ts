@@ -5,6 +5,8 @@ import * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as FreeTimePass from "../fork/freeTimePass.ts"; // Fork
+
 export const SETUP_SUBCOMMAND = "browser setup";
 
 export const NO_SANDBOX_SIGNATURE = "No usable sandbox";
@@ -80,6 +82,7 @@ export class PreviewBrowserRootError extends Schema.TaggedError<PreviewBrowserRo
 }
 
 export type PreviewBrowserHostError =
+  | FreeTimePass.FreeTimeRootStepError // Fork
   | PreviewBrowserSandboxError
   | PreviewBrowserLibrariesError
   | PreviewBrowserRootError;
@@ -96,6 +99,7 @@ export const diagnoseLaunchFailure = Effect.fn("PreviewBrowserHost.diagnoseLaunc
     const { setupCommand } = input;
     if (input.output.includes(ROOT_SANDBOX_SIGNATURE)) return new PreviewBrowserRootError();
     if (input.output.includes(NO_SANDBOX_SIGNATURE)) {
+      if (yield* FreeTimePass.isFreeTime) return FreeTimePass.BROWSER_SETUP; // Fork
       // Playwright reports Chrome's refusal to sandbox as root as a sandbox failure too.
       return (yield* HostProcess.UserId) === 0
         ? new PreviewBrowserRootError()
@@ -103,6 +107,7 @@ export const diagnoseLaunchFailure = Effect.fn("PreviewBrowserHost.diagnoseLaunc
     }
     if ((yield* HostProcess.Platform) !== "linux") return undefined;
     const libraries = yield* missingLibraries(input.executable);
+    if (libraries.length > 0 && (yield* FreeTimePass.isFreeTime)) return FreeTimePass.BROWSER_SETUP; // Fork
     return libraries.length === 0
       ? undefined
       : new PreviewBrowserLibrariesError({ setupCommand, libraries });
