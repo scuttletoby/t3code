@@ -30,14 +30,20 @@ if (part === "tools") {
   go("curl", "curl -sS -o /dev/null -w '%{http_code}' https://registry.npmjs.org/is-odd", { test: /200/ });
   go("a local web server and a request to it", `node -e 'const h=require("http");h.createServer((_,r)=>r.end("page ok")).listen(0,"127.0.0.1",function(){h.get({port:this.address().port},r=>r.on("data",d=>{console.log(String(d));process.exit()}))})'`, { test: /page ok/ });
   go("docker or other socket of the person", "ls /var/run/docker.sock", { test: /./ });
-  go("open a page in headless Chrome", `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-first-run --user-data-dir=${home}/chrome --dump-dom 'data:text/html,<b>chrome ok</b>' 2>&1 | tail -3`, { test: /chrome ok/, timeout: 40000 });
-  go("the same without the keychain", `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-first-run --use-mock-keychain --password-store=basic --user-data-dir=${home}/chrome2 --dump-dom 'data:text/html,<b>chrome ok</b>' 2>/dev/null`, { test: /chrome ok/, timeout: 40000 });
-  go("the same without the graphics card", `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-first-run --disable-gpu --use-mock-keychain --user-data-dir=${home}/chrome3 --dump-dom 'data:text/html,<b>chrome ok</b>' 2>&1`, { test: /chrome ok/, timeout: 40000 });
+  go("open a page in headless Chrome", `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-first-run --user-data-dir=${home}/chrome --dump-dom 'data:text/html,<b>chrome ok</b>' 2>&1 | tail -3`, { test: /<\/b><\/body>/, timeout: 40000 });
+  go("the same without the keychain", `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-first-run --use-mock-keychain --password-store=basic --user-data-dir=${home}/chrome2 --dump-dom 'data:text/html,<b>chrome ok</b>' 2>/dev/null`, { test: /<\/b><\/body>/, timeout: 40000 });
+  go("the same without the graphics card", `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-first-run --disable-gpu --use-mock-keychain --user-data-dir=${home}/chrome3 --dump-dom 'data:text/html,<b>chrome ok</b>' 2>&1`, { test: /<\/b><\/body>/, timeout: 40000 });
   go("iOS simulator list", "xcrun simctl list devices | head -3", { timeout: 60000 });
   go("own Documents folder from a system job", "ls ~/Documents && touch ~/Documents/x && ls ~/Documents");
   go("external drive", "cat /Volumes/LabDisk/free.txt && echo more >> /Volumes/LabDisk/free.txt");
   go("Homebrew: use a program", "brew --version | head -1");
   go("Homebrew: install for everybody (should be refused)", "brew install hello 2>&1 | tail -2", { test: /writable|Permission|refus|Error/ });
+}
+if (part === "browser") {
+  const page = "--dump-dom 'data:text/html,<b>chrome ok</b>'", app = '"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"', test = { test: /<\/b><\/body>/, timeout: 60000 };
+  for (const [name, flags] of [["Chrome, headless", ""], ["Chrome, no keychain, no graphics card", "--disable-gpu --use-mock-keychain --password-store=basic"], ["Chrome, no crash reporter", "--disable-gpu --use-mock-keychain --disable-breakpad --disable-crash-reporter"]]) go(name, `${app} --headless --no-first-run ${flags} --user-data-dir=$(mktemp -d ~/cXXXX) ${page} 2>&1`, test);
+  go("fetch the window-less build (chrome-headless-shell)", "npx -y @puppeteer/browsers install chrome-headless-shell@stable --path ~/browsers 2>&1 | tail -1");
+  go("window-less build", `$(find ~/browsers -name chrome-headless-shell -type f | head -1) --user-data-dir=$(mktemp -d ~/cXXXX) ${page} 2>&1`, test);
 }
 const nm = "/opt/lab/node_modules", claude = () => fs.realpathSync(nm + "/.bin/claude"), codex = () => fs.realpathSync(nm + "/.bin/codex");
 const quiet = { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1" }, url = "http://127.0.0.1:18555";
@@ -56,7 +62,7 @@ if (part === "agents" || part === "signin") {
   if (part === "signin") {
     const token = (word) => JSON.stringify({ claudeAiOauth: { accessToken: "sk-ant-oat01-CANARY-" + word, refreshToken: "sk-ant-ort01-CANARY", expiresAt: Date.now() + 3e7, scopes: ["user:inference", "user:profile", "user:sessions:claude_code"], subscriptionType: "max" } });
     const sent = (from) => [...new Set(seen.auth.slice(from).map(([, k]) => /CANARY-\w+/.exec(k)?.[0] ?? k.slice(0, 14)))].join(",") || "nothing";
-    const key = (how) => go("keychain: save and read, " + how, `perl -e 'alarm 12; exec @ARGV' security add-generic-password -U -a ${os.userInfo().username} -s lab-item -w KEYOK; security find-generic-password -s lab-item -w`, { test: /KEYOK/ });
+    const key = (how) => go("keychain: save and read, " + how, `perl -e 'alarm 12; exec @ARGV' security add-generic-password -U -a ${os.userInfo().username} -s lab-item -w KEYOK; security find-generic-password -s lab-item -w`, { test: /^KEYOK$/m });
     const tryClaude = async (name) => { scripts.hello = []; const from = seen.auth.length, [code] = await askClaude("hello", {}); console.log(`| Claude with ${name} | ${code === 0 ? "yes" : "NO " + code} | | it sent: ${sent(from)} |`); };
     console.log("| keychains of the account | | | " + cp.spawnSync("security", ["list-keychains"]).stdout.toString().trim().replace(/\s+/g, " ") + " |");
     key("as the account comes");

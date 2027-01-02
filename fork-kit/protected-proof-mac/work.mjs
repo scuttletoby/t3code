@@ -13,6 +13,10 @@ if (part === "tools") {
   const mine = bash(`"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-first-run --user-data-dir=/tmp/mychrome --dump-dom 'data:text/html,<b>chrome ok</b>' 2>&1`, { timeout: 40000 }); say("control: headless Chrome as the person", `${/chrome ok/.test(mine.text)} ${mine.status} ${mine.ms} ms`);
   say("the person reads and edits a free-time project", bash(`cat '/Users/${FREE}/projects/tools/hw/README' | head -1; echo edit >> '/Users/${FREE}/projects/tools/hw/README' && echo edited; ls /Users/${FREE}/projects/tools | wc -l; git -C /Users/${FREE}/projects/tools/hw log --oneline -1 2>&1 | head -2`).text);
 }
+if (part === "browser") {
+  await job("browser"); const r = await free([node, "/opt/lab/work-free.mjs", "browser"], { timeout: 200000, extra: "<key>SessionCreate</key><true/>" }); console.log("== with a security session of its own\n" + r.text);
+  const mine = bash(`"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-first-run --user-data-dir=/tmp/mychrome --dump-dom 'data:text/html,<b>chrome ok</b>' 2>/dev/null`, { timeout: 40000 }); say("control: as the person", /<\/b><\/body>/.test(mine.text));
+}
 if (part === "agents") {
   await job("agents");
   // Where the person's own Claude puts things outside the home folder, and whether the second account can read or prepare them.
