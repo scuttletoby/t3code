@@ -55,6 +55,7 @@ import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
 import * as NoticeDigestShadow from "./noticeDigest/noticeDigestShadow.ts";
 import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
+import * as ProtectedAccountCheck from "./protectedAccountCheck.ts";
 import * as PullRequestHold from "./pullRequestHold.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
@@ -219,7 +220,8 @@ export const handoffThreadsSkipIdleCompaction = Layer.merge(
  * provider switch plan built there reads the switch check (fork/mcpProfileSwitchCheck.ts) too.
  */
 export const mcpProfileTurnCheck = Layer.merge(
-  McpProfileTurnCheck.layer,
+  // Nearest upstream's registry: a protected project's sessions, on its picked account only.
+  McpProfileTurnCheck.layer.pipe(Layer.provide(ProtectedAccountCheck.layer)),
   McpProfileSwitchCheckLayer.layer,
 );
 

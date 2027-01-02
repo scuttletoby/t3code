@@ -1,0 +1,8 @@
+{
+  "why": "buildEntry is the one place an account starts. While a protected project is recorded, an account nobody picked for one is listed as unavailable, with the reason (fork/protectedAccount.ts).",
+  "added": [
+    "import { blockedInstance } from \"../fork/protectedAccount.ts\"; // Fork",
+    "const notPicked = yield* blockedInstance(instanceId, entry); // Fork",
+    "if (notPicked !== undefined) return notPicked;"
+  ]
+}
