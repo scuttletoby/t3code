@@ -41,9 +41,11 @@ public static class Lab {
   public static int Save(string root, string file) { int n = 0; using (var w = new StreamWriter(file)) foreach (var p in All(root)) {
       FileSystemSecurity s = Directory.Exists(p) ? (FileSystemSecurity)new DirectorySecurity(p, AccessControlSections.Access) : new FileSecurity(p, AccessControlSections.Access);
       w.WriteLine(p.Substring(root.Length) + "\t" + s.GetSecurityDescriptorSddlForm(AccessControlSections.Access)); n++; } return n; }
+  // Windows drops the mark "inherited from above" unless it is asked for in the same call.
+  public static ControlFlags Keep(ControlFlags f) { return (f & ControlFlags.DiscretionaryAclAutoInherited) != 0 ? f | ControlFlags.DiscretionaryAclAutoInheritRequired : f; }
   public static string Restore(string root, string file) { int ok = 0, gone = 0, bad = 0; foreach (var l in File.ReadLines(file)) {
       var i = l.LastIndexOf('\t'); var p = root + l.Substring(0, i); if (!File.Exists(p) && !Directory.Exists(p)) { gone++; continue; }
-      var d = new RawSecurityDescriptor(l.Substring(i + 1)); var b = new byte[d.BinaryLength]; d.GetBinaryForm(b, 0);
+      var d = new RawSecurityDescriptor(l.Substring(i + 1)); d.SetFlags(Keep(d.ControlFlags)); var b = new byte[d.BinaryLength]; d.GetBinaryForm(b, 0);
       // Protected or not is said in the call itself: 0x20000000 takes rights from above, 0x80000000 does not.
       int info = 4 | ((d.ControlFlags & ControlFlags.DiscretionaryAclProtected) != 0 ? unchecked((int)0x80000000) : 0x20000000);
       if (SetFileSecurityW(p, info, b)) ok++; else bad++; } return "restored " + ok + " gone " + gone + " failed " + bad; }
@@ -102,6 +104,8 @@ Set-Content 'C:\ProgramData\T3Protect\stopped.txt' "left=`$(`$mine.Count) rounds
     $save = Join-Path $Keep "before.txt"
     if (-not (Test-Path $save)) { [void][Lab]::Save($Folder, "$save.part"); Move-Item "$save.part" $save }
     icacls $Folder /inheritance:r /grant:r "*${Me}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /deny "*$(FreeSid):(OI)(CI)F" /Q | Out-Null
+    # Files and folders with rights of their own stay open otherwise (also the ones Windows made without the "inherited" mark).
+    icacls "$Folder\*" /reset /T /C /L /Q | Out-Null
   }
   "parents" {
     # The folders above: the free-time account may not rename or delete them, so nobody can put another folder in this place.
@@ -116,12 +120,13 @@ Set-Content 'C:\ProgramData\T3Protect\stopped.txt' "left=`$(`$mine.Count) rounds
     foreach ($d in $all | Select-Object -Unique) {
       $acl = Get-Acl $d; $raw = New-Object Security.AccessControl.RawSecurityDescriptor $acl.Sddl
       $raw.DiscretionaryAcl.InsertAce(0, (New-Object Security.AccessControl.CommonAce "None", "AccessDenied", 1, (New-Object Security.Principal.SecurityIdentifier $sid), $false, $null))
-      $b = New-Object byte[] $raw.BinaryLength; $raw.GetBinaryForm($b, 0); "$d $([Lab2.Sd]::SetFileSecurityW($d, 4, $b))"
+      $raw.SetFlags([Lab]::Keep($raw.ControlFlags)); $b = New-Object byte[] $raw.BinaryLength; $raw.GetBinaryForm($b, 0); "$d $([Lab2.Sd]::SetFileSecurityW($d, 4, $b))"
     }
   }
   "right" { [Lab]::Right($Folder, "SeBatchLogonRight", $true) }
   "scan" { @([Lab]::Scan($Folder, @($Me, "S-1-5-18", "S-1-5-32-544"))) | ForEach-Object { $_ } }
-  "repair" { foreach ($x in [Lab]::Scan($Folder, @($Me, "S-1-5-18", "S-1-5-32-544"))) { if ($x.StartsWith("open ")) { icacls $x.Substring(5) /reset /Q | Out-Null } } }
+  "repair" { foreach ($x in [Lab]::Scan($Folder, @($Me, "S-1-5-18", "S-1-5-32-544"))) { if ($x.StartsWith("open ")) { $f = $x.Substring(5); icacls $f /reset /Q 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0 -and (Test-Path -LiteralPath $f -PathType Leaf)) { [IO.File]::Copy($f, "$f.t3new"); [IO.File]::Delete($f); [IO.File]::Move("$f.t3new", $f); "replaced $f" } } } }
   "unprotect" {
     $save = Join-Path $Keep "before.txt"
     icacls $Folder /reset /T /C /L /Q | Out-Null
