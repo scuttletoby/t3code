@@ -286,8 +286,8 @@
       "gone": 1
     },
     "apps/server/src/orchestration-v2/Orchestrator.ts": {
-      "lines": 6,
-      "gone": 5
+      "lines": 5,
+      "gone": 4
     },
     "apps/web/src/components/settings/ConnectionsSettings.tsx": {
       "lines": 1,
@@ -306,8 +306,8 @@
       "gone": 24
     },
     "apps/web/src/components/chat/QueuedRunsControl.tsx": {
-      "lines": 4,
-      "gone": 4
+      "lines": 3,
+      "gone": 3
     },
     "apps/server/src/orchestration-v2/IdleCompaction.ts": {
       "lines": 1,

@@ -318,6 +318,7 @@ export function QueuedRunsControl({
 
   const handoffWait = workflow?.handoffWait;
   const usageHold = handoffWait ? null : usageHoldNote(queued); // Fork (usage hold)
+  const canSendQueued = canSendRun; // Fork (usage hold)
   return (
     <section
       aria-label={gt`${plural(
@@ -355,13 +356,13 @@ export function QueuedRunsControl({
           const entry = queued[item.serverIndex ?? -1];
           const isEditing = item.runId !== null && item.runId === props.editingRunId;
           // Fork (usage hold): the first waiting row's note has the actions.
-          const canSendRow = canSendRun(item.startsOwnTurn, item.stopBlocksPromotion);
           const held = usageHold?.first === entry && {
             note: usageHold,
             activeRunId: activeRun?.id ?? null,
             canAct: props.canOperateThread && !isEditing,
-            canSend: canSendRow && busyRunId === null,
+            canSend: canSendQueued(item.startsOwnTurn) && busyRunId === null,
           }; // Fork (usage hold)
+          const canSendRun: typeof canSendQueued = (...row) => !held && canSendQueued(...row);
           // The server decides on the agent's text, and a goal command can stop the turn.
           const sentText = { text: item.message?.text ?? item.text, attachments: item.attachments };
           const movesCommandFirst = isSlashCommand(sentText) && parseGoalCommand(sentText) === null;
@@ -417,7 +418,7 @@ export function QueuedRunsControl({
                     )}
                   </span>
                 ) : null}
-                {canSendRow && !held && !isEditing ? (
+                {canSendRun(item.startsOwnTurn, item.stopBlocksPromotion) && !isEditing ? (
                   <>
                     <SharedTooltipTrigger
                       render={<span className="flex shrink-0" />}

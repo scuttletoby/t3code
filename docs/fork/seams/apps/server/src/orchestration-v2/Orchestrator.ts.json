@@ -248,7 +248,8 @@
     "yield* childWakes.reopenAtStart(threadDispatch.withLock, reopenUnreadDelegatedSteers);",
     "forkQueueGate?.startsPastLimit(queuedRun) !== true && // Fork: issue 3116",
     "!(failureClass === \"usage_limit\" && forkQueueGate?.startsPastLimit(queuedRun)) && // Fork",
-    "const sentAnyway = selectedRun !== undefined && forkQueueGate?.sentAnyway(selectedRun); // Fork",
-    "if (!sentAnyway && usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId)) {"
+    "// Fork (issue 3116): a person sends this waiting message anyway, so no limit is judged.",
+    "const sentAnyway = selectedRun !== undefined && forkQueueGate?.sentAnyway(selectedRun);",
+    "const runs = sentAnyway ? [] : projection.runs;"
   ]
 }

@@ -17,15 +17,15 @@
     "{handoffWait && <small role=\"status\">{handoffWait}</small>}",
     "import { usageHoldNote } from \"@t3tools/client-runtime/fork/usage-hold\"; // Fork (usage hold)",
     "const usageHold = handoffWait ? null : usageHoldNote(queued); // Fork (usage hold)",
+    "const canSendQueued = canSendRun; // Fork (usage hold)",
     "// Fork (usage hold): the first waiting row's note has the actions.",
-    "const canSendRow = canSendRun(item.startsOwnTurn, item.stopBlocksPromotion);",
     "const held = usageHold?.first === entry && {",
     "note: usageHold,",
     "activeRunId: activeRun?.id ?? null,",
     "canAct: props.canOperateThread && !isEditing,",
-    "canSend: canSendRow && busyRunId === null,",
+    "canSend: canSendQueued(item.startsOwnTurn) && busyRunId === null,",
     "}; // Fork (usage hold)",
-    "{canSendRow && !held && !isEditing ? (",
+    "const canSendRun: typeof canSendQueued = (...row) => !held && canSendQueued(...row);",
     "{!handoffWait && <ForkQueuedDeliveryNote entry={entry} sending={sending} {...held} />}"
   ],
   "announced": {

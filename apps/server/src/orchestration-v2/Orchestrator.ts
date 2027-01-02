@@ -19343,8 +19343,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               turnItemRunId: latest.id,
             },
           );
-          const sentAnyway = selectedRun !== undefined && forkQueueGate?.sentAnyway(selectedRun); // Fork
-          if (!sentAnyway && usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId)) {
+          // Fork (issue 3116): a person sends this waiting message anyway, so no limit is judged.
+          const sentAnyway = selectedRun !== undefined && forkQueueGate?.sentAnyway(selectedRun);
+          const runs = sentAnyway ? [] : projection.runs;
+          if (usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId)) {
             return yield* new OrchestratorDispatchError({
               commandId: command.commandId,
               commandType: command.type,
