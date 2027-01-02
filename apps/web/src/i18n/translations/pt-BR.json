@@ -228,6 +228,7 @@
   "4f971446b9e6f153": "Somente o projeto",
   "14ca9a7611ad3694": "Indisponível neste computador. O Pi precisa de uma sandbox verificada do sistema operacional para cada processo que inicia.",
   "6fb444fd8490c4a2": "Somente para o Pi. Outros provedores têm controles de arquivo próprios. Esta verificação ajuda a evitar erros. Scripts de build e arquivos de projeto semelhantes ainda podem ser executados depois. Se a sua pasta pessoal for o projeto, tudo nela conta como dentro. Modelos on-line recebem os arquivos que leem. Para trabalho confidencial, consulte as regras da sua organização.",
+  "605d721db582aba2": "O T3 não consegue ler os limites de pastas do Pi salvos: repare ou restaure o arquivo de configurações, ou escolha um limite em Configurações → Threads → Limite de pastas do Pi, e tente novamente.",
   "f2fb5b61a63f3149": "Aceito",
   "883d489d2c10e9c0": ["Aceito para ", ["machine"]],
   "9438f05ee269d191": "Recusado",

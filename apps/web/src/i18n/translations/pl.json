@@ -245,6 +245,7 @@
   "4f971446b9e6f153": "Tylko projekt",
   "14ca9a7611ad3694": "Niedostępne na tym komputerze. Pi potrzebuje zweryfikowanej piaskownicy systemu operacyjnego dla każdego uruchamianego procesu.",
   "6fb444fd8490c4a2": "Dotyczy tylko Pi. Inni dostawcy mają własną kontrolę plików. To sprawdzenie pomaga unikać błędów. Skrypty budowania i podobne pliki projektu nadal mogą zostać uruchomione później. Jeśli projektem jest folder domowy, wszystko w nim liczy się jako wewnątrz. Modele online otrzymują pliki, które czytają. W przypadku poufnej pracy sprawdź zasady swojej organizacji.",
+  "605d721db582aba2": "T3 nie może odczytać zapisanych limitów folderów Pi: napraw lub przywróć plik ustawień albo wybierz limit w Ustawienia → Wątki → Limit folderów Pi, a potem spróbuj ponownie.",
   "f2fb5b61a63f3149": "Zaakceptowano",
   "883d489d2c10e9c0": ["Zaakceptowano dla ", ["machine"]],
   "9438f05ee269d191": "Odrzucono",

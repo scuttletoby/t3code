@@ -1,7 +1,7 @@
 import type { ThreadId } from "@t3tools/contracts";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { limitOf } from "../fork/piFolderLimit.ts";
 import { projectStopped } from "../fork/piLimitRecord.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { WorkspaceFolders } from "../workspace/WorkspaceFolders.ts";
@@ -21,10 +21,10 @@ export const makePiFolderPolicy = Effect.gen(function* () {
       const service = server.value;
       const permissions = service.permissionSettings
         ? yield* service.permissionSettings
-        : { settings: yield* service.getSettings, t3Folders: [], t3Files: [] };
+        : { settings: yield* service.getSettings, t3Folders: [], t3Files: [], agentFolders: [] };
       if ("stopped" in permissions)
         return { limit: "only" as const, roots: [], stopped: permissions.stopped };
-      const { settings, t3Folders, t3Files } = permissions;
+      const { settings, t3Folders, t3Files, agentFolders } = permissions;
       if (
         settings.piFolderLimit === "anywhere" &&
         !Object.values(settings.projectSettingsOverrides).some(
@@ -33,13 +33,12 @@ export const makePiFolderPolicy = Effect.gen(function* () {
       )
         return { limit: settings.piFolderLimit, roots: [] };
       const thread = yield* projection.getThread(threadId);
-      const limit = resolveProjectSettings(settings, thread.projectId).settings.piFolderLimit;
-      if (limit === "only" && settings.projectSettingsOverrides[thread.projectId]?.piFolderLimit) {
+      // A project that cannot be found here has its own limit only.
+      const all = Option.isNone(projects) ? [] : yield* projects.value.listShells();
+      const { limit, from } = yield* limitOf(settings, all, thread.projectId, thread.worktreePath);
+      if (limit === "only" && settings.projectSettingsOverrides[from]?.piFolderLimit) {
         // Without a title it still stops, by the id.
-        const project = Option.isNone(projects)
-          ? Option.none()
-          : yield* projects.value.get(thread.projectId).pipe(Effect.orElseSucceed(Option.none));
-        const title = Option.isNone(project) ? thread.projectId : project.value.title;
+        const title = all.find(({ id }) => id === from)?.title ?? from;
         return { limit, roots: [], stopped: projectStopped(title) };
       }
       if (limit !== "ask") return { limit, roots: [] };
@@ -52,6 +51,7 @@ export const makePiFolderPolicy = Effect.gen(function* () {
         roots: [thread.worktreePath ?? project.value.workspaceRoot, ...workspace.extraRoots],
         t3Folders,
         t3Files,
+        agentFolders,
       };
     }).pipe(Effect.orElseSucceed(() => undefined));
 });

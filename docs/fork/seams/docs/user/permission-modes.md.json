@@ -6,10 +6,12 @@
     "- **Anywhere** keeps the usual permission mode. Existing projects start here.",
     "- **Ask outside the project** makes Pi’s file tools ask before they use files outside the [project folders](./providers-pi.md#folder-checks), even in Full access. They also ask before they change project files that something runs later, such as `.git`, `.pi` and `t3.json`. Every command asks. A session approval covers that call only. Extensions that belong to the project are off, even if you trusted the folder.",
     "- **Only the project** is unavailable. Pi needs a verified operating system sandbox for its entire process tree. If this choice is stored, Pi does not start.",
-    "This check helps prevent mistakes. It has limits:",
     "- An approved command can reach everything on the computer and the network.",
     "- Build scripts and similar project files can run later, when you or another program starts them.",
     "- If your home folder is the project, everything in it counts as inside, including keys. T3’s and Pi’s own folders still ask.",
-    "- Online models receive the contents of files they read. Check the rules for confidential work before using any agent."
+    "- Online models receive the contents of files they read. Check the rules for confidential work before using any agent.",
+    "- A limit belongs to the real folder, whatever name you add it by. If two projects share a folder, also an added one, the stricter limit counts for both.",
+    "This check is a question, not a wall. It helps prevent mistakes. It has limits:",
+    "- A second program that works at the same time can change a folder right after the check. Scripts that a hook calls can be changed without a question."
   ]
 }

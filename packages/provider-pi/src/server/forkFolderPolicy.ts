@@ -155,7 +155,7 @@ async function protectedReason(
     if (reason) return reason;
   }
   const places = await paths
-    .places?.(realRoots, folder)
+    .places?.(realRoots, folder, policy.agentFolders)
     .catch((error: unknown) => (isUnknownPlaces(error) ? error.message : UNKNOWN_PLACES));
   if (typeof places === "string") return places;
   return places?.find(
@@ -189,8 +189,7 @@ async function fileDestination(
       return { target, inside: false };
     const nearest = await resolveNearest(absolute, paths);
     if (!nearest) return { target, inside: false };
-    const { exists, stat } = nearest;
-    const folder = stat.isDirectory() ? nearest.nearest : pathsApi.dirname(nearest.nearest);
+    const folder = nearest.stat.isDirectory() ? nearest.nearest : pathsApi.dirname(nearest.nearest);
     target = nearest.target;
     const folders: string[] = [];
     // A folder that is gone gives no access. The others still count.
@@ -203,6 +202,7 @@ async function fileDestination(
     // Git and the places took a moment. The answer is for where the path leads now.
     const now = await resolveNearest(absolute, paths);
     if (now?.target !== target) return { target, inside: false, reason: CHANGED_PLACE };
+    const { exists, stat } = now;
     const inside = folders.some((folder) => isUnder(target, folder, pathsApi.sep));
     const linked = exists && stat.isFile() && stat.nlink !== 1;
     if (inside && linked) return { target, inside: false, reason: HARD_LINK };

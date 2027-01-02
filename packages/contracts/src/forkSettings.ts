@@ -171,6 +171,10 @@ const RoleQuestionsWaitFromSettingsFile = Schema.Unknown.pipe(
 );
 
 export const PiFolderLimit = Schema.Literals(["anywhere", "ask", "only"]);
+/** Why no project gets a folder now. Clients show it in the person's language. */
+export const PI_LIMITS_UNREADABLE =
+  "T3 cannot read the saved Pi folder limits: repair or restore its settings file, or choose a limit in Settings → Threads → Pi folder limit, then try again.";
+
 export interface PiFolderPolicy {
   readonly limit: typeof PiFolderLimit.Type;
   readonly roots: readonly string[];
@@ -178,6 +182,8 @@ export interface PiFolderPolicy {
   readonly t3Folders?: readonly string[];
   /** T3's settings file, wherever a link puts it. Asks even inside a project. */
   readonly t3Files?: readonly string[];
+  /** Where the agent accounts in T3's settings keep their own settings, hooks and skills. */
+  readonly agentFolders?: readonly string[];
   /** Why Pi must not run, when a chosen limit cannot be read. */
   readonly stopped?: string;
 }

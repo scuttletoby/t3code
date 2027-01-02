@@ -183,6 +183,7 @@
     "\"4f971446b9e6f153\": \"Tylko projekt\",",
     "\"14ca9a7611ad3694\": \"Niedostępne na tym komputerze. Pi potrzebuje zweryfikowanej piaskownicy systemu operacyjnego dla każdego uruchamianego procesu.\",",
     "\"6fb444fd8490c4a2\": \"Dotyczy tylko Pi. Inni dostawcy mają własną kontrolę plików. To sprawdzenie pomaga unikać błędów. Skrypty budowania i podobne pliki projektu nadal mogą zostać uruchomione później. Jeśli projektem jest folder domowy, wszystko w nim liczy się jako wewnątrz. Modele online otrzymują pliki, które czytają. W przypadku poufnej pracy sprawdź zasady swojej organizacji.\",",
-    "\"0d1e5e946c661a03\": \"Limit folderów Pi\","
+    "\"0d1e5e946c661a03\": \"Limit folderów Pi\",",
+    "\"605d721db582aba2\": \"T3 nie może odczytać zapisanych limitów folderów Pi: napraw lub przywróć plik ustawień albo wybierz limit w Ustawienia → Wątki → Limit folderów Pi, a potem spróbuj ponownie.\","
   ]
 }

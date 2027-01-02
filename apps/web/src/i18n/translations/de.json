@@ -237,6 +237,7 @@
   "4f971446b9e6f153": "Nur das Projekt",
   "14ca9a7611ad3694": "Auf diesem Computer nicht verfügbar. Pi braucht für jeden Prozess, den es startet, eine geprüfte Sandbox des Betriebssystems.",
   "6fb444fd8490c4a2": "Nur für Pi. Andere Anbieter haben eigene Dateikontrollen. Diese Prüfung hilft, Fehler zu vermeiden. Build-Skripte und ähnliche Projektdateien können trotzdem später laufen. Ist dein Home-Ordner das Projekt, zählt alles darin als innerhalb. Online-Modelle erhalten die Dateien, die sie lesen. Prüfe für vertrauliche Arbeit die Regeln deiner Organisation.",
+  "605d721db582aba2": "T3 kann die gespeicherten Pi-Ordnergrenzen nicht lesen: Repariere die Einstellungsdatei oder stelle sie wieder her, oder wähle unter Einstellungen → Threads → Pi-Ordnergrenze eine Grenze. Versuche es dann erneut.",
   "f2fb5b61a63f3149": "Angenommen",
   "883d489d2c10e9c0": ["Für ", ["machine"], " angenommen"],
   "9438f05ee269d191": "Abgelehnt",

@@ -183,6 +183,7 @@
     "\"4f971446b9e6f153\": \"Bara projektet\",",
     "\"14ca9a7611ad3694\": \"Inte tillgängligt på den här datorn. Pi behöver en verifierad sandlåda i operativsystemet för varje process den startar.\",",
     "\"6fb444fd8490c4a2\": \"Gäller bara Pi. Andra leverantörer har egna filkontroller. Kontrollen hjälper till att undvika misstag. Byggskript och liknande projektfiler kan fortfarande köras senare. Om din hemmapp är projektet räknas allt i den som innanför. Onlinemodeller får de filer de läser. Kontrollera din organisations regler för konfidentiellt arbete.\",",
-    "\"0d1e5e946c661a03\": \"Mappgräns för Pi\","
+    "\"0d1e5e946c661a03\": \"Mappgräns för Pi\",",
+    "\"605d721db582aba2\": \"T3 kan inte läsa de sparade mappgränserna för Pi: reparera eller återställ inställningsfilen, eller välj en gräns i Inställningar → Trådar → Mappgräns för Pi, och försök sedan igen.\","
   ]
 }

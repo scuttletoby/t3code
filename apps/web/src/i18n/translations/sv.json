@@ -233,6 +233,7 @@
   "4f971446b9e6f153": "Bara projektet",
   "14ca9a7611ad3694": "Inte tillgängligt på den här datorn. Pi behöver en verifierad sandlåda i operativsystemet för varje process den startar.",
   "6fb444fd8490c4a2": "Gäller bara Pi. Andra leverantörer har egna filkontroller. Kontrollen hjälper till att undvika misstag. Byggskript och liknande projektfiler kan fortfarande köras senare. Om din hemmapp är projektet räknas allt i den som innanför. Onlinemodeller får de filer de läser. Kontrollera din organisations regler för konfidentiellt arbete.",
+  "605d721db582aba2": "T3 kan inte läsa de sparade mappgränserna för Pi: reparera eller återställ inställningsfilen, eller välj en gräns i Inställningar → Trådar → Mappgräns för Pi, och försök sedan igen.",
   "f2fb5b61a63f3149": "Godkänd",
   "883d489d2c10e9c0": ["Godkänd för ", ["machine"]],
   "9438f05ee269d191": "Avböjd",

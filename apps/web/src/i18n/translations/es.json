@@ -228,6 +228,7 @@
   "4f971446b9e6f153": "Solo el proyecto",
   "14ca9a7611ad3694": "No disponible en este equipo. Pi necesita un entorno aislado verificado del sistema operativo para cada proceso que inicia.",
   "6fb444fd8490c4a2": "Solo para Pi. Otros proveedores tienen sus propios controles de archivos. Esta comprobación ayuda a evitar errores. Los scripts de compilación y archivos similares del proyecto aún pueden ejecutarse después. Si tu carpeta personal es el proyecto, todo lo que contiene cuenta como dentro. Los modelos en línea reciben los archivos que leen. Para trabajo confidencial, consulta las reglas de tu organización.",
+  "605d721db582aba2": "T3 no puede leer los límites de carpetas de Pi guardados: repara o restaura su archivo de ajustes, o elige un límite en Ajustes → Hilos → Límite de carpetas de Pi, y vuelve a intentarlo.",
   "f2fb5b61a63f3149": "Aceptado",
   "883d489d2c10e9c0": ["Aceptado para ", ["machine"]],
   "9438f05ee269d191": "Rechazado",

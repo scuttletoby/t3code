@@ -13,6 +13,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import type { ManagedSettings } from "../policy/managedSettings.ts";
+import { settingsFileLost } from "./piLimitRecord.ts";
 
 const beforeSupervised = {
   defaultRuntimeMode: "full-access",
@@ -170,6 +171,7 @@ export const prepareDefaults = Effect.fn("ForkSettings.prepareDefaults")(functio
     );
   return Effect.fn("ForkSettings.preserveDefaults")(
     function* (valid: (raw: string) => boolean) {
+      if (yield* settingsFileLost(fs, settingsPath)) return;
       const previousMarker = friendDefaultsMarker(settingsPath);
       const threadDefaultsRecorded = yield* fs.exists(marker);
       const recorded = threadDefaultsRecorded

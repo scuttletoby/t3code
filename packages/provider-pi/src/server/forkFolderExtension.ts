@@ -32,6 +32,65 @@ interface FolderGuardHelpers {
   readonly toolInputSummary: (input: unknown) => string;
 }
 
+const isBelowFolder = (path: string, folder: string) => {
+  const rest = NodePath.relative(folder, path);
+  return rest !== ".." && !rest.startsWith(".." + NodePath.sep) && !NodePath.isAbsolute(rest);
+};
+
+/**
+ * The program Pi starts for a search, found as Pi and this computer find it: Pi's own copy, then on
+ * Windows the folder Pi works in, then PATH. `planted` when it is in the project, where anyone who can
+ * change the project can put one. Undefined when there is none, and Pi downloads its own.
+ */
+async function searchProgram(env: FolderGuardHelpers["env"], tool: string, project: string) {
+  const windows = process.platform === "win32";
+  // Pi's own names, in Pi's order.
+  const names = tool === "grep" ? ["rg"] : ["fd", "fdfind"];
+  const suffixes = windows ? [".com", ".exe"] : [""];
+  const here = process.cwd();
+  const folders = [
+    ...(windows ? [here] : []),
+    ...(env("PATH")?.split(NodePath.delimiter) ?? []).map((folder) =>
+      NodePath.resolve(here, folder.replace(/^"(.*)"$/, "$1")),
+    ),
+  ];
+  const candidates = [
+    NodePath.join(getAgentDir(), "bin", names[0] + (windows ? ".exe" : "")),
+    ...names.flatMap((name) =>
+      folders.flatMap((folder) => suffixes.map((suffix) => NodePath.join(folder, name + suffix))),
+    ),
+  ];
+  for (const program of candidates) {
+    const real = await NodeFSP.access(program, NodeFSP.constants.X_OK).then(
+      async () => ((await NodeFSP.stat(program)).isFile() ? NodeFSP.realpath(program) : undefined),
+      () => undefined,
+    );
+    if (real === undefined) continue;
+    const projects = await Promise.all(
+      [here, project].map((folder) => NodeFSP.realpath(folder).catch(() => folder)),
+    );
+    const planted = [here, project, ...projects].some(
+      (folder) => isBelowFolder(program, folder) || isBelowFolder(real, folder),
+    );
+    return { program, planted };
+  }
+  return undefined;
+}
+
+/**
+ * Where ripgrep works, and the glob it gets there to mean the same as in `folder`. Windows also looks
+ * in that place for what a program loads, so it is never the project. A glob with a slash counts from
+ * there, one without matches at any depth.
+ */
+function searchFrom(folder: string, glob: string) {
+  const { root } = NodePath.parse(folder);
+  const [, not = "", rest = ""] = /^(!?)(.*)$/s.exec(glob)!;
+  if (!rest.slice(0, -1).includes("/")) return { root, glob };
+  const names = NodePath.relative(root, folder).split(NodePath.sep).filter(Boolean);
+  const prefix = names.map((name) => "/" + name.replace(/[\\*?[\]{}!]/g, "\\$&")).join("");
+  return { root, glob: not + prefix + "/" + rest.replace(/^\//, "") };
+}
+
 // Under the folder limit a search must not print a file that read would ask for. List the files
 // it matches with the same ripgrep and flags: null-separated names cannot be misread, unlike
 // grep's own text. Undefined when this cannot be told.
@@ -39,30 +98,25 @@ async function searchReachesHardLink(
   env: FolderGuardHelpers["env"],
   args: Record<string, unknown>,
   folder: string,
+  program: string,
   signal: AbortSignal | undefined,
 ): Promise<boolean | undefined> {
   // Older Pi versions let ripgrep read a config file, which can add flags such as --follow.
   if (env("RIPGREP_CONFIG_PATH") !== undefined) return;
   try {
     if (!(await NodeFSP.stat(folder)).isDirectory()) return false;
-    const name = process.platform === "win32" ? "rg.exe" : "rg";
-    const own = NodePath.join(getAgentDir(), "bin", name);
-    const program = await NodeFSP.access(own).then(
-      () => own,
-      () => name,
-    );
     const glob = typeof args.glob === "string" ? args.glob : "";
     const flags = ["--no-config", "--hidden", "--files-with-matches", "--null", "--color=never"];
     if (args.ignoreCase) flags.push("--ignore-case");
     if (args.literal) flags.push("--fixed-strings");
-    const rooted = glob ? ["--glob", glob.replace(/^(!?)(?:\.\/)+/, "$1")] : [];
+    const searches = [searchFrom(folder, glob.replace(/^(!?)(?:\.\/)+/, "$1"))];
     // Older Pi versions root the glob at Pi's own folder.
-    const searches = [[folder, ...rooted, "--", String(args.pattern), "."]];
-    if (glob) searches.push([process.cwd(), "--glob", glob, "--", String(args.pattern), folder]);
-    for (const [cwd, ...rest] of searches) {
+    if (glob) searches.push(searchFrom(process.cwd(), glob));
+    for (const from of searches) {
+      const rest = [...(glob ? ["--glob", from.glob] : []), "--", String(args.pattern), folder];
       const names = await new Promise<Buffer>((resolve, reject) => {
         const child = NodeChildProcess.spawn(program, [...flags, ...rest], {
-          cwd,
+          cwd: from.root,
           stdio: ["ignore", "pipe", "ignore"],
           ...(signal === undefined ? {} : { signal }),
         });
@@ -75,13 +129,11 @@ async function searchReachesHardLink(
             : reject(new Error("ripgrep exited with code " + code)),
         );
       });
-      const base = Buffer.from(cwd + NodePath.sep);
       for (let start = 0; start < names.length;) {
         const end = names.indexOf(0, start);
         const file = names.subarray(start, end);
         start = end + 1;
-        const full = NodePath.isAbsolute(file.toString()) ? file : Buffer.concat([base, file]);
-        if ((await NodeFSP.lstat(full)).nlink !== 1) return true;
+        if ((await NodeFSP.lstat(file)).nlink !== 1) return true;
       }
     }
     return false;
@@ -119,8 +171,16 @@ export function folderGuard(
       absolute,
     });
     const decision = await ctx.ui.input(folderRequest, query, whileRunning(ctx.signal));
+    if (!builtin || (name !== "grep" && name !== "find")) return decision;
+    if (decision !== "allow" && !decision?.startsWith("ask:")) return decision;
+    const found = await searchProgram(env, name, ctx.cwd);
+    if (found?.planted) {
+      const question = piMcpConfig.SEARCH_PROGRAM + " " + JSON.stringify(found.program);
+      return decision === "allow" ? question : question + ". " + decision.slice(4);
+    }
     if (decision !== "allow" || name !== "grep" || absolute === undefined) return decision;
-    const linked = await searchReachesHardLink(env, args, absolute, ctx.signal);
+    if (found === undefined) return piMcpConfig.SEARCH_UNKNOWN;
+    const linked = await searchReachesHardLink(env, args, absolute, found.program, ctx.signal);
     if (linked === false) return decision;
     return linked ? piMcpConfig.SEARCH_HARD_LINK : piMcpConfig.SEARCH_UNKNOWN;
   };

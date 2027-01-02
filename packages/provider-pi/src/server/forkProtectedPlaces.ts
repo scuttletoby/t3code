@@ -15,23 +15,42 @@ interface ProtectedPlace {
 }
 
 // An agent's own run data, directly in its folder: many files, and no settings are loaded from there.
+// Nobody lists everything an agent loads, so a name that is not here is read.
 const RUN_DATA = new Set([
   ".tmp",
+  "annotations",
   "archived_sessions",
+  "backups",
+  "brain",
   "cache",
+  "chats",
+  "conversations",
+  "crashes",
   "debug",
   "file-history",
   "generated_images",
+  "history",
+  "image-cache",
+  "implicit",
+  "log",
   "logs",
+  "media_cas",
+  "paste-cache",
   "projects",
   "session-env",
   "sessions",
   "shell-snapshots",
+  "shell_snapshots",
+  "tasks",
   "telemetry",
   "tmp",
   "todos",
+  "usage-runs",
   "worktrees",
 ]);
+/** Antigravity keeps its run data one folder deeper, in `antigravity-acp`, `antigravity-cli` and alike. */
+const isRunData = (parent: string, name: string, isTop: boolean) =>
+  RUN_DATA.has(name) && (isTop || /^antigravity/.test(NodePath.basename(parent)));
 /** More than any real folder of settings holds. Past it T3 cannot tell, so the write asks. */
 const MAX_ENTRIES = 50_000;
 /** Where a name on disk is not valid text, Node puts this sign and the real name is lost. */
@@ -39,8 +58,10 @@ const LOST_TEXT = "\uFFFD";
 const WINDOWS = NodePath.sep === "\\";
 const MAX_LINKS = 40;
 const HOME_LINKS_MS = 30_000;
+/** The folders in a Git folder that Git reads settings or hooks from. The others hold its data. */
+const GIT_FOLDERS = ["hooks", "info", "modules", "worktrees"];
 /** What Git reads in its own folder, also when it is not there yet. */
-const GIT_NAMES = ["config", "config.worktree", "hooks", "info", "modules", "worktrees"];
+const GIT_NAMES = ["config", "config.worktree", ...GIT_FOLDERS];
 const GIT_TIMEOUT_MS = 5_000;
 
 /** Why the places cannot be told, in words for the person who is asked. */
@@ -54,9 +75,10 @@ export class UnknownPlaces extends Schema.TaggedError<UnknownPlaces>()("UnknownP
 const unknown = (why: string) => new UnknownPlaces({ why });
 
 const code = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code;
-const missing = (error: unknown) => {
+const unreadable = (path: string) => unknown(`${JSON.stringify(path)} cannot be read.`);
+const missing = (path: string) => (error: unknown) => {
   if (code(error) === "ENOENT" || code(error) === "ENOTDIR") return undefined;
-  throw error;
+  throw unreadable(path);
 };
 
 /**
@@ -78,11 +100,11 @@ async function follow(path: string, hops: number): Promise<string | undefined> {
     } catch (error) {
       // A loop leads nowhere, and a file has nothing below it.
       if (code(error) === "ELOOP" || code(error) === "ENOTDIR") return undefined;
-      missing(error);
+      missing(candidate)(error);
     }
     const parent = NodePath.dirname(candidate);
     const link = await NodeFSP.readlink(candidate).catch((error: unknown) =>
-      code(error) === "EINVAL" ? undefined : missing(error),
+      code(error) === "EINVAL" ? undefined : missing(candidate)(error),
     );
     if (link !== undefined) {
       if (hops === 0) return undefined;
@@ -94,11 +116,15 @@ async function follow(path: string, hops: number): Promise<string | undefined> {
   }
 }
 
-/** Where the agents keep their settings when it is not a listed name in the home folder. */
-function agentFolders() {
+/**
+ * Where the agents keep their settings when it is not a listed name in the home folder. `accounts`
+ * are the folders of the accounts that T3's settings name.
+ */
+function agentFolders(accounts: readonly string[]) {
   const { CLAUDE_CONFIG_DIR, CODEX_HOME, GEMINI_HOME, XDG_CONFIG_HOME } = process.env;
   const configs = [XDG_CONFIG_HOME, ...homeFolders().map((home) => NodePath.join(home, ".config"))];
   return [
+    ...accounts,
     CLAUDE_CONFIG_DIR,
     CODEX_HOME,
     GEMINI_HOME,
@@ -256,16 +282,14 @@ async function repository(folder: string) {
 interface SettingsFolder {
   readonly path: string;
   readonly most: number;
+  /** An agent's folder, which also holds its run data. */
+  readonly agent?: boolean;
   entries: number;
 }
 
 async function list(path: string, place: SettingsFolder) {
-  const unreadable = () => unknown(`${JSON.stringify(path)} cannot be read.`);
-  if (path.includes(LOST_TEXT)) throw unreadable();
-  const found = await NodeFSP.readdir(path, { withFileTypes: true }).catch((error: unknown) => {
-    if (code(error) === "ENOENT" || code(error) === "ENOTDIR") return [];
-    throw unreadable();
-  });
+  if (path.includes(LOST_TEXT)) throw unreadable(path);
+  const found = (await NodeFSP.readdir(path, { withFileTypes: true }).catch(missing(path))) ?? [];
   place.entries += found.length;
   if (place.entries > place.most)
     throw unknown(`${JSON.stringify(place.path)} holds more than ${place.most} files.`);
@@ -273,17 +297,29 @@ async function list(path: string, place: SettingsFolder) {
 }
 
 /** Every link in a folder of settings. */
-async function linksIn(
-  path: string,
-  skip: ReadonlySet<string> | undefined,
-  place: SettingsFolder,
-): Promise<string[]> {
+async function linksIn(path: string, place: SettingsFolder): Promise<string[]> {
   const found = await Promise.all(
     (await list(path, place)).map((entry) => {
+      if (place.agent && isRunData(path, entry.name, path === place.path)) return [];
       const full = NodePath.join(path, entry.name);
       if (entry.isSymbolicLink()) return [full];
-      const inside = entry.isDirectory() && entry.name !== "node_modules" && !skip?.has(entry.name);
-      return inside ? linksIn(full, undefined, place) : [];
+      return entry.isDirectory() && entry.name !== "node_modules" ? linksIn(full, place) : [];
+    }),
+  );
+  return found.flat();
+}
+
+/** Every link in a folder below a Git folder, without Git's data: objects, refs and logs. */
+async function gitLinksIn(path: string, place: SettingsFolder): Promise<string[]> {
+  const entries = await list(path, place);
+  // A submodule can have any name, also "objects". Its own Git folder has this file.
+  const isGitFolder = entries.some(({ name }) => name === "HEAD");
+  const found = await Promise.all(
+    entries.map((entry) => {
+      const full = NodePath.join(path, entry.name);
+      if (entry.isSymbolicLink()) return [full];
+      const isRead = !isGitFolder || GIT_FOLDERS.includes(entry.name);
+      return entry.isDirectory() && isRead ? gitLinksIn(full, place) : [];
     }),
   );
   return found.flat();
@@ -295,10 +331,10 @@ async function linksIn(
  * adds a link there. Where the links lead is never remembered.
  */
 const homeLinks = new Map<string, { readonly until: number; readonly links: Promise<string[]> }>();
-const linksInHome: typeof linksIn = (path, skip, place) => {
+const linksInHome: typeof linksIn = (path, place) => {
   const known = homeLinks.get(path);
   if (known && known.until > performance.now()) return known.links;
-  const links = linksIn(path, skip, place);
+  const links = linksIn(path, place);
   homeLinks.set(path, { until: performance.now() + HOME_LINKS_MS, links });
   links.catch(() => homeLinks.delete(path));
   return links;
@@ -313,6 +349,7 @@ const linksInHome: typeof linksIn = (path, skip, place) => {
 export async function protectedPlaces(
   roots: readonly string[],
   folder: string,
+  accounts: readonly string[] = [],
   most = MAX_ENTRIES,
 ): Promise<ReadonlyArray<ProtectedPlace>> {
   const places = new Map<string, string>();
@@ -321,7 +358,7 @@ export async function protectedPlaces(
   const add = async (
     path: string,
     reason: string,
-    skip?: ReadonlySet<string>,
+    agent = false,
     walk = linksIn,
   ): Promise<void> => {
     const real = await realPlace(path);
@@ -329,11 +366,16 @@ export async function protectedPlaces(
     places.set(real, reason);
     // A project that an agent keeps among its run data, such as a worktree.
     const own = roots.filter((root) => {
-      const [first, ...rest] = NodePath.relative(real, root).split(NodePath.sep);
-      return skip?.has(first!) && rest.length > 0;
+      const names = NodePath.relative(real, root).split(NodePath.sep);
+      return (
+        agent &&
+        names
+          .slice(0, -1)
+          .some((name, index) => isRunData(names[index - 1] ?? "", name, index === 0))
+      );
     });
     if (own.length > 0) exceptions.set(real, own);
-    for (const link of await walk(real, skip, { path: real, most, entries: 0 }))
+    for (const link of await walk(real, { path: real, most, agent, entries: 0 }))
       await add(link, reason);
   };
   const repositories = await Promise.all([...new Set([...roots, folder])].map(repository));
@@ -342,12 +384,13 @@ export async function protectedPlaces(
     const reason = RUN_LATER[".git"]!;
     const real = await realPlace(path);
     if (real === undefined) return;
-    const found = await list(real, { path: real, most, entries: 0 });
+    const inside = { path: real, most, entries: 0 };
+    const found = await list(real, inside);
     // A bare repository can hold its work trees. Those stay ordinary project folders.
     const workTrees = new Set(
       tops.flatMap((top) => {
-        const inside = NodePath.relative(real, top);
-        return inside && !NodePath.isAbsolute(inside) ? [inside.split(NodePath.sep)[0]!] : [];
+        const below = NodePath.relative(real, top);
+        return below && !NodePath.isAbsolute(below) ? [below.split(NodePath.sep)[0]!] : [];
       }),
     );
     workTrees.delete("..");
@@ -356,8 +399,15 @@ export async function protectedPlaces(
       workTrees.size === 0
         ? found.filter((entry) => entry.isSymbolicLink()).map(({ name }) => name)
         : [...GIT_NAMES, ...found.map(({ name }) => name)].filter((name) => !workTrees.has(name));
-    for (const name of names) {
-      const place = await realPlace(NodePath.join(real, name));
+    const deeper = found.filter(
+      (entry) =>
+        entry.isDirectory() && GIT_FOLDERS.includes(entry.name) && !workTrees.has(entry.name),
+    );
+    const links = await Promise.all(
+      deeper.map(({ name }) => gitLinksIn(NodePath.join(real, name), inside)),
+    );
+    for (const path of [...names.map((name) => NodePath.join(real, name)), ...links.flat()]) {
+      const place = await realPlace(path);
       if (place !== undefined && !places.has(place)) places.set(place, reason);
     }
   };
@@ -367,17 +417,18 @@ export async function protectedPlaces(
     for (const name of new Set(gitFolders)) await addGitFolder(name);
   }
   // An agent loads its settings from the home folder for every project, and they can lead into one.
-  for (const path of agentFolders()) await add(path, RUN_LATER[".claude"]!, RUN_DATA, linksInHome);
+  for (const path of agentFolders(accounts))
+    await add(path, RUN_LATER[".claude"]!, true, linksInHome);
   const homes = homeFolders();
   for (const base of new Set([...roots, ...tops, ...homes])) {
     // Not counted: a project folder can hold any number of files.
-    const names = (await NodeFSP.readdir(base).catch(missing)) ?? [];
+    const names = (await NodeFSP.readdir(base).catch(missing(base))) ?? [];
     for (const [place, reason] of Object.entries(RUN_LATER)) {
       const [first, ...rest] = place.split("/");
       for (const name of names.filter((name) => foldPath(name) === foldPath(first!))) {
         const path = NodePath.join(base, name, ...rest);
         if (place === ".git") await addGitFolder(path);
-        else await add(path, reason, RUN_DATA, homes.includes(base) ? linksInHome : linksIn);
+        else await add(path, reason, true, homes.includes(base) ? linksInHome : linksIn);
       }
     }
   }

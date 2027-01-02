@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import type { ManagedSettings } from "../policy/managedSettings.ts";
+import { accountFolders } from "./piAccountFolders.ts";
 
 /**
  * Names the Pi folder limits someone chose other than Anywhere: the default, a project's. It answers
@@ -24,6 +25,19 @@ import type { ManagedSettings } from "../policy/managedSettings.ts";
  * stop half-way ends in a question and never in a lost limit.
  */
 export const piLimitRecord = (settingsPath: string) => settingsPath + ".pi-limit-3229";
+
+/**
+ * The settings file is gone and a limit was chosen. Only the person's answer may make a new file: one
+ * that T3 writes by itself would hide that the old one is missing.
+ */
+export const settingsFileLost = Effect.fn("settingsFileLost")(function* (
+  fs: FileSystem.FileSystem,
+  settingsPath: string,
+) {
+  // One that is there but cannot be looked at is not lost.
+  if (yield* fs.exists(settingsPath).pipe(Effect.orElseSucceed(() => true))) return false;
+  return yield* fs.exists(piLimitRecord(settingsPath)).pipe(Effect.orElseSucceed(() => true));
+});
 
 type Limit = PiFolderPolicy["limit"];
 
@@ -34,6 +48,10 @@ export type PiPermissions =
       readonly t3Folders: ReadonlyArray<string>;
       /** The settings file under every name: a link can lead into a project. */
       readonly t3Files: ReadonlyArray<string>;
+      /** Where the agent accounts that the file names keep their settings. */
+      readonly agentFolders: ReadonlyArray<string>;
+      /** Nobody can tell what the file held, and no limit was chosen that T3 knows of. */
+      readonly damaged: boolean;
     }
   | { readonly stopped: string };
 
@@ -166,7 +184,14 @@ export const makePiLimit = Effect.fn("ForkSettings.makePiLimit")(function* (
     if (file === undefined)
       return {
         permissions:
-          recorded.length > 0 ? { stopped: lost } : { settings: settingsFor(undefined), ...t3 },
+          recorded.length > 0
+            ? { stopped: lost }
+            : {
+                settings: settingsFor(undefined),
+                ...t3,
+                agentFolders: [],
+                damaged: raw !== undefined,
+              },
         lost: recorded,
       };
     if ("badKey" in file)
@@ -185,12 +210,22 @@ export const makePiLimit = Effect.fn("ForkSettings.makePiLimit")(function* (
     // A project's own lost limit stops Pi in that project only.
     const own = Object.fromEntries(missing.map((key) => [key, "only" as const]));
     const limits = { ...file.limits, ...own };
-    return { permissions: { settings: settingsFor({ ...file, limits }), ...t3 }, lost: missing };
+    const agentFolders = accountFolders(managed.withDefaults(file.parsed));
+    return {
+      permissions: {
+        settings: settingsFor({ ...file, limits }),
+        ...t3,
+        agentFolders,
+        damaged: false,
+      },
+      lost: missing,
+    };
   });
 
   const current = lock.withPermit(read);
   return {
     read: Effect.map(current, ({ permissions }) => permissions),
+    fileLost: settingsFileLost(fs, settingsPath),
     /**
      * Settings as the app shows them. A lost limit shows, and is saved, as Only the project: neither
      * an unrelated save nor an answer for the default may turn it into Anywhere. After a failed load,

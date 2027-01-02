@@ -1,4 +1,6 @@
+import { PI_LIMITS_UNREADABLE } from "@t3tools/contracts";
 import { msg } from "gt-i18n";
+import { withI18nMessage } from "./errors/translatable.ts";
 
 export const PI_FOLDER_CHOICES = [
   {
@@ -24,3 +26,13 @@ export const PI_FOLDER_CHOICES = [
 export const PI_FOLDER_NOTICE = msg(
   "Pi only. Other providers have different file controls. This check helps prevent mistakes. Build scripts and similar project files can still run later. With your home folder as the project, everything in it counts as inside. Online models receive the files they read. For confidential work, check your organization’s rules.",
 );
+/** The server's refusal to give a project a folder, in the person's language where it is shown. */
+export const withPiLimitText = <E>(error: E): E =>
+  error instanceof Error && error.message === PI_LIMITS_UNREADABLE
+    ? withI18nMessage(
+        error,
+        msg(
+          "T3 cannot read the saved Pi folder limits: repair or restore its settings file, or choose a limit in Settings → Threads → Pi folder limit, then try again.",
+        ),
+      )
+    : error;

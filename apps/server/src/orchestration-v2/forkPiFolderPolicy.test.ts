@@ -22,6 +22,7 @@ it.effect("uses the current project and worktree on resumes, forks and child cal
     const child = ThreadId.make("child");
     const settings = yield* ServerSettingsService;
     let present = true;
+    let shared = false;
     const resolve = yield* makePiFolderPolicy.pipe(
       Effect.provideService(ProjectionStoreV2, {
         getThread: (id: ThreadId) =>
@@ -35,6 +36,16 @@ it.effect("uses the current project and worktree on resumes, forks and child cal
           Effect.succeed(
             present ? Option.some({ title: "My app", workspaceRoot: "/repo" }) : Option.none(),
           ),
+        listShells: () =>
+          Effect.succeed([
+            ...(present ? [{ id: projectId, title: "My app", workspaceRoot: "/repo" }] : []),
+            ...(shared
+              ? [
+                  { id: ProjectId.make("same"), title: "Same folder", workspaceRoot: "/repo" },
+                  { id: ProjectId.make("tree"), title: "Worktree", workspaceRoot: "/worktree" },
+                ]
+              : []),
+          ]),
       } as never),
       Effect.provideService(WorkspaceFolders, {
         forThread: ({ worktreePath }: { worktreePath: string | null }) =>
@@ -51,12 +62,14 @@ it.effect("uses the current project and worktree on resumes, forks and child cal
       roots: ["/repo", "/docs"],
       t3Folders: [],
       t3Files: [],
+      agentFolders: [],
     });
     assert.deepEqual(yield* resolve(child), {
       limit: "ask",
       roots: ["/worktree"],
       t3Folders: [],
       t3Files: [],
+      agentFolders: [],
     });
     assert.equal((yield* resolve(fork))?.limit, "only");
     assert.isUndefined((yield* resolve(fork))?.stopped);
@@ -71,6 +84,17 @@ it.effect("uses the current project and worktree on resumes, forks and child cal
     present = true;
     assert.include((yield* resolve(parent))?.stopped, `select the project "My app"`);
     assert.equal((yield* resolve(fork))?.limit, "anywhere");
+    shared = true;
+    // Another project at the same folder, or at the thread's worktree, counts when it is stricter.
+    yield* settings.updateSettings({
+      projectSettingsOverrides: {
+        [projectId]: { piFolderLimit: "anywhere" },
+        [ProjectId.make("same")]: { piFolderLimit: "ask" },
+        [ProjectId.make("tree")]: { piFolderLimit: "only" },
+      },
+    });
+    assert.equal((yield* resolve(parent))?.limit, "ask");
+    assert.include((yield* resolve(child))?.stopped, `select the project "Worktree"`);
   }).pipe(Effect.provide(ServerSettingsService.layerTest())),
 );
 
@@ -80,7 +104,7 @@ it.effect("finds the limit of a folder from the closest project or worktree arou
     const sql = yield* SqlClient.SqlClient;
     const settings = yield* ServerSettingsService;
     const base = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
-    for (const folder of ["free/nested/src", "free/src", "docs", "trees/one", "other"])
+    for (const folder of ["free/nested/src", "free/src", "docs", "trees/one", "other", "apart/src"])
       yield* fs.makeDirectory(`${base}/${folder}`, { recursive: true });
     yield* fs.symlink(`${base}/free/nested`, `${base}/link`);
     const time = "2026-01-01T00:00:00.000Z";
@@ -96,6 +120,7 @@ it.effect("finds the limit of a folder from the closest project or worktree arou
       })}`;
     yield* add("free", `${base}/free`, [{ name: "docs", path: `${base}/docs` }]);
     yield* add("asks", `${base}/free/nested`, [{ name: "docs", path: `${base}/docs` }]);
+    yield* add("apart", `${base}/apart`);
     yield* sql`INSERT INTO orchestration_v2_projection_threads ${sql.insert({
       thread_id: "t",
       project_id: "asks",
@@ -114,7 +139,9 @@ it.effect("finds the limit of a folder from the closest project or worktree arou
     yield* settings.updateSettings({
       projectSettingsOverrides: { [ProjectId.make("asks")]: { piFolderLimit: "ask" } },
     });
-    assert.equal(yield* limit("free/src"), "anywhere");
+    // It shares a folder with the project that asks.
+    assert.equal(yield* limit("free/src"), "ask");
+    assert.equal(yield* limit("apart/src"), "anywhere");
     assert.equal(yield* limit("free/nested/src"), "ask");
     assert.equal(yield* limit("link"), "ask");
     assert.equal(yield* limit("trees/one"), "ask");
@@ -141,9 +168,14 @@ it.effect("finds the limit of a folder from the closest project or worktree arou
     assert.equal(yield* limit("other"), "ask");
     yield* settings.updateSettings({
       piFolderLimit: "only",
-      projectSettingsOverrides: { [ProjectId.make("free")]: { piFolderLimit: "anywhere" } },
+      projectSettingsOverrides: {
+        [ProjectId.make("free")]: { piFolderLimit: "anywhere" },
+        [ProjectId.make("apart")]: { piFolderLimit: "anywhere" },
+      },
     });
-    assert.equal(yield* limit("free/src"), "anywhere");
+    assert.equal(yield* limit("apart/src"), "anywhere");
+    // The project that shares a folder follows the default, which is stricter.
+    assert.equal(yield* limit("free/src"), "only");
     assert.equal(yield* limit("other"), "only");
     // No answer about the projects is no permission.
     yield* sql`DROP TABLE projection_projects`;

@@ -20,6 +20,9 @@ export const sweep = Effect.gen(function* () {
   const serverSettings = yield* Settings.ServerSettingsService;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
 
+  // Fork: a limit that cannot be read is the person's to answer. This would save a new file over it.
+  const permissions = yield* serverSettings.permissionSettings ?? Effect.undefined;
+  if (permissions && "stopped" in permissions) return;
   const settings = yield* serverSettings.getSettings;
   const projects = yield* projectStore.list({ includeDeleted: true });
   const projectsById = new Map<string, ProjectStore.ProjectRow>(

@@ -6,7 +6,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as PiAgent from "@earendil-works/pi-coding-agent";
-import { assert, describe, it } from "@effect/vitest";
+import { afterAll, assert, beforeAll, describe, it } from "@effect/vitest";
 import { DEFAULT_SERVER_SETTINGS, ThreadId } from "@t3tools/contracts";
 import * as NodeCryptoLayer from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -109,6 +109,19 @@ const walk = (folder) => {
 walk(target);
 process.exit(found ? 0 : 1);
 `;
+/** Pi's own folder, with the search programs Pi keeps there. Only their names count here. */
+const EXE = NodePath.sep === "\\" ? ".exe" : "";
+let agentDir = "";
+const plant = async (folder: string, ...names: string[]) => {
+  await NodeFSP.mkdir(folder, { recursive: true });
+  for (const name of names)
+    await NodeFSP.writeFile(NodePath.join(folder, name + EXE), "", { mode: 0o755 });
+};
+beforeAll(async () => {
+  agentDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pi-agent-"));
+  await plant(NodePath.join(agentDir, "bin"), "rg", "fd");
+});
+afterAll(() => NodeFSP.rm(agentDir, { recursive: true, force: true }));
 const ripgrep = (args: readonly string[]) => ["-e", RIPGREP, "x", ...args];
 
 async function bridge(
@@ -117,7 +130,9 @@ async function bridge(
   windows = false,
   limit = "ask",
   inactive: readonly string[] = [],
+  own: { readonly agentDir?: string; readonly path?: string } = {},
 ) {
+  const started: Array<{ program: string; args: string[]; cwd: unknown }> = [];
   const handlers = new Map<string, Call>();
   const builtins = [...files, "bash", "powershell"].map((name) => ({
     name,
@@ -127,7 +142,7 @@ async function bridge(
   let active = builtins.map((tool) => tool.name).filter((name) => !inactive.includes(name));
   await mcpExtensionScript.runInNewContext({
     process: {
-      env: { T3_PI_RUNTIME_MODE: mode, T3_PI_MCP_EXTENSION_PATH: EXTENSION },
+      env: { T3_PI_RUNTIME_MODE: mode, T3_PI_MCP_EXTENSION_PATH: EXTENSION, PATH: own.path },
       argv: ["pi", "--no-approve"],
       platform: windows || NodePath.sep === "\\" ? "win32" : "posix",
       cwd: () => cwd,
@@ -136,13 +151,23 @@ async function bridge(
     NodeOS,
     NodeURL,
     NodeCrypto,
-    NodeFSP: windows ? { ...NodeFSP, stat: async () => ({ isDirectory: () => false }) } : NodeFSP,
+    NodeFSP: windows
+      ? {
+          ...NodeFSP,
+          access: async () => {},
+          realpath: async (path: string) => path,
+          stat: async () => ({ isDirectory: () => false, isFile: () => true }),
+        }
+      : NodeFSP,
     NodeChildProcess: {
-      spawn: (_program: string, args: string[], options: NodeChildProcess.SpawnOptions) =>
-        NodeChildProcess.spawn(process.execPath, ripgrep(args), options),
+      spawn: (program: string, args: string[], options: NodeChildProcess.SpawnOptions) => {
+        started.push({ program, args, cwd: options.cwd });
+        return NodeChildProcess.spawn(process.execPath, ripgrep(args), options);
+      },
     },
     Buffer,
     ...PiAgent,
+    getAgentDir: () => own.agentDir ?? agentDir,
     createGrepToolDefinition: (folder: string) => ({
       ...PiAgent.createGrepToolDefinition(folder),
       execute: async (_id: string, input: { pattern: string }) => ({
@@ -221,6 +246,7 @@ async function bridge(
   await start();
   const message = () => handlers.get("turn_start")?.(undefined as never, ctx);
   return {
+    started,
     active: () => active,
     state,
     prompts,
@@ -734,12 +760,158 @@ describe("Pi folder questions", () => {
       assert.match(await decide(root, "sub/a", swap), /^ask:.*another place/);
     }));
 
+  it("asks when a file gets a second name while Git is asked", () =>
+    inFolder(async (base, root) => {
+      const link = async () => {
+        await NodeFSP.link(NodePath.join(base, "secret"), NodePath.join(root, "new"));
+        return [];
+      };
+      assert.match(await decide(root, "new", link), /^ask:.*hard link/);
+    }));
+
+  it("asks before Pi changes what a link deeper in the Git folder leads to", () =>
+    inFolder(async (_base, root) => {
+      const git = NodePath.join(root, ".git");
+      gitIn(root)("init", "-q");
+      await NodeFSP.mkdir(NodePath.join(git, "info"), { recursive: true });
+      // A submodule can be named as one of Git's own folders.
+      const folders = ["info", "modules/group/lib", "modules/objects", "worktrees/one"];
+      for (const folder of folders)
+        await NodeFSP.mkdir(NodePath.join(git, folder), { recursive: true });
+      for (const folder of folders.slice(1))
+        await NodeFSP.writeFile(NodePath.join(git, folder, "HEAD"), "ref: refs/heads/main\n");
+      const links = [
+        ["info/attributes", "attributes"],
+        ["modules/group/lib/config", "lib"],
+        ["modules/objects/config", "objects"],
+        ["worktrees/one/config.worktree", "tree"],
+        // Git's own data is not searched.
+        ["objects/aa", "data"],
+      ] as const;
+      // Folders stand in for the files: every system lets a test link those.
+      for (const [from, to] of links) {
+        await NodeFSP.mkdir(NodePath.join(root, to));
+        await NodeFSP.symlink(NodePath.join(root, to), NodePath.join(git, from), "junction");
+      }
+      const { call, prompts } = await bridge(root);
+      for (const [, to] of links.slice(0, -1)) {
+        assert.isTrue((await call("write", { path: to + "/file" }))?.block, to);
+        assert.match(prompts.at(-1)!, /Git runs commands/);
+      }
+      assert.isUndefined(await call("write", { path: "data/file" }));
+    }));
+
+  it("asks before Pi changes the settings of an account that T3's settings name", () =>
+    inFolder(async (base, root) => {
+      const account = NodePath.join(base, "work-account");
+      await NodeFSP.mkdir(NodePath.join(root, "dots"));
+      await NodeFSP.mkdir(account);
+      await NodeFSP.symlink(
+        NodePath.join(root, "dots"),
+        NodePath.join(account, "skills"),
+        "junction",
+      );
+      const { call, state, prompts } = await bridge(root);
+      assert.isUndefined(await call("write", { path: "dots/SKILL.md" }));
+      const policy = { limit: "ask", roots: [root] };
+      state.policy = JSON.stringify({ ...policy, agentFolders: [account] });
+      assert.isTrue((await call("write", { path: "dots/SKILL.md" }))?.block);
+      assert.match(prompts.at(-1)!, /Agents load/);
+      assert.isUndefined(await call("write", { path: "src/a.ts" }));
+    }));
+
+  // Windows has no such modes, and the administrator reads everything.
+  it.skipIf(NodePath.sep === "\\" || process.getuid?.() === 0)(
+    "names a home folder that cannot be read",
+    () =>
+      inFolder(async (base, root) => {
+        const locked = NodePath.join(base, "locked");
+        await NodeFSP.mkdir(locked, { mode: 0o000 });
+        await withHome(locked, async () => {
+          const { call, prompts } = await bridge(root);
+          assert.isTrue((await call("write", { path: "a.ts" }))?.block);
+          assert.match(prompts.at(-1)!, /locked[^ ]* cannot be read/);
+        });
+      }),
+  );
+
+  it("does not read an agent's run data, also not through a link", () =>
+    inFolder(async (base, root) => {
+      const atMost: typeof protectedPlaces = (roots, folder) =>
+        protectedPlaces(roots, folder, [NodePath.join(base, "profile")], 20);
+      const data = NodePath.join(base, "data");
+      await NodeFSP.mkdir(data);
+      for (let index = 0; index < 30; index++)
+        await NodeFSP.writeFile(NodePath.join(data, String(index)), "");
+      const app = NodePath.join(base, "profile", "antigravity-acp");
+      for (const name of ["brain", "conversations"])
+        await NodeFSP.cp(data, NodePath.join(app, name), { recursive: true });
+      await NodeFSP.symlink(data, NodePath.join(base, "profile", "sessions"), "junction");
+      await NodeFSP.mkdir(NodePath.join(root, "servers"));
+      await NodeFSP.symlink(NodePath.join(root, "servers"), NodePath.join(app, "mcp"), "junction");
+      await withHome(base, async () => {
+        assert.equal(await decide(root, "a.ts", atMost), "allow");
+        assert.match(await decide(root, "servers/a.json", atMost), /^ask:Agents load/);
+      });
+    }));
+
+  it("starts the search program by its full name, never in or from the project", () =>
+    inFolder(async (base, root) => {
+      const bin = NodePath.join(base, "bin");
+      const empty = NodePath.join(base, "empty");
+      await plant(bin, "rg", "fd");
+      const own = await bridge(root);
+      assert.isUndefined(await own.call("grep", { pattern: "x", glob: "src/[ab]/*.ts" }));
+      const at = NodePath.parse(root).root;
+      const from = NodePath.relative(at, root).split(NodePath.sep).join("/");
+      assert.deepEqual(
+        own.started.map(({ program, cwd }) => [program, cwd]),
+        [0, 1].map(() => [NodePath.join(agentDir, "bin", "rg" + EXE), at]),
+      );
+      assert.include(own.started[0]!.args, `/${from}/src/[ab]/*.ts`);
+      const path = [bin, NodePath.join(root, "tools")].join(NodePath.delimiter);
+      const open = () => bridge(root, "full-access", false, "ask", [], { agentDir: empty, path });
+      // The computer's own program is found before the project's.
+      await plant(NodePath.join(root, "tools"), "rg", "fd");
+      const outside = await open();
+      for (const name of ["grep", "find"])
+        assert.isUndefined(await outside.call(name, { pattern: "x" }), name);
+      assert.equal(outside.started[0]!.program, NodePath.join(bin, "rg" + EXE));
+      // Windows starts the one in the folder Pi works in. Elsewhere only PATH counts.
+      await plant(root, "rg", "fd");
+      const windows = NodePath.sep === "\\";
+      const beside = await open();
+      for (const name of ["grep", "find"])
+        assert.equal(
+          (await beside.call(name, { pattern: "x" }))?.block,
+          windows || undefined,
+          name,
+        );
+      await NodeFSP.rm(bin, { recursive: true });
+      const planted = await open();
+      for (const [name, program] of [
+        ["grep", "rg"],
+        ["find", "fd"],
+      ] as const) {
+        assert.isTrue((await planted.call(name, { pattern: "x" }))?.block, name);
+        assert.match(planted.prompts.at(-1)!, /starts a program that is in the project folder/);
+        const question = planted.prompts.at(-1)!.split("\n")[0]!;
+        assert.isTrue(
+          question.endsWith(
+            JSON.stringify(NodePath.join(root, windows ? "" : "tools", program + EXE)),
+          ),
+          question,
+        );
+      }
+      assert.equal(planted.started.length, 0);
+    }));
+
   it("counts only folders of settings, and names the one that holds too much", () =>
     inFolder(async (_base, root) => {
       const atMost =
         (most: number): typeof protectedPlaces =>
         (roots, folder) =>
-          protectedPlaces(roots, folder, most);
+          protectedPlaces(roots, folder, [], most);
       await withHome(root, async () => {
         for (let index = 0; index < 5; index++)
           await NodeFSP.writeFile(NodePath.join(root, `${index}.txt`), "");

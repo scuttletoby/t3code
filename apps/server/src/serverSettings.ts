@@ -1292,6 +1292,8 @@ const make = Effect.gen(function* () {
           : migrateLegacyProviderSettings(settings, legacyProviders, yield* readProviderHistory),
       ),
     );
+    // Fork: no new file over one that went missing with the Pi folder limits in it.
+    if (yield* piLimit.fileLost) return { settings: loaded, parseFailure };
     const folded = settingsFileTrusted
       ? foldLegacyProjectSettings(loaded, legacyProjectRows)
       : loaded;
