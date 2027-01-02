@@ -15,7 +15,8 @@ What it does about it:
   project's scheduled workflow would open), once per release; a bump pull request closed without merging is
   reported, never reopened. It also runs, as this user, the release's own installer of each kit in "userKits" that is
   not on that release, unless that release changes nothing in it: from a tree of the protected release tip only, and
-  a failed (kit, release) once;
+  a failed (kit, release) once. A kit whose user-kit.json names kits it "needs" comes after them, and waits while one
+  of them is not on that release;
 - `kits --apply` (root, the system timer): checks the protected release tip once, runs each kit's installer
   from that release and its self-check, and on failure restores the previous copy from disk. A failed (kit, release)
   is not tried again until a newer release.
@@ -785,6 +786,37 @@ def user_kit_state(cfg, kit, rec, latest, today):
     return 'current' if rec.get('result') == 'installed' and os.path.isdir(user_kit_folder(kit)) else 'behind'
 
 
+def user_kit_needs(top, name):
+    """The kits that must be on the release before this one: its user-kit.json there, {"needs": ["KIT"]}."""
+    try:
+        with open(os.path.join(top, 'fork-kit', name, 'user-kit.json'), encoding='utf-8') as f:
+            return [str(n) for n in json.load(f)['needs']]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Unreadable(f'fork-kit/{name}/user-kit.json: {e!r}') from None
+
+
+def user_kit_waits(cfg, needs, records, latest, today):
+    """Why a kit with these needs is not installed now; '' when nothing is in its way."""
+    listed = {k['dir']: k for k in cfg['userKits']}
+    for n in needs:
+        state = user_kit_state(cfg, listed[n], records.get(n) or {}, latest, today) if n in listed else ''
+        if state != 'current':
+            return f'it needs {n} on this release first, and {n} is {state or "not in userKits"}'
+    return ''
+
+
+def needs_first(kits, needs):
+    """The kits in their own order, but each one after those it needs."""
+    left = list(kits)
+    while left:
+        names = {k['dir'] for k in left}
+        k = next((k for k in left if not names & set(needs[k['dir']])), left[0])
+        left.remove(k)
+        yield k
+
+
 def user_kit_folder(kit):
     return expand(f'~/.local/share/fork-kit/{kit["dir"]}')
 
@@ -824,9 +856,15 @@ def check_user_kits(cfg, latest, today, records):
     out = []
     for k in cfg['userKits']:
         rec = records.get(k['dir']) or {}
-        out.append({'kit': k['dir'], 'sha': rec.get('runs', ''), 'status': user_kit_state(cfg, k, rec, latest, today),
-                    **({'tried': rec.get('sha', ''), 'at': rec.get('at', ''), 'error': rec.get('error', '')}
-                       if rec.get('result') == 'failed' else {})})
+        row = {'kit': k['dir'], 'sha': rec.get('runs', ''), 'status': user_kit_state(cfg, k, rec, latest, today)}
+        held_up = rec.get('waits') or {}
+        why = (row['status'] == 'behind' and held_up.get('sha') == latest['sha']
+               and user_kit_waits(cfg, held_up['needs'], records, latest, today))
+        if why:
+            row.update(status='waiting', tried=latest['sha'], at=held_up['at'], error=why)
+        elif rec.get('result') == 'failed':
+            row.update(tried=rec.get('sha', ''), at=rec.get('at', ''), error=rec.get('error', ''))
+        out.append(row)
     return out
 
 
@@ -835,26 +873,36 @@ def apply_user_kits(env, cfg, latest, tags, records, now, parent, save):
     installers check the new copy and the settings before they change anything and put the old copy back on an error,
     so a failure leaves the kit as it was. save() writes `records` before and after each install: a run stopped
     half-way is done again, a failed one waits for a newer release or other args. A release that is made of the same
-    files as the last good install, whose copy is still as that install left it, only moves the record (#3388)."""
+    files as the last good install, whose copy is still as that install left it, only moves the record (#3388).
+    A kit that waits for one it needs keeps its copy and its record, with "waits" added: what it needs at this release,
+    so the next ticks see without a download whether it still waits."""
     for gone in set(records) - {k['dir'] for k in cfg['userKits']}:
         del records[gone]
     today = now.date().isoformat()
-    todo = [k for k in cfg['userKits']
-            if user_kit_state(cfg, k, records.get(k['dir']) or {}, latest, today) == 'behind']
-    if not todo:
+    if all(row['status'] != 'behind' for row in check_user_kits(cfg, latest, today, records)):
         return
     if os.geteuid() == 0:
         raise Unreadable('root installs no kit of a user: run fork-align tick as the user')
     if latest['sha'] != latest['releaseTip']:
         return                                       # the tag is there before the branch moved: the next tick
     with release_tree(env, cfg['source'], parent, latest, tags, root=False) as top:
-        for k in todo:
+        needs = {k['dir']: user_kit_needs(top, k['dir']) for k in cfg['userKits']}
+        for k in needs_first(cfg['userKits'], needs):
             name, was = k['dir'], records.get(k['dir']) or {}
+            if user_kit_state(cfg, k, was, latest, today) != 'behind':
+                continue
             source, runs = user_kit_source(top, name), was.get('runs', '')
             if (source and was.get('copy') and (was.get('result'), was.get('args'), was.get('source')) == (
                     'installed', k['args'], source) and was['copy'] == files_id(user_kit_folder(k))):
                 was.update(sha=latest['sha'], runs=latest['sha'])
+                was.pop('waits', None)
                 save()
+                continue
+            if user_kit_waits(cfg, needs[name], records, latest, today):
+                if (was.get('waits') or {}).get('sha') != latest['sha']:
+                    records[name] = {**was, 'waits': {'sha': latest['sha'], 'needs': needs[name],
+                                                      'at': now.isoformat()}}
+                    save()
                 continue
             rec = records[name] = {'result': 'installing', 'sha': latest['sha'], 'args': k['args'], 'runs': runs,
                                    'at': now.isoformat()}
@@ -963,7 +1011,8 @@ def report(r):
                          + ('' if k['managed'] else ' (no upgrade configured)') + ' |')
     for k in r.get('userKits') or []:
         lines.append(f'- user kit {k["kit"]}: {k["status"]}, runs {k["sha"][:12] or "an unknown release"}'
-                     + (f'; {k["tried"][:12]} was not installed: {k["error"]}' if k['status'] == 'failed' else ''))
+                     + (f'; {k["tried"][:12]} was not installed: {k["error"]}'
+                        if k['status'] in ('failed', 'waiting') else ''))
     apply = r.get('kitApply') or {}
     for name, a in sorted((apply.get('kits') or {}).items()):
         if a.get('result') not in (None, 'installed', 'current'):

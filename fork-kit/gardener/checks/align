@@ -75,6 +75,10 @@ for k in r.get('userKits') or []:
              f'installed, {k.get("sha", "")[:12] or "the copy from before"} still runs: {k.get("error", "")}',
              where=k['kit'], key=k['kit'],
              fix='read the error and fix its settings; the next release, or other "args", tries again')
+    elif k.get('status') == 'waiting':
+        emit('align.user-kit-waits', 'warn', f'kit {k["kit"]} of this user stays on '
+             f'{k.get("sha", "")[:12] or "the copy from before"}: {k.get("error", "")}', where=k['kit'], key=k['kit'],
+             fix='list the kit it needs in userKits, or end its hold or failure; the next tick then installs both')
 t3 = r.get('t3') or {}
 if t3.get('status') == 'behind':
     emit('align.t3-behind', 'warn', f'T3 runs {t3.get("active")}, latest release {t3.get("latest")}', where='t3',

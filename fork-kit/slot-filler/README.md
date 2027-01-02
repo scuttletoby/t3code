@@ -9,8 +9,8 @@ check failed gets one fix-red writer ([Red PRs](#red-prs)). With a focus it star
 and one area's work is one unit: one pull request for its issues, one lens run for its ready lens items ([Focus and
 areas](#focus-and-areas)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
-Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or copy the matching
-[`common/`](../common/) directory alongside `bin/` so the filler and its hosted job counter stay in sync.
+Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or [install](#install) it: the
+installed copy has the matching [`common/`](../common/) beside it.
 Run its tests with `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
 ## How it starts a task
@@ -1864,11 +1864,31 @@ starts while they work.
 
 ## Install
 
+```sh
+fork-kit/slot-filler/bin/slot-filler-user-install [--config FILE]   # install, or update to this checkout
+fork-kit/slot-filler/bin/slot-filler-user-install --uninstall       # settings, queue, state and jobs stay
+```
+
+Or list `{ "dir": "slot-filler" }` in
+[fork-align's `userKits`](../gardener/README.md#fork-align-every-repository-and-machine-on-the-latest-release) so it
+follows each release. Linux and macOS, as the user whose T3 and queue it uses. Windows is refused: a Windows PC gets
+its work from a linked Linux or macOS machine.
+
+- **The copy:** both tools and the `common/` they import, in `~/.local/share/fork-kit/slot-filler`, switched as one
+  folder. The commands `~/.local/lib/slot-filler/slot-filler` and `.../catch-up-rebase` become links to it, so units and
+  other kits keep their paths. A copy an older installer left at those paths is replaced; its `~/.local/lib/common`
+  is no longer used.
+- **Your settings stay:** no install writes the config, also not to add a new key; a key that is missing has its
+  default ([Config](#config)). The new copy first reads the config: a key it does not know is ignored, and with a
+  value it refuses (or with no config) nothing is installed and the old copy keeps running.
+- **Your jobs stay:** the installer starts, stops and changes no unit.
+- **Run again or stopped half-way:** the same result; each command is the old or the new copy, and both are whole.
+
 Install this filler before a config without `maxAgents`: an older filler reads a missing `maxAgents` as 0 and
 starts nothing. A linked machine without `maxAgents` also waits until this machine's T3 has the memory route.
 
 The units belong to the machine's private config: a user service running
-`/usr/bin/python3 -I -B <path>/bin/slot-filler run --if-due --config <config>` (`Type=oneshot`), a path unit that starts it
+`/usr/bin/python3 -I -B %h/.local/lib/slot-filler/slot-filler run --if-due --config <config>` (`Type=oneshot`), a path unit that starts it
 when the queue or backlog folder changes (`PathChanged=`, so a queued item runs it at once) and when a delegated
 child ends (`PathChanged=<T3 home>/userdata/agent-ended.json`: T3 writes that file beside its
 `server-runtime.json` each time one ends, so the freed slot fills at once), and a timer with

@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""slot-filler-user-install: the slot filler and catch-up-rebase for this user (fork-kit/slot-filler/README.md).
+
+  slot-filler-user-install [--config FILE]
+  slot-filler-user-install --uninstall
+
+Copies both tools and the common/ they import to ~/.local/share/fork-kit/slot-filler, and makes the commands in
+~/.local/lib/slot-filler (what units and other kits name) links to that copy. The settings (default:
+~/.config/slot-filler/config.json) are only read: no install writes, adds or removes a key. First the new copy reads
+them, beside the old one; refused, and nothing is installed. Then the whole folder is switched, and an error puts
+everything back. It starts, stops and changes no job: the units belong to the machine. Run again: updates the copy.
+--uninstall takes the links and the copy away and leaves the settings, the queue and the state. No root. Linux and
+macOS; Windows is refused.
+Exit 0 done, 2 refused or an error.
+"""
+import argparse, glob, os, shutil, subprocess, sys
+
+sys.dont_write_bytecode = True
+KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+COMMON = os.path.join(os.path.dirname(KIT), 'common')
+sys.path.insert(0, COMMON)
+import user_kit  # noqa: E402
+
+HOME_DIR = ('.local', 'share', 'fork-kit', 'slot-filler')
+COMMANDS = ('.local', 'lib', 'slot-filler')
+# what each tool is asked first: it reads all settings, asks nobody and writes nothing
+TOOLS = {'slot-filler': ['tier-families'], 'catch-up-rebase': ['--status']}
+
+
+class Refused(Exception):
+    pass
+
+
+def files():
+    """All of common/*.py: a list of the imports would miss the next one, and the filler then does not start."""
+    return {f'bin/{name}': os.path.join(KIT, 'bin', name) for name in TOOLS} | {
+        f'common/{os.path.basename(path)}': path for path in glob.glob(os.path.join(glob.escape(COMMON), '*.py'))}
+
+
+def check(folder, config, run):
+    """Each tool runs as units and other kits run it: by its own first line, which may name another Python than ours."""
+    for name, args in TOOLS.items():
+        argv = [os.path.join(folder, 'bin', name), '--config', config, *args]
+        try:
+            done = run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        except OSError as ex:
+            raise Refused(f'the new {name} does not start, nothing installed: {ex.strerror}') from None
+        if done.returncode:
+            why = (done.stderr or done.stdout).strip()[-500:]
+            raise Refused(f'the new {name} refused the settings, nothing installed: {why}')
+
+
+def install(config, home, platform=sys.platform, run=subprocess.run):
+    if platform == 'win32':
+        raise Refused('The slot filler does not run on Windows yet. Nothing was installed. It can start work on a '
+                      'Windows PC from a linked Linux or macOS machine.')
+    if platform not in ('linux', 'darwin'):
+        raise Refused(f'The slot filler needs Linux or macOS, not {platform}. Nothing was installed.')
+    if os.geteuid() == 0:
+        raise Refused('run it as the user whose T3 and queue it uses, not as root')
+    config = os.path.abspath(os.path.expanduser(config))
+    if not os.path.isfile(config):
+        raise Refused(f'there are no settings at {config}. Nothing was installed. Write them first '
+                      '(fork-kit/slot-filler/README.md, Config), or name them with --config.')
+    dest = os.path.join(home, *HOME_DIR)
+    with user_kit.Install(dest) as kit:
+        check(kit.stage(files()), config, run)
+        kit.switch()
+        for name in TOOLS:
+            kit.link(os.path.join(dest, 'bin', name), os.path.join(home, *COMMANDS, name))
+    print(f'installed in {dest}; the commands are in {os.path.join(home, *COMMANDS)}. The settings and the jobs of '
+          'this machine are as they were.')
+
+
+def uninstall(home):
+    dest = os.path.join(home, *HOME_DIR)
+    for name in TOOLS:
+        path = os.path.join(home, *COMMANDS, name)
+        if os.path.islink(path) and os.readlink(path) == os.path.join(dest, 'bin', name):
+            os.unlink(path)
+    if os.path.isdir(dest) and not os.path.islink(dest):
+        shutil.rmtree(dest)
+    print('uninstalled; the settings, the queue, the state and the jobs of this machine stay')
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog='slot-filler-user-install')
+    parser.add_argument('--config', metavar='FILE', default='~/.config/slot-filler/config.json')
+    parser.add_argument('--uninstall', action='store_true')
+    args = parser.parse_args(argv)
+    try:
+        home = os.path.expanduser('~')
+        uninstall(home) if args.uninstall else install(args.config, home)
+        return 0
+    except (Refused, OSError) as ex:
+        print(f'slot-filler-user-install: {ex}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

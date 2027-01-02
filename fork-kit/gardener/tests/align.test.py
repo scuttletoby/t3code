@@ -840,6 +840,76 @@ class UserKits(Base):
         self.stop = False
         self.assertEqual((self.kit(self.tick())['status'], self.installed()), ('current', SHA[8]))
 
+    def two_kits(self, *dirs):
+        """Stand-in installers of `dirs`; in every release nightly-audit needs slot-filler. self.broken: releases
+        whose slot-filler does not install."""
+        self.cfg['userKits'] = align.parse({'source': SRC, 'userKits': [{'dir': d} for d in dirs]}, 'test')['userKits']
+        self.broken = set()
+        with open(os.path.join(os.path.dirname(KIT), 'nightly-audit', 'user-kit.json'), 'rb') as f:
+            needs = f.read()
+
+        def archive(repo, sha, path, mirror):
+            self.env.calls.append(('archive', sha))
+            files = {'common/a.py': b'', 'nightly-audit/user-kit.json': needs}
+            for name in ('nightly-audit', 'slot-filler'):
+                fails = name == 'slot-filler' and sha in self.broken
+                files[f'{name}/bin/{name}-user-install'] = (
+                    f'import os, sys\nif {fails}: sys.exit("no room")\n'
+                    f'd = os.path.expanduser("~/.local/share/fork-kit/{name}")\nos.makedirs(d, exist_ok=True)\n'
+                    f'open(os.path.join(d, "tool"), "w").write("{self.text.get((name, sha), sha)}")\n').encode()
+            with tarfile.open(path, 'w:gz') as t:
+                for name, data in files.items():
+                    info = tarfile.TarInfo(f'fork-{sha}/fork-kit/{name}')
+                    info.size = len(data)
+                    t.addfile(info, io.BytesIO(data))
+        self.env.archive = archive
+
+        def run(args, **kw):
+            self.installs.append(os.path.basename(args[3]).removesuffix('-user-install'))
+            return subprocess.run(args, cwd=kw['cwd'], capture_output=True, text=True)
+        self.env.run = run
+
+    def states(self):
+        """({kit: (status, the release it runs)}, why nightly-audit is not installed) after a tick."""
+        result = self.tick()
+        self.assertEqual(result['errors'], [])
+        return {k['kit']: (k['status'], k['sha']) for k in result['userKits']}, \
+            next(k.get('error', '') for k in result['userKits'] if k['kit'] == 'nightly-audit')
+
+    def test_a_kit_is_installed_after_the_one_it_needs_and_waits_while_that_one_is_not_there(self):
+        self.two_kits('nightly-audit', 'slot-filler')
+        self.release(6)
+        self.states()
+        self.assertEqual(self.installs, ['slot-filler', 'nightly-audit'])
+        self.release(7)
+        self.broken = {SHA[7]}
+        for _ in range(2):                                          # told why, tried once, no download per tick
+            states, why = self.states()
+            self.assertEqual(states, {'slot-filler': ('failed', SHA[6]), 'nightly-audit': ('waiting', SHA[6])})
+            self.assertEqual(why, 'it needs slot-filler on this release first, and slot-filler is failed')
+        self.assertEqual(self.installs[2:], ['slot-filler'])
+        self.assertEqual([c[1] for c in self.env.calls if c[0] == 'archive'], [SHA[6], SHA[7]])
+        self.assertEqual(sorted(f['id'] for f in self.findings()), ['align.user-kit-failed', 'align.user-kit-waits'])
+        self.release(8)
+        self.assertEqual(self.states(), ({k: ('current', SHA[8]) for k in ('slot-filler', 'nightly-audit')}, ''))
+        self.assertEqual(self.installs[3:], ['slot-filler', 'nightly-audit'])
+        self.release(9)                                             # only slot-filler changed, and it does not install
+        self.broken, self.text = {SHA[9]}, {('nightly-audit', SHA[9]): SHA[8]}
+        self.assertEqual(self.states()[0], {'slot-filler': ('failed', SHA[8]), 'nightly-audit': ('current', SHA[9])})
+
+    def test_a_waiting_kit_goes_on_when_the_reason_is_gone(self):
+        self.two_kits('nightly-audit')
+        self.release(7)
+        self.assertEqual(self.states(), ({'nightly-audit': ('waiting', '')}, 'it needs slot-filler on this release '
+                                         'first, and slot-filler is not in userKits'))
+        self.assertEqual(self.installs, [])
+        self.two_kits('nightly-audit', 'slot-filler')
+        self.cfg['holds'] = [{'what': 'kit:slot-filler', 'until': day(3), 'why': 'x'}]
+        self.assertIn('slot-filler is held', self.states()[1])
+        self.cfg['holds'] = []
+        self.assertEqual(self.states()[0], {k: ('current', SHA[7]) for k in ('slot-filler', 'nightly-audit')})
+        self.assertEqual(self.installs, ['slot-filler', 'nightly-audit'])
+
     def test_only_the_protected_tip_runs_never_as_root_or_on_hold(self):
         self.env.branch = {'protected': False, 'commit': {'sha': SHA[8]}}
         self.assertIn('not the protected ci-release tip', self.tick()['errors'][0])
