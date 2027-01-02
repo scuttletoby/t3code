@@ -73,6 +73,8 @@ class Inventory:
         self.native = set()
         self.bound = set()
         self.expected = set()
+        self.later = set()
+        self.fresh = set()
         self.registered = set()
         self.provider_scopes = set()
         self.unread = set()
@@ -192,8 +194,13 @@ class Inventory:
                 self.verified[identity] = stamps
 
     def track_retries(self, seen):
-        if self.busy:
+        if self.busy and os.name == "nt":
             self.counts["busy"] = len(self.busy)
+        elif self.busy:
+            # No schedule retries these sooner. Three missed captures in a row are a failure.
+            missed = {k for k in self.busy if self.retries[k] >= 3}
+            self.failed.update(missed)
+            self.counts["notCapturedYet"] += len(self.busy - missed)
         if seen is not None and self.write:
             # Let check distinguish loss from an item that appeared after this scan.
             seen.update(self.observed)
@@ -448,6 +455,10 @@ class Inventory:
         if os.name == "nt" and self.write and matched:
             self.retries.pop(identity, None)
 
+    def without_original(self):
+        known = self.bound | self.expected | self.later
+        return known - self.native - {item_name(k) for k in self.latest}
+
     def reconcile(self):
         absent = self.latest.keys() - self.observed.keys() - self.busy
         pruned = absent & self.pruned
@@ -476,9 +487,11 @@ class Inventory:
             missing=len(absent - pruned - archived),
             prunedEvents=len(pruned),
             nativeSessions=len(self.native),
-            unbound=len(self.native - self.bound),
+            unbound=len(self.native - self.bound - self.later),
             missingNative=len(self.bound - covered),
             missingHistory=len(self.expected - covered),
+            # Started after the scan read T3 and agent-history. The next scan expects an original.
+            notCapturedYet=len(self.later - self.bound - self.expected - covered),
         )
         self.absent_native = self.bound - covered
         self.absent_history = self.expected - covered
@@ -596,7 +609,8 @@ def incomplete(counts, ignore=()):
 def coverage_gap(receipt):
     capture, check = receipt["capture"], receipt["check"]
     if os.name != "nt":
-        return incomplete(capture) or incomplete(check)
+        # Check lists what was written after the capture. If it goes before the next one, that fails.
+        return incomplete(capture) or incomplete(check, ("pending",))
     if not check.get("attempts"):
         if check.get("pending", 0) != check.get("laterPending", 0):
             return True

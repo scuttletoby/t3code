@@ -522,9 +522,26 @@ still fail. Returning files are read again.
 `changedWhileRead` counts files that changed during a completed read. On POSIX capture keeps
 the bytes and the next scan reads the file again. The third consecutive change and
 each further change also count as `unverified`, as does disappearance before a
-verified read. Other gaps such as torn records, pending bytes or an unstable database
-snapshot still fail immediately. Older receipts have no breakdown. Treat an absent
+verified read. Other gaps such as torn records or a damaged database still fail
+immediately, and so do pending bytes when `check` runs on its own.
+Older receipts have no breakdown. Treat an absent
 `changedWhileRead` as zero and keep any reported failures.
+
+A session that starts while a scan runs is not a loss. The scan reads what T3 and
+agent-history know first, then lists the provider files, then looks once more for
+sessions that are new or had no file yet. T3 can know a session some seconds before its
+file exists, so a short scan waits up to 30 seconds for a session that no earlier scan
+stored. Only a session known at the start can count as
+`missingNative` or `missingHistory`. One that became known later and still has no file counts as
+`notCapturedYet`, which does not fail. The next scan knows it from the start, so it
+counts as missing if it still has no original.
+
+A Neon database that changes during the copy, has a rollback journal or has no conversation
+tables yet is read up to three times in one scan. After that the session counts as not
+captured yet: `notCapturedYet` on POSIX, `busy` with the usual early retry on Windows. It is not
+missing while the file exists. On POSIX the third capture in a row without a
+readable copy counts as `unverified`, as does a file that is gone before any capture read it.
+A damaged database, or an archived conversation that lost its tables, fails at once.
 
 Budget for source growth, old revisions, scratch space and a separate restore.
 
