@@ -1,5 +1,5 @@
 """checkout-cleanup on every kind of machine: a real run over real git repositories, with git and Python alone
-(cleanup.test.py needs a POSIX shell and fcntl). .github/workflows/fork-kit-windows.yml runs it on Windows and macOS.
+(cleanup.test.py needs a POSIX shell and fcntl). .github/workflows/fork-kit-windows.yml runs it on Windows.
 
   python3 -I -B fork-kit/checkout-cleanup/tests/portable.test.py
 """
