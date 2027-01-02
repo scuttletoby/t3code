@@ -1433,10 +1433,12 @@ def watch():
     os.makedirs(RUN, 0o755, exist_ok=True)
     fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
     known, roots, full = {}, {}, set()  # by the number the kernel gives each watched folder
-    # All programs of root share one allowance. Without any left, sshd lets nobody in and systemctl hangs: half stays free.
+    # All programs of root share one allowance. Without any left, sshd lets nobody in and systemctl hangs. So at most half
+    # is taken, and when the others need so much that it ends before that, half of ours is given back.
     most = int(text_of("/proc/sys/fs/inotify/max_user_watches") or 8192) // 2
 
     def add(folder, path, mask):
+        nonlocal most
         if len(known) >= most:
             full.add(path)
             return -1
@@ -1445,6 +1447,10 @@ def watch():
             known[number] = path
         elif ctypes.get_errno() not in GONE:
             full.add(path)
+            for other in sorted(known)[len(known) // 2:]:  # the folders of the top came first and stay
+                if other not in roots:
+                    libc.inotify_rm_watch(fd, other); full.add(known.pop(other))
+            most = len(known)
         return number
 
     def round_of(path):

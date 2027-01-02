@@ -8,7 +8,8 @@ RULES = {
         ("no link is followed on the way", [("LOOK = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC", "LOOK = os.O_PATH | os.O_CLOEXEC"), ("FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC", "FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC"), ("    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)", "    return True")], "race", "the program is never fooled"),
         ("a file of Free time is replaced by a copy, not only given away", [("                if private_copy(folder, name, fd, s, person):\n                    done.append(path)", "                own(fd, person); done.append(path)")], "watch", "a file of Free time with a second name in its home gets a copy"),
         ("a second name is closed", [('return "second" if stat.S_ISREG(s.st_mode) and s.st_nlink > 1 else None', "return None")], "watch", "a second name of the person's own file is closed"),
-        ("the watcher leaves half of root's watches free", [('max_user_watches") or 8192) // 2', 'max_user_watches") or 8192)')], "watch", "  and half of what root may watch stays free"),
+        ("the watcher leaves half of root's watches free", [('max_user_watches") or 8192) // 2', 'max_user_watches") or 8192)')], "watch", "  it takes no more than half"),
+        ("the watcher gives back when others need the watches", [("            most = len(known)\n", ""), ("for other in sorted(known)[len(known) // 2:]:", "for other in ():")], "watch", "  it gives back when others already have most"),
         ("the watcher follows folders that arrive later", [("            if stat.S_ISDIR(s.st_mode):\n                round_of(path + \"/\" + name)", "            pass")], "watch", "10,000 second names at once"),
     ],
     "localhost": [
