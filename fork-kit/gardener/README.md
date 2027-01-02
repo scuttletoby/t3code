@@ -758,6 +758,8 @@ or the release changed.
   newer release. A first install has no previous copy.
   Without `--apply` it lists what it would do and writes nothing.
 - `fork-align check` reads and reports only; `fork-align report` prints the last report.
+- On Windows (a PC or a server) every command refuses, says so and changes nothing: kits there are updated by running
+  their installers again.
 
 **Holds.** A repository stays on an older pin only with a hold that ends: `forkCi.hold {"until": "YYYY-MM-DD",
 "why": "..."}` in its project index, or the machine file's `holds` (`"what"`: `OWNER/NAME` or `kit:FOLDER`). A
