@@ -46,6 +46,8 @@ DEFAULTS = {
     'watch_min_interval_seconds': 60,
 }
 PRUNE_AGE = 86400
+FULL_BUDGET = 5000  # core requests an hour of a usual account; `bulk_reserve` is meant for this budget
+CLOCK_SKEW = 60  # seconds that two machines' clocks, or this one's and GitHub's, may differ
 STATS_MAX = 20 * 1024 * 1024
 
 
@@ -415,7 +417,7 @@ def note_quota(root, headers, who, info):
                     valid_counters(old)
                     and old.get('login') == who
                     and old.get('resource') == resource
-                    and old['at'] <= doc['at'] < old['reset'] <= old['at'] + 3600
+                    and old['at'] <= doc['at'] < old['reset'] <= old['at'] + 3600 + CLOCK_SKEW
                     and old['reset'] == doc['reset']
                     and old['used'] > doc['used']
                 ):
@@ -480,6 +482,11 @@ def job_sweep(root, who, reset, now):
     return False
 
 
+def reserve_of(conf, limit):
+    """`bulk_reserve`, or its share for a token whose whole hourly budget is smaller (a workflow token has 1000)."""
+    return int(conf['bulk_reserve']) * min(limit, FULL_BUDGET) // FULL_BUDGET
+
+
 def bulk_hold(root, conf, argv, kind, env):
     """Only bulk reads yield. A timer or sweep can mark its own reads. Never gate a write."""
     if kind not in ('read', 'rest') or env.get('GH_CACHE_PRIORITY') == '1' or not argv:
@@ -502,8 +509,8 @@ def bulk_hold(root, conf, argv, kind, env):
             and q['login'] == who
             and q['resource'] == 'core'
             and 0 <= now - q['at'] <= 3600
-            and now < q['reset'] <= q['at'] + 3600
-            and q['remaining'] <= int(conf['bulk_reserve'])
+            and now < q['reset'] <= q['at'] + 3600 + CLOCK_SKEW
+            and q['remaining'] <= reserve_of(conf, q['limit'])
         ):
             if not explicit:
                 if not conf.get('stats', True) or not job_sweep(root, who, q['reset'], now):
@@ -1151,6 +1158,7 @@ def emit(code, out, err):
 
 def records(stream, since, spans, traces=False, journal=False):
     for line in stream:
+        latest = time.time() + CLOCK_SKEW
         if traces and b'"github.kind"' not in line:
             continue
         try:
@@ -1163,7 +1171,7 @@ def records(stream, since, spans, traces=False, journal=False):
                 continue
             if row.get('k') == 'rest-304-summary':
                 t = row.get('t')
-                if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or not since <= t <= time.time():
+                if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or not since <= t <= latest:
                     continue
                 entries = row.get('entries')
                 if not isinstance(entries, list):
@@ -1212,7 +1220,7 @@ def records(stream, since, spans, traces=False, journal=False):
                         if 'github.ratelimit.' + k in a
                     },
                 }
-            if not isinstance(row, dict) or not since <= row['t'] <= time.time():
+            if not isinstance(row, dict) or not since <= row['t'] <= latest:
                 continue
             if row.get('k') not in ('rest', 'read', 'write', 'watch'):
                 continue
@@ -1359,10 +1367,18 @@ def show_callers(root, args):
             cmd.append('--archive')
         if args.no_journal:
             cmd.append('--no-journal')
+        lines = []
+
+        def noted(stream):
+            for line in stream:
+                lines[:] = [True]
+                yield line
+
         try:
             with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
-                received = add(host, records(proc.stdout, since, set()))
-            if not proc.returncode and received:
+                received = add(host, records(noted(proc.stdout), since - CLOCK_SKEW, set()))
+            # No line at all is a host with nothing to report. Lines without one usable record are a broken answer.
+            if not proc.returncode and (received or not lines):
                 continue
         except OSError:
             pass

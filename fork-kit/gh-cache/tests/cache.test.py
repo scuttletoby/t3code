@@ -211,6 +211,55 @@ class Cache(unittest.TestCase):
                 f.write(json.dumps(old) if old else '{')
             self.assertEqual(self.run_gh(bulk).returncode, 0)
 
+    def test_the_bulk_reserve_shrinks_with_a_smaller_budget(self):
+        self.put('reset', str(int(time.time()) + 600))
+        for limit, left, code in ((5000, 1501, 0), (5000, 1500, 75), (1000, 999, 0), (1000, 301, 0), (1000, 300, 75),
+                                  (60, 59, 0), (60, 18, 75)):
+            token = {'GH_TOKEN': 'limit-%d-%d' % (limit, left)}
+            self.put('limit', str(limit))
+            self.put('left', str(left))
+            self.assertEqual(self.run_gh(['api', 'repos/o/r/actions/runs'], **token).returncode, 0)
+            self.assertEqual(self.run_gh(['run', 'view', '1'], **token).returncode, code, (limit, left))
+
+    def test_a_clock_a_little_behind_githubs_keeps_the_low_budget(self):
+        self.put('reset', str(int(time.time()) + 3630))         # a new hour by GitHub's clock
+        for left in ('900', '950'):                             # the second answer is an older one that came late
+            self.put('left', left)
+            self.assertEqual(self.run_gh(['api', 'repos/o/r/actions/runs?n=' + left]).returncode, 0)
+        held = self.run_gh(['run', 'view', '1'])
+        self.assertEqual(held.returncode, 75)
+        self.assertIn(b'900 core requests left', held.stderr)
+
+    def callers_over_ssh(self, script):
+        ssh = os.path.join(self.tmp, 'fake-bin', 'ssh')
+        with open(ssh, 'w') as f:
+            f.write('#!/bin/sh\n' + script)
+        os.chmod(ssh, 0o755)
+        cmd = [sys.executable, '-IB', WRAPPER, 'callers', '--no-journal', '--traces', os.path.join(self.tmp, 'none')]
+        return subprocess.run(cmd + ['--ssh', 'peer'], capture_output=True, env=self.env, text=True)
+
+    def test_an_idle_ssh_host_is_complete_and_one_that_cannot_be_read_is_not(self):
+        idle = self.callers_over_ssh('exit 0\n')
+        self.assertEqual(idle.returncode, 0, idle.stderr)
+        self.assertIn('no recent records for peer', idle.stderr)
+        self.assertNotIn('incomplete', idle.stderr)
+        for script in ('echo "not a record"\n', 'exit 255\n'):
+            broken = self.callers_over_ssh(script)
+            self.assertEqual(broken.returncode, 1, script)
+            self.assertIn('incomplete or offline: peer', broken.stderr)
+
+    def test_records_of_a_host_whose_clock_differs_a_little_count(self):
+        now = time.time()
+        rows = [{'t': now + offset, 'k': 'rest', 'u': who, 'route': 'pulls', 'status': 200} for offset, who in (
+            (30, 'ahead'), (-3630, 'behind'), (600, 'future'), (-4200, 'past'))]
+        rows.append({'t': now + 30, 'k': 'rest-304-summary', 'entries': [{'u': 'summary', 'route': 'pulls', 'count': 2}]})
+        peer = os.path.join(self.tmp, 'peer.jsonl')
+        with open(peer, 'w') as f:
+            f.write(''.join(json.dumps(r) + '\n' for r in rows))
+        seen = self.callers_over_ssh("cat '%s'\n" % peer)
+        self.assertEqual({line.split()[6] for line in seen.stdout.splitlines()[1:]}, {'ahead', 'behind', 'summary'})
+        self.assertEqual(seen.returncode, 0, seen.stderr)
+
     def test_single_job_lists_yield_only_for_a_busy_caller_in_the_same_low_window(self):
         def jobs(i, **env):
             path = 'repos/o/r/actions/runs/%d/jobs?per_page=100' % i

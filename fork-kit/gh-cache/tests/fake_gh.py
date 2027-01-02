@@ -95,9 +95,10 @@ def main(argv):
             status, line, code = 200, 'HTTP/2.0 200 OK', 0
         if '--include' in argv:
             left = 0 if fail == '403' else int(read('left').strip() or 4000)
+            limit = int(read('limit').strip() or 5000)
             reset = read('reset').strip() or '1797650585'
-            out.append(f'{line}\r\nEtag: {etag}\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: {left}\r\n'
-                       f'X-Ratelimit-Used: {5000 - left}\r\nX-Ratelimit-Reset: {reset}\r\n'
+            out.append(f'{line}\r\nEtag: {etag}\r\nX-Ratelimit-Limit: {limit}\r\nX-Ratelimit-Remaining: {left}\r\n'
+                       f'X-Ratelimit-Used: {limit - left}\r\nX-Ratelimit-Reset: {reset}\r\n'
                        'X-Ratelimit-Resource: core\r\n\r\n')
         if status == 200:
             out.append(jq(body, expr) if expr else body)

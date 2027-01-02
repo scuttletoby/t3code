@@ -224,11 +224,14 @@ class UsageRelayTest(unittest.TestCase):
             with self.assertRaises(relay.ConfigError):
                 relay.load_bridge_config(bad_cfg)
 
-        # Unconfigured instanceId on connect returns a fixed hold without running the reader.
-        marker = self.tmp / 'reader-ran'
+        # An unconfigured instanceId returns a fixed hold, and the reader never hears that name. A reader from before
+        # `readings` adds none, one that fails leaves the link up, and no other field is passed on as that name's.
+        asked = self.tmp / 'asked'
         spy_reader = self.write_script('spy_reader.py', (
-            f'from pathlib import Path\nPath({str(marker)!r}).write_text("ran")\n'
-            'print(\'{"hold": null}\')\n'
+            'import json, sys\nfrom pathlib import Path\n'
+            f'log = Path({str(asked)!r})\nfirst = not log.exists()\n'
+            'with log.open("a") as f:\n    f.write(json.load(sys.stdin)["instanceId"] + "\\n")\n'
+            'print(\'{"hold": null, "about": "codex_allowed"}\' if first else "broken")\n'
         ))
         client_cfg = self.write_json(self.tmp / 'client-allow.json', {
             'sshCommand': [
@@ -242,9 +245,101 @@ class UsageRelayTest(unittest.TestCase):
         self.start_connect_to_serve('peer-a', client_cfg)
 
         req = {'instanceId': 'codex_other', 'now': NOW.isoformat(), 'usage': {}}
-        res = subprocess.run(self.ask_cmd('peer-a'), input=json.dumps(req), capture_output=True, text=True, check=True)
-        self.assertEqual(json.loads(res.stdout), {'hold': 'Unconfigured Codex instance'})
-        self.assertFalse(marker.exists(), 'reader must not run for an unconfigured instanceId')
+        for _ in range(2):
+            res = subprocess.run(
+                self.ask_cmd('peer-a'), input=json.dumps(req), capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(res.stdout), {'hold': 'Unconfigured Codex instance'})
+        self.assertEqual(asked.read_text(), 'codex_allowed\n' * 2)
+
+    def test_an_account_with_another_name_on_the_peer_is_judged_by_its_newest_reading(self):
+        local_home, remote_home = self.tmp / 'local-t3', self.tmp / 'remote-t3'
+        self.write_codex_cache(local_home, 'codex_here', 5, age_min=60)
+        self.write_codex_cache(local_home, 'codex_only_here', 5, age_min=60, email='here@example.com')
+        self.write_codex_cache(remote_home, 'codex_there', 97, age_min=2)
+        self.write_codex_cache(remote_home, 'codex_unlisted', 50, age_min=2, email='other@example.com')
+        client_cfg = self.write_json(self.tmp / 'client-names.json', {
+            'sshCommand': [
+                sys.executable, '-I', '-B', str(RELAY_PATH),
+                'serve', 'peer-a', '--config', str(self.bridge_cfg),
+            ],
+            'allowedInstances': ['codex_there'],
+            't3Home': str(remote_home),
+            'lockFile': str(self.tmp / 'names.lock'),
+        })
+        self.start_connect_to_serve('peer-a', client_cfg)
+
+        for name, hold in (('codex_there', 'codex_there is full (Weekly 97%)'),
+                           ('codex_here', 'Unconfigured Codex instance'),
+                           ('codex_unlisted', 'Unconfigured Codex instance')):
+            req = {'instanceId': name, 'now': NOW.isoformat(), 'usage': {}}
+            res = subprocess.run(
+                self.ask_cmd('peer-a'), input=json.dumps(req), capture_output=True, text=True, check=True)
+            answer = json.loads(res.stdout)
+            self.assertEqual((answer['hold'], [r['instanceId'] for r in answer.get('readings', ())]),
+                             (hold, ['codex_there']))
+
+        usage_cfg = {'cacheDir': str(local_home / 'caches'), 'remoteCodexUsage': {'env-a': self.ask_cmd('peer-a')}}
+        shared = t3_codex_usage.SharedUsage()
+        self.assertEqual(
+            [shared.problem(usage_cfg, env, name, NOW) for env, name in (
+                (None, 'codex_only_here'), (None, 'codex_here'), ('env-a', 'codex_here'))],
+            [None, 'codex_here is full (Weekly 97%)', 'Unconfigured Codex instance'])
+
+    def scripted_peer(self, name, body):
+        """A reader command that runs `body` with `name` (the asked instance), `count` (earlier questions) and `full`
+        (an answer with a newer 97% reading of the account of `codex_a`)."""
+        home = self.tmp / f'{name}-home'
+        self.write_codex_cache(home, 'codex_a', 97, age_min=2)
+        reading = t3_codex_usage.account_readings({}, NOW, home)
+        log = self.tmp / f'{name}.log'
+        script = self.write_script(f'{name}.py', (
+            'import json, sys\nfrom pathlib import Path\n'
+            f'log = Path({str(log)!r})\nname = json.load(sys.stdin)["instanceId"]\n'
+            'count = len(log.read_text().split()) if log.exists() else 0\n'
+            'with log.open("a") as f:\n    f.write(name + "\\n")\n'
+            f'full = {{"hold": "codex_a is full (Weekly 97%)", "readings": {reading!r}}}\n' + body))
+        return [sys.executable, '-I', '-B', str(script)], log
+
+    def test_an_older_relay_that_does_not_know_the_first_name_is_asked_again_with_the_next(self):
+        local_home = self.tmp / 'local-t3'
+        self.write_codex_cache(local_home, 'codex_a', 5, age_min=60)
+        self.write_codex_cache(local_home, 'codex_only_here', 5, age_min=60, email='here@example.com')
+        command, log = self.scripted_peer('old-relay', (
+            'print(json.dumps(full if name == "codex_a" else {"hold": "Unconfigured Codex instance"}))\n'))
+        usage_cfg = {'cacheDir': str(local_home / 'caches'), 'remoteCodexUsage': {'env-a': command}}
+        shared = t3_codex_usage.SharedUsage()
+        self.assertEqual(
+            [shared.problem(usage_cfg, None, name, NOW) for name in (
+                'codex_only_here', 'codex_only_here', 'codex_a', 'codex_a')],
+            [None, None, *['codex_a is full (Weekly 97%)'] * 2])
+        self.assertEqual(log.read_text().split(), ['codex_only_here', 'codex_a'])
+
+    def test_a_failed_later_question_keeps_the_readings_of_the_pass_but_still_holds(self):
+        local_home = self.tmp / 'local-t3'
+        self.write_codex_cache(local_home, 'codex_a', 5, age_min=60)
+        command, _ = self.scripted_peer('flaky', 'print(json.dumps(full)) if count == 0 else sys.exit(1)\n')
+        usage_cfg = {'cacheDir': str(local_home / 'caches'), 'remoteCodexUsage': {'env-a': command}}
+        shared = t3_codex_usage.SharedUsage()
+        full = 'codex_a is full (Weekly 97%)'
+        self.assertEqual(shared.problem(usage_cfg, 'env-a', 'codex_a', NOW), full)
+        # The machine that failed stays held: its kept reading is not its answer.
+        for name in ('codex_b', 'codex_a'):
+            self.assertIn('did not return a reading', shared.problem(usage_cfg, 'env-a', name, NOW))
+        self.assertEqual(shared.problem(usage_cfg, None, 'codex_a', NOW), full)
+
+    def test_an_ssh_command_notices_a_dead_link_unless_it_sets_its_own_check(self):
+        interval, count = ['-o', 'ServerAliveInterval=15'], ['-o', 'ServerAliveCountMax=3']
+        windows_ssh = 'C:\\Windows\\System32\\OpenSSH\\ssh.exe'
+        for command, expected in (
+            (['ssh', '-T', 'relay-host'], ['ssh', *interval, *count, '-T', 'relay-host']),
+            ([windows_ssh, 'relay-host'], [windows_ssh, *interval, *count, 'relay-host']),
+            (['ssh', '-oserveraliveinterval=5', 'relay-host'],
+             ['ssh', *count, '-oserveraliveinterval=5', 'relay-host']),
+            (['own-transport', 'relay-host'], ['own-transport', 'relay-host']),
+        ):
+            cfg = self.write_json(self.tmp / 'client-ssh.json', {
+                'sshCommand': command, 'allowedInstances': ['codex_a']})
+            self.assertEqual(relay.load_client_config(cfg)['sshCommand'], expected)
 
     def test_size_limit_invalid_json_and_timeouts_fail_closed(self):
         cases = (

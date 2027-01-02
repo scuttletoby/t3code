@@ -182,13 +182,25 @@ For a machine that accepts no inbound SSH and opens an outbound connection inste
   `bridge.json` lists the allowed peer names (`{"peers": ["peer-a"], "stateDir": "~/.local/state/usage-reader"}`);
   no peer name is hardcoded in the script.
 - **Outbound machine:** run `t3_codex_usage_relay.py connect --config <path/to/client.json>` (via systemd with
-  `Restart=always` on Linux, or with `"reconnectSeconds": 20` on Windows). `client.json` sets `"sshCommand"`,
+  `Restart=always`, `RestartSec=20` and `StartLimitIntervalSec=0` on Linux, or with `"reconnectSeconds": 20`
+  anywhere; without `StartLimitIntervalSec=0` systemd gives up after a few quick failures, such as while the
+  receiving host restarts). `client.json` sets `"sshCommand"`,
   `"allowedInstances"`, `"t3Home"`, and optionally `"readerUser"` / `"readerGroup"` on POSIX; `"reader"` defaults
   to the sibling `t3_codex_usage.py`.
 
-Only valid UTF-8 JSON objects within 32 KiB cross. Both ends pass the reader's JSON object through whole without
-stripping or inventing fields, so new fields from `t3_codex_usage.py` arrive without a relay change, while an old
-peer that returns only `{"hold": ...}` still works. The outbound end never reads T3 caches or databases itself and
+When `"sshCommand"` starts `ssh` or `ssh.exe`, `connect` adds `-o ServerAliveInterval=15 -o ServerAliveCountMax=3`,
+so a link that died without a word (sleep, a dropped network, a host without power) ends after about 45 seconds and
+is opened again. An option the command already names is left as it is; one in an ssh config file is not seen, so set
+another value in `"sshCommand"`. Another program must notice a dead link itself. The receiving end notices at the
+first question: that one holds, and the peer's next connection is accepted.
+
+The answer always has the readings of the `"allowedInstances"`, and only those, also when the asked name is not in
+that list: one account can have another name on each machine. Such a name changes only the hold (`Unconfigured Codex
+instance`), and the reader never hears it.
+
+Only valid UTF-8 JSON objects within 32 KiB cross. Both ends pass every other field of an allowed instance's answer
+through without stripping or inventing any, so new fields from `t3_codex_usage.py` arrive without a relay change,
+while an old peer that returns only `{"hold": ...}` still works. The outbound end never reads T3 caches or databases itself and
 never forwards reader stderr, so only what `t3_codex_usage.py` emits (hashed account IDs, never emails, tokens, or
 raw account IDs) can cross. Each peer gets a private `0700` state directory, a `0600` Unix socket, one server per
 peer name (`flock`), and bounded timeouts (`2 s` reader < `3 s` server < `4 s` caller < `5 s` filler). When no peer
