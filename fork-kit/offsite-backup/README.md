@@ -43,7 +43,8 @@ entry stops the run before cleanup. The job logs and removes verified leftovers,
 it after success or error. If cleanup is interrupted, the next run checks the remaining entries again.
 
 After cleanup, `verify` can check the restored content but cannot compare hashes with the deleted source.
-Include the database and its sidecars in the same verification, or restore the whole directory.
+It also cannot see whether an absent path was ever in that source, so an absent path fails. Name the whole
+directory in `verifyPaths`: a `-wal` listed by itself fails whenever the database had none.
 
 ## Again, half-way, empty or old state
 
@@ -100,6 +101,9 @@ The check runs on Linux only; elsewhere it refuses and says so. It is never a ba
 temporary folder under `/var/tmp`, compares each file's sha256 with the snapshot it was made from (still on disk
 while the snapshot job keeps it), opens each restored SQLite database (`PRAGMA quick_check`) and reads each
 `.sql.gz` dump to its end, then removes the folder. Pick small paths: it downloads them.
+
+A path that is not in the backup passes only when the snapshot folder is still there and does not hold it either.
+A `mustExist` file at or below a path must be in the backup. Otherwise `verify` prints `MISSING` and exits 1.
 
 ## The machine file
 

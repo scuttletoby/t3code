@@ -35,7 +35,10 @@ elif a[0] == 'restore':
         if x == '--include':
             src = os.path.join(d, 'repo-content') + a[i + 1]
             os.makedirs(os.path.dirname(target + a[i + 1]), exist_ok=True)
-            shutil.copy(src, target + a[i + 1])
+            if os.path.isdir(src):
+                shutil.copytree(src, target + a[i + 1])
+            elif os.path.exists(src):   # restic restores nothing for an absent path and still exits 0
+                shutil.copy(src, target + a[i + 1])
 sys.exit(code)
 '''
 FAKE_UNSHARE = '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done; shift; exec "$@"\n'
@@ -258,6 +261,37 @@ class Verify(Temp):
         code, out = self.run_cmd('verify', self.data + '/app.sqlite')
         self.assertEqual(code, 1, out)
         self.assertIn('DIFFERS', out)
+
+    def test_verify_calls_an_absent_path_fine_only_while_its_source_snapshot_can_be_looked_in(self):
+        self.put_backup(self.snap)
+        absent = self.data + '/app.sqlite-wal'
+        code, out = self.run_cmd('verify', self.data + '/app.sqlite', absent)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f'OK {absent}: not in the source snapshot either', out)
+        with open(os.path.join(self.snap, 'app.sqlite-wal'), 'w') as f:
+            f.write('x')
+        code, out = self.run_cmd('verify', absent)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f'MISSING {absent}', out)
+        os.rename(self.snap, self.snap + '-gone')   # as after every on-demand run, or aged out
+        for _ in range(2):
+            code, out = self.run_cmd('verify', self.data + '/app.sqlite', absent)
+            self.assertEqual(code, 1, out)
+            self.assertIn(f'MISSING {absent}', out)
+            self.assertIn('source gone (snapshot aged out)', out)   # what was restored is still checked
+
+    def test_verify_of_a_folder_fails_when_a_required_file_below_it_is_absent(self):
+        self.put_backup(self.snap)
+        repo = os.path.join(self.fake, 'repo-content') + self.data
+        self.assertEqual(self.run_cmd('verify', self.data)[0], 0)
+        os.unlink(repo + '/app.sqlite')   # an exclusion dropped it
+        code, out = self.run_cmd('verify', self.data)
+        self.assertEqual((code, out.count('MISSING')), (1, 1), out)
+        with open(repo + '/note.txt', 'w') as f:
+            f.write('x')   # another file in the folder does not stand in for it
+        code, out = self.run_cmd('verify', self.data)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f'MISSING {self.data}/app.sqlite: required', out)
 
 
 FAKE_ALERT = '''#!/usr/bin/python3 -I

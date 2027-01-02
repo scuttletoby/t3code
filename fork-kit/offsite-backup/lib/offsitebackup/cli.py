@@ -298,13 +298,22 @@ def cmd_verify(cfg, paths):
             restored = target + p
             files = [restored] if os.path.isfile(restored) else \
                 [os.path.join(d, f) for d, _, fs in os.walk(restored) for f in fs]
-            if not files:
-                if not os.path.lexists(src) and not any(m['path'] == p for m in cfg['mustExist']):
-                    say(f'OK {p}: not in the source snapshot either (nothing to restore)')
-                else:
-                    say(f'MISSING {p}: required or in the source but absent from the restored backup')
+            below = p.rstrip('/') + '/'
+            lost = [m['path'] for m in cfg['mustExist'] if (m['path'] == p or m['path'].startswith(below))
+                    and not os.path.isfile(target + m['path'])]
+            for m in lost:
+                say(f'MISSING {m}: required but absent from the restored backup')
+            bad += len(lost)
+            if not files and not lost:
+                entry = config.mount_of(p, recorded)
+                if not entry or not os.path.isdir(picked[entry['mount']]):
+                    say(f'MISSING {p}: absent from the restored backup, and there is no source snapshot to look in')
                     bad += 1
-                continue
+                elif os.path.lexists(src):
+                    say(f'MISSING {p}: in the source but absent from the restored backup')
+                    bad += 1
+                else:
+                    say(f'OK {p}: not in the source snapshot either (nothing to restore)')
             for r in sorted(files):
                 rel = r[len(target):]
                 s = src + rel[len(p):]
