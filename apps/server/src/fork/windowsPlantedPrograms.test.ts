@@ -62,6 +62,8 @@ const PROBE = `class P{static void Main(){System.IO.File.AppendAllText(
 System.Environment.GetEnvironmentVariable("PLANTED_MARK"),
 System.IO.Path.GetFileName(System.Reflection.Assembly.GetExecutingAssembly().Location)+"\\n");}}`;
 
+const STORE_ALIASES = NodePath.join(process.env.LOCALAPPDATA ?? "", "Microsoft", "WindowsApps");
+
 const onWindows = HostProcess.Platform.defaultValue() === "win32";
 
 describe.runIf(onWindows)("programs planted in a project on Windows", () => {
@@ -150,6 +152,35 @@ describe.runIf(onWindows)("programs planted in a project on Windows", () => {
       expect(missing.reason._tag).toBe("NotFound");
       expect(yield* start("node")).toContain(process.version);
       expect(planted("own.txt")).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
+
+  // winget is such an alias on every Windows with the App Installer, GitHub's runners included.
+  it.live("a Microsoft Store program starts through its alias, not the project's copy", () =>
+    Effect.gen(function* () {
+      const project = at("Project with winget.exe");
+      NodeFS.mkdirSync(project);
+      NodeFS.copyFileSync(at("probe.exe"), NodePath.join(project, "winget.exe"));
+      NodeFS.mkdirSync(at("folder", "winget.exe"), { recursive: true });
+      NodeFS.mkdirSync(at("broken"));
+      NodeFS.symlinkSync(at("gone"), at("broken", "winget.exe"), "junction");
+      const env = {
+        ...environment("alias.txt"),
+        PATH: [".", at("nowhere"), at("folder"), at("broken"), STORE_ALIASES].join(";"),
+      };
+      const command = yield* resolveSpawnCommand("winget", ["--version"], { env });
+      const text = yield* output(
+        ChildProcess.make(command.command, command.args, {
+          cwd: project,
+          env,
+          extendEnv: false,
+          shell: command.shell,
+        }),
+      );
+      expect({ text: text.trim(), planted: planted("alias.txt") }).toEqual({
+        text: expect.stringMatching(/^v\d/),
+        planted: [],
+      });
     }).pipe(Effect.scoped, Effect.provide(layer)),
   );
 

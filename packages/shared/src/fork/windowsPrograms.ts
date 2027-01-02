@@ -26,15 +26,26 @@ export const withoutCurrentFolderSearch = (
     ? { ...env, [NO_CURRENT_FOLDER_SEARCH]: "1" }
     : env;
 
+// A Microsoft Store or winget program is an alias in a WindowsApps folder: Windows starts it, but it
+// cannot be opened, so `stat` fails with EACCES and `lstat` reports a link. A broken link is ENOENT.
+const mayBeAlias = (error: unknown) => (error as NodeJS.ErrnoException).code === "EACCES";
+
 const isFile = (filePath: string) =>
   NodeFS.promises.stat(filePath).then(
     (stat) => stat.isFile(),
-    () => false,
+    async (error) =>
+      mayBeAlias(error) &&
+      (await NodeFS.promises.lstat(filePath).catch(() => undefined))?.isSymbolicLink() === true,
   );
 
 const isFileSync = (filePath: string) => {
   try {
     return NodeFS.statSync(filePath).isFile();
+  } catch (error) {
+    if (!mayBeAlias(error)) return false;
+  }
+  try {
+    return NodeFS.lstatSync(filePath).isSymbolicLink();
   } catch {
     return false;
   }

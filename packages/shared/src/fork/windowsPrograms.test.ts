@@ -45,6 +45,12 @@ describe("Windows programs are never taken from the current folder", () => {
       runs: "C:\\node\\node.exe",
     },
     { name: "the node beside it", beside: true, node: undefined, runs: `${NPM}\\node.exe` },
+    {
+      name: "a Microsoft Store node beside it",
+      beside: "alias",
+      node: "C:\\node\\node.exe",
+      runs: `${NPM}\\node.exe`,
+    },
     { name: "cmd.exe without a node on PATH", beside: false, node: undefined, runs: undefined },
     {
       name: "cmd.exe when node is a script",
@@ -68,12 +74,19 @@ describe("Windows programs are never taken from the current folder", () => {
   ])("an npm script launcher runs $name", ({ beside, node, runs, extra = "" }) =>
     Effect.gen(function* () {
       const script = `${NPM}\\node_modules\\pi\\cli.js`;
-      const files = new Set([script, ...(beside ? [`${NPM}\\node.exe`] : [])]);
+      const files = new Set([script, ...(beside === true ? [`${NPM}\\node.exe`] : [])]);
       using _read = vi
         .spyOn(NodeFS.promises, "readFile")
         .mockResolvedValue(NPM_SCRIPT_SHIM.replace("SETLOCAL\r\n", `SETLOCAL\r\n${extra}`));
-      using _stat = vi.spyOn(NodeFS.promises, "stat").mockImplementation((async (file: string) => ({
-        isFile: () => files.has(file),
+      const isAlias = (file: string) => beside === "alias" && file === `${NPM}\\node.exe`;
+      using _stat = vi.spyOn(NodeFS.promises, "stat").mockImplementation((async (file: string) => {
+        if (isAlias(file)) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+        return { isFile: () => files.has(file) };
+      }) as never);
+      using _lstat = vi.spyOn(NodeFS.promises, "lstat").mockImplementation((async (
+        file: string,
+      ) => ({
+        isSymbolicLink: () => isAlias(file),
       })) as never);
       const command = yield* resolveSpawnCommand("pi", ["say", "a & b"], {
         env: { PATH: NPM },
