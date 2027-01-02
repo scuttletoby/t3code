@@ -17,7 +17,7 @@ export const say = (title, value = "") => console.log(`## ${title}: ${typeof val
 let serial = 0;
 /** Starts a job as the free-time account through the task and waits for its answer. */
 export async function free(script, args = [], timeout = 120000) {
-  const id = `${script}-${++serial}`, answer = `C:\\T3FreeTime\\out\\${id}.json`;
+  const id = `${script}-${Date.now()}-${++serial}`, answer = `C:\\T3FreeTime\\out\\${id}.json`;
   fs.writeFileSync("C:\\T3FreeTime\\job.json", JSON.stringify({ id, script, args, timeout }));
   const began = performance.now();
   for (let i = 0; i < 20; i++) { if (!/Running/.test(sh("schtasks", ["/Query", "/TN", "T3FreeTime"]).text)) break; await wait(250); }

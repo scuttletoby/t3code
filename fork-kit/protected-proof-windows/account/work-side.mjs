@@ -32,7 +32,7 @@ try {
   if (name !== "before") {
     const list = (t) => t.split(/\r?\n/).filter(Boolean), c = ps("scan", secret); facts["check by the person"] = { ms: c.ms, found: list(c.text) };
     // A file the free-time account made in an open folder and the person moved in.
-    await free("plant.mjs", ["C:\\lab-open\\planted.txt"], 15000);
+    const pl = await free("plant.mjs", ["C:\\lab-open\\planted.txt"], 15000); facts.plant = [pl.status, pl.refused, (pl.err ?? "").slice(-300)];
     const late = async (f) => { const q = await free("who.mjs", [f], 15000); return (q.out ?? q.refused ?? "").trim(); };
     try { fs.renameSync("C:\\lab-open\\planted.txt", secret + "\\planted.txt"); } catch (e) { facts["move in"] = e.code; }
     fs.writeFileSync("C:\\lab-open\\own.txt", S); fs.renameSync("C:\\lab-open\\own.txt", secret + "\\own.txt");

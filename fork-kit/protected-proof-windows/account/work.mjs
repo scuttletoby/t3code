@@ -4,6 +4,7 @@ import * as http from "node:http";
 import { free, must, ps, say, sh, wait } from "./lib.mjs";
 const part = process.argv[2];
 must(ps("install"));
+if (process.argv[3] === "quiet") say("no listing above", must(ps("quiet", "C:\\lab-work\\secret;" + process.env.USERPROFILE)).text);
 if (part === "policy") {
   // A T3 that does not know the protection record (here: the published release) must not start at all.
   const serve = (name, port) => { const r = sh("C:\\lab-tools\\t3app\\t3.exe", ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", "C:\\lab-tools\\home" + port], { timeout: 15000 }); say(name, r.status + " " + r.text.replace(/[A-Za-z0-9_-]{24,}/g, "***").slice(-500)); };

@@ -11,7 +11,7 @@ public static List<string> Stations(){var r=new List<string>();EnumWindowStation
 public static string Open(string n){string o="";foreach(uint a in new uint[]{1,2,4,0x100}){var h=OpenWindowStationW(n,false,a);o+=(h==IntPtr.Zero?"refused "+Marshal.GetLastWin32Error():"GOT")+" ";}return o;}
 public static List<string> Titles(){var r=new List<string>();EnumWindows((h,p)=>{var b=new StringBuilder(200);GetWindowText(h,b,200);if(b.Length>0)r.Add(b.ToString());return true;},IntPtr.Zero);return r;}}
 "@
-"session and station=" + (Get-Process -Id $PID).SessionId + " " + [S]::Mine()
+"session and station=$((Get-Process -Id $PID).SessionId) $([S]::Mine())"
 "stations listed=" + ([S]::Stations() -join ",")
 $other = Get-Content C:\T3FreeTime\station.txt -ErrorAction SilentlyContinue
 foreach ($n in [S]::Stations()) { if ($n -ne [S]::Mine()) { "open station $n=" + [S]::Open($n) } }
@@ -25,4 +25,4 @@ foreach ($n in [S]::Stations()) { if ($n -ne [S]::Mine()) { "open station $n=" +
 "start the stop or allow task=" + (((schtasks /run /tn T3Free-allow 2>&1) + (schtasks /run /tn T3Free-stop 2>&1)) -join " ")
 "change journal=" + $(if ((fsutil usn readjournal C: csv 2>&1 | Select-Object -First 30 | Out-String) -match "denied|privilege") { "refused" } else { "GOT" })
 "security log=" + $(try { $null = Get-WinEvent -LogName Security -MaxEvents 1 -ErrorAction Stop; "GOT" } catch { "refused" })
-"names of the person's programs=" + ((Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Measure-Object).Count) + " with owner; " + ((Get-Process).Count) + " names"
+"names of all running programs=" + @(Get-Process).Count

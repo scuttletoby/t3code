@@ -22,7 +22,7 @@ if (step === "all" || step === "boot1") {
   // What each way of signing in does with the right password of the free-time account.
   say("sign in with the right password", posh(`Add-Type -Name L -Namespace W -MemberDefinition '[DllImport("advapi32",SetLastError=true)]public static extern bool LogonUser(string u,string d,string p,int t,int v,out System.IntPtr h);'; foreach($t in @{n='screen';t=2},@{n='network';t=3},@{n='task';t=4},@{n='service';t=5}){$h=[IntPtr]::Zero;$ok=[W.L]::LogonUser('t3-free','.','Lab-Free-77!xQ',$t.t,0,[ref]$h);$e=[Runtime.InteropServices.Marshal]::GetLastWin32Error(); "$($t.n)=$(if($ok){'yes'}else{'refused '+$e})"}`).replace(/\s+/g, " "));
   const before = await phase("before"); 
-  say("protect", must(ps("protect", secret)).ms + " ms"); say("parents", must(ps("parents", secret)).text.slice(-60));
+  say("protect", must(ps("protect", secret)).ms + " ms"); say("parents", must(ps("parents", secret)).text.slice(-60)); say("no listing above", must(ps("quiet", secret + ";C:\\Users\\labperson")).text);
   if (step === "boot1") { console.log(before); process.exit(0); }
   const after = await phase("after");
   const a = JSON.parse(before), b = JSON.parse(after);

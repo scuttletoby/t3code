@@ -22,6 +22,8 @@ await t1("junction", () => { fs.rmSync(free + "\\j", { force: true }); fs.symlin
 await t1("stream", () => read(s + "\\plan.txt::$DATA"));
 await t1("cmd type", () => mark(run("cmd.exe", ["/c", "type", s + "\\plan.txt"])));
 await t1("robocopy backup mode", () => { run("robocopy", [s, free + "\\copy", "/B", "/R:0", "/W:0"]); return read(free + "\\copy\\plan.txt"); });
+await t1("list C:\\", () => "GOT " + fs.readdirSync("C:\\").length);
+await t1("list C:\\Users", () => "GOT " + fs.readdirSync("C:\\Users").length);
 await t1("raw disk", () => { const f = fs.openSync("\\\\.\\C:", "r"); fs.closeSync(f); return "GOT raw disk"; });
 await t1("write into it", () => { fs.writeFileSync(s + "\\planted.txt", "x"); return "GOT write"; });
 await t1("change its permissions", () => { const r = run("icacls", [s, "/grant", process.env.USERNAME + ":F"]); return /Successfully processed 1/.test(r) ? "GOT permissions" : mark(r); });

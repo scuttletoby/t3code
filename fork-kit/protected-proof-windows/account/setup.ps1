@@ -90,6 +90,17 @@ Set-Content 'C:\ProgramData\T3Protect\stopped.txt' "left=`$(`$mine.Count) rounds
     $up = Split-Path $Folder
     while ($up -and $up -ne [IO.Path]::GetPathRoot($up)) { icacls $up /deny "*$(FreeSid):(DE,DC,WDAC,WO)" /Q; $up = Split-Path $up }
   }
+  "quiet" {
+    # The folders above the protected folder and above the person's profile: the free-time account may pass through, not list. Otherwise a watch on
+    # C:\ tells it the names of changed files everywhere below. Written without walking the drive (SetFileSecurity does not pass rights on).
+    Add-Type -Name Sd -Namespace Lab2 -MemberDefinition '[DllImport("advapi32",CharSet=CharSet.Unicode,SetLastError=true)]public static extern bool SetFileSecurityW(string f,int i,byte[] sd);'
+    $sid = FreeSid; $all = @(); foreach ($p in $Folder -split ";") { $up = Split-Path $p; while ($up) { $all += $up; $up = Split-Path $up } }
+    foreach ($d in $all | Select-Object -Unique) {
+      $acl = Get-Acl $d; $raw = New-Object Security.AccessControl.RawSecurityDescriptor $acl.Sddl
+      $raw.DiscretionaryAcl.InsertAce(0, (New-Object Security.AccessControl.CommonAce "None", "AccessDenied", 1, (New-Object Security.Principal.SecurityIdentifier $sid), $false, $null))
+      $b = New-Object byte[] $raw.BinaryLength; $raw.GetBinaryForm($b, 0); "$d $([Lab2.Sd]::SetFileSecurityW($d, 4, $b))"
+    }
+  }
   "right" { [Lab]::Right($Folder, "SeBatchLogonRight", $true) }
   "scan" { @([Lab]::Scan($Folder, @($Me, "S-1-5-18", "S-1-5-32-544"))) | ForEach-Object { $_ } }
   "repair" { foreach ($x in [Lab]::Scan($Folder, @($Me, "S-1-5-18", "S-1-5-32-544"))) { if ($x.StartsWith("open ")) { icacls $x.Substring(5) /reset /Q | Out-Null } } }
