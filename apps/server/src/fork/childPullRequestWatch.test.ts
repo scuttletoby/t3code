@@ -500,6 +500,8 @@ it.effect("batches checkout events off the lifecycle stream and bounds a stuck c
     expect(warnings[1]).toContain("full path");
   }).pipe(
     Effect.scoped,
+    // Windows looks the program up on disk, which the test clock does not wait for.
+    Effect.provideService(SpawnExecutableResolution, (command) => command),
     Effect.provide(
       Layer.merge(
         ServerConfig.layerTest(process.cwd(), { prefix: "checkout-events-" }).pipe(
