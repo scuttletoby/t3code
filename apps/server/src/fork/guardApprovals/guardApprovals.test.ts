@@ -9,6 +9,7 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, it } from "@effect/vitest";
+import { ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
@@ -16,6 +17,7 @@ import * as Layer from "effect/Layer";
 import type * as Path from "effect/Path";
 
 import * as ServerConfig from "../../config.ts";
+import * as McpToolAccessTestkit from "../../mcp/McpToolAccess.testkit.ts";
 import {
   cleanGuardRequests,
   consumeGuardOverride,
@@ -26,7 +28,9 @@ import {
   type GuardThread,
   listGuardApprovals,
   sweepGuardApprovals,
+  withdrawGuardRequest,
 } from "./guardApprovals.ts";
+import { requesterOf } from "./guardRequester.ts";
 import {
   approvalSha,
   DECISION_VALID_MS,
@@ -764,6 +768,159 @@ it.effect("requests are removed once decided or expired; cleaning again changes 
       assert.deepStrictEqual(files(), [`${open}.json`, `${command}.json`]);
       yield* cleanGuardRequests(store, NOW + DECISION_VALID_MS, overrides);
       assert.deepStrictEqual(files(), []);
+    }),
+  ),
+);
+
+/** A helper whose task ended, unless a case says otherwise; what it did after the refusal. */
+const helper = (fields: {
+  readonly archived?: boolean;
+  readonly top?: boolean;
+  readonly status?: string;
+  readonly waits?: number;
+  readonly after?: ReadonlyArray<string>;
+  readonly lastWords?: string;
+  readonly broken?: boolean;
+}) => {
+  const id = ThreadId.make("helper");
+  const shell = {
+    ...McpToolAccessTestkit.liveThreadShell(id),
+    status: "completed",
+    archivedAt: fields.archived ? DateTime.makeUnsafe(NOW) : null,
+    lineage: fields.top
+      ? { parentThreadId: null, rootThreadId: id, relationshipToParent: null }
+      : { parentThreadId: "root", rootThreadId: "root", relationshipToParent: "subagent" },
+  };
+  const item = (type: string, ordinal: number, at: number, text = "") => ({
+    type,
+    ordinal,
+    startedAt: DateTime.makeUnsafe(at),
+    text,
+  });
+  const threads = {
+    getThreadShell: () => (fields.broken ? Effect.die("no database") : Effect.succeed(shell)),
+    getThreadRecords: (threadId: string) =>
+      Effect.succeed({
+        runs: [],
+        subagents:
+          threadId === "root"
+            ? [{ origin: "app_owned", childThreadId: id, status: fields.status ?? "completed" }]
+            : [],
+        turnItems: [
+          item("reasoning", 1, NOW - 3000),
+          // The refused call and one of the same batch, started a moment after the refusal.
+          item("command_execution", 2, NOW - 1001),
+          item("command_execution", 3, NOW - 999),
+          ...(fields.after ?? []).map((type, at) => item(type, 4 + at, NOW - 900 + at)),
+          item("assistant_message", 90, NOW - 10, fields.lastWords ?? "Finished."),
+        ],
+      }),
+  };
+  const waits = {
+    list: () =>
+      Effect.succeed({
+        enabled: true,
+        checks: [],
+        waits: Array.from({ length: fields.waits ?? 0 }),
+      }),
+  };
+  return requesterOf(threads as never, waits as never);
+};
+
+it.effect("a card leaves when nobody waits for it, and stays while that is not proven", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      const id = "abcdefabcdefabcd";
+      const worked = ["reasoning", "command_execution"];
+      const cases: ReadonlyArray<[string, Parameters<typeof helper>[0], boolean]> = [
+        ["its task ended and it worked on without the command", { after: worked }, false],
+        ["a cancelled task too", { status: "cancelled", after: worked }, false],
+        ["its thread is archived", { archived: true, status: "running" }, false],
+        ["it ended at the refusal: it waits for the wake", {}, true],
+        ["its last words name the request", { after: worked, lastWords: `NEED: ${id}` }, true],
+        ["its task still runs", { status: "running", after: worked }, true],
+        ["it has a wait open", { waits: 1, after: worked }, true],
+        ["a top thread between two turns", { top: true, after: worked }, true],
+        ["its thread cannot be read", { broken: true }, true],
+      ];
+      for (const kind of ["command", "override"] as const) {
+        for (const [name, fields, stays] of cases) {
+          const payload = JSON.stringify({ tool: "Agent", input: { prompt: "work" } });
+          writeRequest(
+            store.dir!,
+            `${id}.json`,
+            request(
+              id,
+              "helper",
+              kind === "command"
+                ? {}
+                : {
+                    kind,
+                    guard: "usage-guard",
+                    toolName: "Agent",
+                    title: "x",
+                    command: payload,
+                    commandSha256: overrideSha(payload),
+                  },
+            ),
+          );
+          const requester = helper(fields);
+          for (let again = 0; again < 2; again++) {
+            yield* cleanGuardRequests(store, NOW, undefined, requester);
+            assert.strictEqual(
+              (yield* store.request(id)).type,
+              stays ? "read" : "none",
+              `${kind}: ${name}`,
+            );
+          }
+        }
+      }
+    }),
+  ),
+);
+
+it.effect("a tap and a take-back have one result, and a take-back never lets a command run", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      const world = fakeWorld(TREE);
+      const mine = (threadId: string | null) => Effect.succeed(threadId === "child");
+      const take = (id: string) => withdrawGuardRequest(store, id, mine, NOW);
+      const [first, second, both, other] = ["a", "b", "c", "d"].map((each) => each.repeat(16));
+      for (const id of [first!, second!, both!])
+        writeRequest(store.dir!, `${id}.json`, request(id, "child"));
+      writeRequest(store.dir!, `${other}.json`, request(other!, "grandchild"));
+
+      assert.strictEqual(yield* take(first!), "withdrawn");
+      assert.strictEqual(yield* take(first!), "unknown");
+      assert.deepStrictEqual(yield* decideGuardApproval(store, world, tap(first!), NOW), {
+        state: "unknown",
+      });
+      assert.strictEqual((yield* store.decision(first!)).type, "none");
+      assert.deepStrictEqual(world.sent, []);
+
+      yield* decideGuardApproval(store, world, tap(second!), NOW);
+      assert.strictEqual(yield* take(second!), "approved");
+      assert.strictEqual((yield* store.decision(second!)).type, "read");
+
+      const [answer, taken] = yield* Effect.all(
+        [decideGuardApproval(store, world, tap(both!, "decline"), NOW), take(both!)],
+        { concurrency: 2 },
+      );
+      assert.deepStrictEqual(
+        [answer.state, taken],
+        answer.state === "decided" ? ["decided", "declined"] : ["unknown", "withdrawn"],
+      );
+
+      // Another thread's card, and one with a decision file this server did not write, stay.
+      assert.strictEqual(yield* take(other!), "unknown");
+      writeIn(store.dir!, "decisions", `${other}.json`, { id: other });
+      assert.strictEqual(
+        yield* withdrawGuardRequest(store, other!, () => Effect.succeed(true), NOW),
+        "unreadable",
+      );
+      assert.strictEqual((yield* store.request(other!)).type, "read");
     }),
   ),
 );

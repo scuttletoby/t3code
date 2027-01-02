@@ -4,7 +4,6 @@
  * write `decisions/` itself: the guard hook is what is trusted, and T3 relays only its own ledger.
  */
 import { ThreadStarters } from "../threadStarters.ts";
-import { inactiveThread } from "../needsYou/needsYouSteps.ts";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -21,22 +20,26 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import type * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import { forkParked } from "../../serverActivation.ts";
 import type * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import type { ServerSettingsService } from "../../serverSettings.ts";
+import { Waits } from "../../waits/WaitWorker.ts";
 import { isLocalProbeRequest } from "../activityProbe.ts";
+import { endsWork } from "../stopFinishedChildren.ts";
 import {
   cleanGuardRequests,
   consumeGuardOverride,
   decideGuardApproval,
   type GuardApprovalsWorld,
-  type GuardThread,
   listGuardApprovals,
   sweepGuardApprovals,
 } from "./guardApprovals.ts";
+import { requesterOf } from "./guardRequester.ts";
+import { shellOf } from "./guardThreads.ts";
 import {
   type GuardApprovalsStore,
   makeGuardApprovalsStore,
@@ -54,7 +57,10 @@ const decodeDecideBody = Schema.decodeUnknownOption(GuardApprovalDecideInput);
 const decodeConsumeBody = Schema.decodeUnknownOption(GuardApprovalConsumeInput);
 
 type Auth = Pick<EnvironmentAuth.EnvironmentAuth["Service"], "authenticateHttpRequest">;
-type Threads = Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadShell">;
+type Threads = Pick<
+  ThreadManagement.ThreadManagementService["Service"],
+  "getThreadShell" | "getThreadRecords" | "streamDomainEvents"
+>;
 type Settings = Pick<ServerSettingsService["Service"], "getSettings">;
 
 /** The request's session holds `scope`; else the response to send instead. */
@@ -70,36 +76,6 @@ const authorize = Effect.fn("fork.guardApprovals.authorize")(function* (
   }
   return null;
 });
-
-/** The orchestrator `threadId` is marked to work for (`threadRoles.subOrchestrators`); unread: none. */
-const orchestratorOf = (settings: Settings, threadId: string) =>
-  settings.getSettings.pipe(
-    Effect.map((value) => value.threadRoles.subOrchestrators?.[ThreadId.make(threadId)] ?? null),
-    Effect.orElseSucceed(() => null),
-  );
-
-/** A thread as the walk reads it; `null` when it is not there or its read failed. */
-const shellOf =
-  (threads: Threads, settings: Settings) =>
-  (threadId: string): Effect.Effect<GuardThread | null> =>
-    threads.getThreadShell(ThreadId.make(threadId)).pipe(
-      Effect.flatMap((shell) =>
-        shell === null
-          ? Effect.succeed(null)
-          : orchestratorOf(settings, threadId).pipe(
-              Effect.map((orchestratorThreadId): GuardThread => ({
-                title: shell.deletedAt === null ? shell.title : null,
-                projectId: shell.projectId,
-                parentThreadId: shell.lineage.parentThreadId ?? null,
-                fork: shell.lineage.relationshipToParent === "fork",
-                archived: inactiveThread(shell),
-                orchestratorThreadId,
-              })),
-            ),
-      ),
-      Effect.orElseSucceed(() => null),
-      Effect.catchDefect(() => Effect.succeed(null)),
-    );
 
 const handleList = Effect.fn("fork.guardApprovals.list.route")(function* (
   auth: Auth,
@@ -235,14 +211,20 @@ export const makeLayer = Effect.fn("fork.guardApprovals.layer")(function* (input
       ),
     );
   }
-  // Requests nobody answered or used go while the server runs, not only at its start.
+  const requester = requesterOf(input.threads, yield* Waits);
+  const clean = Clock.currentTimeMillis.pipe(
+    Effect.flatMap((now) => cleanGuardRequests(store, now, overrides, requester)),
+    Effect.catchCause((cause) =>
+      Effect.logWarning("guard approvals: old requests could not be removed", { cause }),
+    ),
+  );
+  // Requests nobody answered, used or waits for go while the server runs, not only at its start:
+  // when a thread's work ends, and every few minutes for an event the server missed.
+  yield* forkParked(clean.pipe(Effect.repeat(Schedule.spaced(CLEAN_EVERY))));
   yield* forkParked(
-    Clock.currentTimeMillis.pipe(
-      Effect.flatMap((now) => cleanGuardRequests(store, now, overrides)),
-      Effect.catchCause((cause) =>
-        Effect.logWarning("guard approvals: old requests could not be removed", { cause }),
-      ),
-      Effect.repeat(Schedule.spaced(CLEAN_EVERY)),
+    input.threads.streamDomainEvents.pipe(
+      Stream.filter(endsWork),
+      Stream.runForEach(() => clean),
     ),
   );
   // The same list and tap for fork.ownerRead / fork.ownerAct (fork issue 2269), with this store
