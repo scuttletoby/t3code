@@ -1,0 +1,7 @@
+{
+  "why": "#3240: An app asks a newer build which protocol it speaks before it starts that build on an SSH host.",
+  "added": [
+    "import { orchestrationProtocol } from \"../fork/sshProtocolHelper.ts\";",
+    "orchestrationProtocol,"
+  ]
+}

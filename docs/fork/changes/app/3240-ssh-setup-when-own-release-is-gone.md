@@ -1,0 +1,5 @@
+- Change: An app whose own release is no longer on GitHub can still set up a computer over SSH. Its own version is always tried first. If that build is gone, the nearest newer release of the same track is used, but only when it says it speaks the app's protocol; otherwise nothing starts and the app says to update. A computer with no build in the release (Mac, ARM) and a Windows computer get a clear message instead of a raw error.
+- Why: The launcher installs exactly the app's own version, so removing an old release broke SSH setup for every app that had not updated yet (#3240). Upstream never removes releases and has no fallback.
+- Setting: none
+- Default: always
+- PR: [#3480](https://github.com/scuttletoby/t3code/pull/3480)
