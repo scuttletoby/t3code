@@ -436,7 +436,7 @@ const PROBLEM_TEXT: Record<Exclude<RoleProblem, null>, string> = {
 };
 
 /** A role as the list names it: "Assistant", or the orchestrator of a project. */
-export function roleTitle(
+function roleTitle(
   role: RoleListEntry["role"],
   projectId: string | null,
   projectTitle: (projectId: string) => string | null,
