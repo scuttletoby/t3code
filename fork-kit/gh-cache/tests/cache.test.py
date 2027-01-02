@@ -229,6 +229,16 @@ class Cache(unittest.TestCase):
         cmd = [sys.executable, '-IB', WRAPPER, 'callers', '--no-journal', '--traces', os.path.join(self.tmp, 'none')]
         return subprocess.run(cmd + ['--ssh', 'peer'], capture_output=True, env=self.env, text=True)
 
+    def test_an_idle_ssh_host_is_complete_and_one_that_cannot_be_read_is_not(self):
+        idle = self.callers_over_ssh('exit 0\n')
+        self.assertEqual(idle.returncode, 0, idle.stderr)
+        self.assertIn('no recent records for peer', idle.stderr)
+        self.assertNotIn('incomplete', idle.stderr)
+        for script in ('echo "not a record"\n', 'exit 255\n'):
+            broken = self.callers_over_ssh(script)
+            self.assertEqual(broken.returncode, 1, script)
+            self.assertIn('incomplete or offline: peer', broken.stderr)
+
     def test_single_job_lists_yield_only_for_a_busy_caller_in_the_same_low_window(self):
         def jobs(i, **env):
             path = 'repos/o/r/actions/runs/%d/jobs?per_page=100' % i

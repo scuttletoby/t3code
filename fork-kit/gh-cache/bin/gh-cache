@@ -1365,10 +1365,18 @@ def show_callers(root, args):
             cmd.append('--archive')
         if args.no_journal:
             cmd.append('--no-journal')
+        lines = []
+
+        def noted(stream):
+            for line in stream:
+                lines[:] = [True]
+                yield line
+
         try:
             with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
-                received = add(host, records(proc.stdout, since, set()))
-            if not proc.returncode and received:
+                received = add(host, records(noted(proc.stdout), since, set()))
+            # No line at all is a host with nothing to report. Lines without one usable record are a broken answer.
+            if not proc.returncode and (received or not lines):
                 continue
         except OSError:
             pass
