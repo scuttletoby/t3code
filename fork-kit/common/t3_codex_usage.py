@@ -495,18 +495,22 @@ def usage_problem(cfg, env, instance, now):
 class SharedUsage:
     """Usage answers for one pass, where the newest valid reading of an account decides on every machine that uses it.
     Keeps nothing on disk. Each other machine is asked at most once, also when it does not answer. Only an older relay
-    that does not list the asked name is asked again, once for each next name."""
+    that does not list the asked name is asked again, once for each next name. A later question that fails or brings
+    an older reading removes nothing: each account keeps its newest reading, with that reading's own time."""
 
     def __init__(self, log=None):
         self.log = log
-        self.readings = {}   # environment (None: this machine) -> its account readings
+        self.newest = {}     # account -> its newest valid reading of this pass, from any machine
         self.asked = set()   # environments, and (environment, instance) where only that name had no readings
 
     def _ask(self, cfg, env, instance, now):
         hold, readings = usage_answer(cfg, env, instance, now, self.log)
         self.asked.add((env, instance) if readings is None else env)
-        self.readings[env] = readings or []
-        return hold
+        for reading in readings or ():
+            kept = self.newest.get(reading['account'])
+            if kept is None or read_time(reading['checkedAt']) > read_time(kept['checkedAt']):
+                self.newest[reading['account']] = reading
+        return hold, readings or []
 
     def problem(self, cfg, env, instance, now):
         closed = closed_problem(cfg, instance)
@@ -514,16 +518,15 @@ class SharedUsage:
             return closed
         local = cfg.get('localEnvironmentId')
         env = None if not env or env == local else env
-        hold = self._ask(cfg, env, instance, now)
-        own = next((r for r in self.readings[env] if r['instanceId'] == instance), None)
+        hold, readings = self._ask(cfg, env, instance, now)
+        own = next((r for r in readings if r['instanceId'] == instance), None)
         if own is None:   # no valid reading, or no proof of its account: this machine's own answer stands
             return hold
         remotes = cfg.get('remoteCodexUsage')
         for other in (None, *(remotes if isinstance(remotes, dict) else ())):
             if self.asked.isdisjoint((other, (other, instance))) and (other is None or other != local):
                 self._ask(cfg, other, instance, now)
-        newest = max((r for found in self.readings.values() for r in found if r['account'] == own['account']),
-                     key=lambda r: read_time(r['checkedAt']))
+        newest = self.newest[own['account']]
         if read_time(newest['checkedAt']) <= read_time(own['checkedAt']):
             return hold
         return reading_problem(cfg, instance, newest, now)

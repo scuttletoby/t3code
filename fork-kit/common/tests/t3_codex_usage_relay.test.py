@@ -314,6 +314,19 @@ class UsageRelayTest(unittest.TestCase):
             [None, None, *['codex_a is full (Weekly 97%)'] * 2])
         self.assertEqual(log.read_text().split(), ['codex_only_here', 'codex_a'])
 
+    def test_a_failed_later_question_keeps_the_readings_of_the_pass_but_still_holds(self):
+        local_home = self.tmp / 'local-t3'
+        self.write_codex_cache(local_home, 'codex_a', 5, age_min=60)
+        command, _ = self.scripted_peer('flaky', 'print(json.dumps(full)) if count == 0 else sys.exit(1)\n')
+        usage_cfg = {'cacheDir': str(local_home / 'caches'), 'remoteCodexUsage': {'env-a': command}}
+        shared = t3_codex_usage.SharedUsage()
+        full = 'codex_a is full (Weekly 97%)'
+        self.assertEqual(shared.problem(usage_cfg, 'env-a', 'codex_a', NOW), full)
+        # The machine that failed stays held: its kept reading is not its answer.
+        for name in ('codex_b', 'codex_a'):
+            self.assertIn('did not return a reading', shared.problem(usage_cfg, 'env-a', name, NOW))
+        self.assertEqual(shared.problem(usage_cfg, None, 'codex_a', NOW), full)
+
     def test_size_limit_invalid_json_and_timeouts_fail_closed(self):
         cases = (
             ('oversized', 'import json; print(json.dumps({"hold": None, "pad": "x" * 40000}))\n'),
