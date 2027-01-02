@@ -987,9 +987,12 @@ const freshPastBackstop = () => {
 };
 
 describe("HandoffService", () => {
-  it.effect("off reads the queue only and sends nothing", () =>
+  it.effect("compact reads the queue only and sends nothing", () =>
     Effect.gen(function* () {
-      const state = { data: projection({ usedTokens: 400_000 }), settings: {} };
+      const state = {
+        data: projection({ usedTokens: 400_000 }),
+        settings: { mode: "compact" } as const,
+      };
       const { sent, emit, reads } = yield* harness(state);
       yield* emit(runUpdated(run()), "handOffWhenDue", 1);
       expect(sent).toEqual([]);
@@ -2786,12 +2789,12 @@ describe("HandoffService", () => {
       Effect.gen(function* () {
         const state = { data: projection({ usedTokens: 400_000 }), settings: server, project };
         const { sent, emit, reads } = yield* harness(state);
-        yield* emit(runUpdated(run()), "readThread", 1);
+        yield* emit(runUpdated(run()), sends === 0 ? "handOffWhenDue" : "readThread", 1);
         yield* settle;
         yield* emit(null, "handOffWhenDue", 1);
         expect(messages(sent)).toHaveLength(sends);
-        // Off for the thread reads nothing more than its settings and its queue.
-        if (sends === 0) expect(reads.count).toBe(1);
+        // `compact` reads its queue only; `off` its runs and its one size row.
+        if (sends === 0) expect(reads.count).toBe(project.mode === "compact" ? 1 : 2);
       }),
   );
 
@@ -2855,7 +2858,7 @@ describe("HandoffService", () => {
           ...(assistantEnabled === undefined ? {} : { assistant: { enabled: assistantEnabled } }),
         };
         const { sent, emit } = yield* harness(state);
-        yield* emit(runUpdated(run()), "readThread", 1);
+        yield* emit(runUpdated(run()), sends === 0 ? "handOffWhenDue" : "readThread", 1);
         yield* settle;
         yield* emit(null, "handOffWhenDue", 1);
         expect(messages(sent)).toHaveLength(sends);
@@ -2983,8 +2986,8 @@ describe("HandoffService", () => {
       });
       yield* emit(runUpdated(retry), "handoffRunEnded", 2);
       expect(messages(sent).length).toBe(1);
-      // Switched off: a failed first send is not retried.
-      state.settings = {};
+      // Switched to compact: a failed first send is not retried.
+      state.settings = { mode: "compact" };
       yield* emit(runUpdated({ ...failed, id: RunId.make("run-4") }), "handoffRunEnded", 3);
       expect(messages(sent).length).toBe(1);
     }),
@@ -3646,7 +3649,7 @@ describe("HandoffService: the `command` source", () => {
   );
 
   it.effect.each([
-    ["off with a command set", { ...fromCommand, mode: "off" }, 0],
+    ["compact with a command set", { ...fromCommand, mode: "compact" }, 0],
     ["the agent source with a command set", { ...fromCommand, source: "agent" }, 1],
   ] as const)("%s: runs no command", ([, settings, n]) =>
     Effect.gen(function* () {
@@ -3655,7 +3658,7 @@ describe("HandoffService: the `command` source", () => {
         settings,
         command: printed,
       });
-      yield* emit(runUpdated(run()), "readThread", 1);
+      yield* emit(runUpdated(run()), n === 0 ? "handOffWhenDue" : "readThread", 1);
       yield* settle;
       yield* emit(null, "handOffWhenDue", 1);
       expect(commandRuns).toEqual([]);
@@ -4592,7 +4595,7 @@ describe("HandoffService, agent source", () => {
               ...(when === "at the restart" ? [] : [run9]),
             ],
           },
-          settings: {},
+          settings: { mode: "compact" },
           ...(when === "at the restart" ? { restart: { touchedAgoMs: MINUTE_MS } } : {}),
         };
         const { sent, emit } = yield* harness(state);
@@ -5190,7 +5193,12 @@ describe("HandoffService, agent source", () => {
     );
 
     it.effect.each([
-      { name: "off for the thread", settings: {}, usedTokens: 50_000, answer: { kind: "off" } },
+      {
+        name: "compact for the thread",
+        settings: { mode: "compact" },
+        usedTokens: 50_000,
+        answer: { kind: "off" },
+      },
       {
         name: "under the smallest handoff size",
         settings: pressable,
@@ -5410,7 +5418,12 @@ describe("HandoffService, agent source", () => {
     );
 
     it.effect.each([
-      { name: "off for the thread", settings: {}, usedTokens: 50_000, answer: { kind: "off" } },
+      {
+        name: "compact for the thread",
+        settings: { mode: "compact" },
+        usedTokens: 50_000,
+        answer: { kind: "off" },
+      },
       {
         name: "under the smallest handoff size",
         settings: asking,
@@ -6058,7 +6071,7 @@ describe("HandoffService: the idle timer after a restart (#877)", () => {
     { name: "last touched over an hour before", settings: on, touchedAgoMs: 61, reads: 1 },
     { name: "last touched over a week before", settings: on, touchedAgoMs: 10_081, reads: 0 },
     // Its queue only, for a handoff queued before it was switched off.
-    { name: "with handoff off", settings: {}, touchedAgoMs: 1, reads: 1 },
+    { name: "with mode compact", settings: { mode: "compact" }, touchedAgoMs: 1, reads: 1 },
   ])(
     "a thread $name the start is read $reads times",
     ({ settings, touchedAgoMs, reads: expected }) =>
@@ -7207,6 +7220,173 @@ describe("HandoffService: a due handoff runs first and alone", () => {
       expect(message?.modelSelection).toMatchObject({ instanceId: otherInstanceId });
       yield* handoffRunStarts;
       expect(starts).toEqual([threadId]);
+    }),
+  );
+});
+
+describe("HandoffService: an ordinary thread, only just before it is full (#3250 S1)", () => {
+  /** A thread at `usedTokens` that Claude compacts at 367K, so its turn ends hand off from 347K. */
+  const filled = (usedTokens: number): OrchestrationV2ThreadProjection => {
+    const data = projection({ usedTokens, cacheExpiresInMs: 10 * MINUTE_MS });
+    return {
+      ...data,
+      providerTurns: data.providerTurns.map((turn) => ({
+        ...turn,
+        tokenUsage: { ...turn.tokenUsage!, autoCompactThreshold: 367_000 },
+      })),
+    };
+  };
+  const ordinary: Partial<HandoffSettings> = { mode: "off" };
+  /** What a turn end, or the start after a restart, sends within the hour. */
+  const sentFor = (state: Parameters<typeof harness>[0]) =>
+    Effect.gen(function* () {
+      const { sent, emit, events, reads } = yield* harness(state);
+      if (state.restart === undefined) yield* emit(runUpdated(run()), "farFromFull", 1);
+      else yield* emit(null, "rearm", 1);
+      yield* TestClock.adjust(60 * MINUTE_MS);
+      return { sent, events, reads };
+    });
+
+  it.effect.each<[string, number, Partial<Parameters<typeof harness>[0]>, number]>([
+    ["at the line", 347_000, {}, 1],
+    ["under the line, past the early sizes", 346_999, {}, 0],
+    ["with the mode compact", 360_000, { settings: { mode: "compact" } }, 0],
+    [
+      "with its own entry compact",
+      360_000,
+      { settings: { threads: { [threadId]: "compact" } } },
+      0,
+    ],
+    ["at the line after a restart", 347_000, { restart: { touchedAgoMs: MINUTE_MS } }, 1],
+    ["under the line after a restart", 346_999, { restart: { touchedAgoMs: MINUTE_MS } }, 0],
+  ])("%s: hands off or not", ([, usedTokens, patch, sends]) =>
+    Effect.gen(function* () {
+      const state = { data: filled(usedTokens), settings: ordinary, ...patch };
+      // `compact` never asks how full the thread is.
+      if (patch.settings !== undefined) {
+        const { sent, emit } = yield* harness(state);
+        yield* emit(runUpdated(run()), "handOffWhenDue", 1);
+        return expect(sent).toEqual([]);
+      }
+      const { sent } = yield* sentFor(state);
+      // The same thread, a fresh session: all from before stays above it to scroll back to.
+      expect(messages(sent)).toMatchObject(
+        Array.from({ length: sends }, () => ({
+          threadId,
+          messageId: handoffMessageId,
+          freshContext: true,
+        })),
+      );
+      expect(sent).toHaveLength(sends);
+    }),
+  );
+
+  it.effect("a turn end far from full costs two small reads", () =>
+    Effect.gen(function* () {
+      const { sent, reads } = yield* sentFor({ data: filled(200_000), settings: ordinary });
+      expect(reads).toMatchObject({ count: 2, text: 0 });
+      expect(sent).toEqual([]);
+    }),
+  );
+
+  it.effect("the compact point unknown: the provider's own compaction stays the way on", () =>
+    Effect.gen(function* () {
+      const data = projection({ usedTokens: 900_000 });
+      expect((yield* sentFor({ data, settings: ordinary })).sent).toEqual([]);
+    }),
+  );
+
+  it.effect("a delegated child: its turn end reports to the parent and starts no session", () =>
+    Effect.gen(function* () {
+      const data = filled(360_000);
+      const lineage = {
+        rootThreadId: ThreadId.make("parent"),
+        parentThreadId: ThreadId.make("parent"),
+        relationshipToParent: "subagent" as const,
+      };
+      const child = { ...data, thread: { ...data.thread, lineage } };
+      expect((yield* sentFor({ data: child, settings: ordinary })).sent).toEqual([]);
+    }),
+  );
+
+  it.effect("the same turn end again, and a restart after the send: one fresh session", () =>
+    Effect.gen(function* () {
+      const state: Parameters<typeof harness>[0] = {
+        data: filled(360_000),
+        settings: ordinary,
+      };
+      const { sent, events } = yield* sentFor(state);
+      yield* Queue.offer(events, lateRun1());
+      yield* TestClock.adjust(60 * MINUTE_MS);
+      const again = yield* sentFor({ ...state, restart: { touchedAgoMs: MINUTE_MS } });
+      const ids = [...messages(sent), ...messages(again.sent)].map((one) => one.commandId);
+      // One command id for the run, so the orchestrator's receipt keeps the first send only.
+      expect(new Set(ids)).toEqual(new Set([`server:handoff:${threadId}:${runId}`]));
+    }),
+  );
+
+  it.effect("a restart while the notes are written: carried on to one fresh session", () =>
+    Effect.gen(function* () {
+      const data = filled(360_000);
+      const notes = run({
+        id: RunId.make("write-2"),
+        ordinal: 2,
+        userMessageId: MessageId.make(
+          handoffWriteIds(threadId, runId, { fallback: true }).messageId,
+        ),
+      });
+      const state = {
+        data: {
+          ...data,
+          runs: [...data.runs, notes],
+          turnItems: [
+            turnItem(notes.id, 1, {
+              type: "user_message",
+              messageId: notes.userMessageId,
+              text: "Write it.",
+            }),
+            turnItem(notes.id, 2, { type: "assistant_message", text: WRITTEN }),
+          ],
+        },
+        settings: { ...ordinary, source: "agent" } as const,
+        restart: { touchedAgoMs: MINUTE_MS },
+      };
+      const { sent } = yield* sentFor(state);
+      expect(writes(sent)).toEqual([]);
+      expect(messages(sent)).toMatchObject([{ messageId: handoffMessageId, freshContext: true }]);
+      expect(messages(sent)[0]?.text).toContain("Goal: ship X.");
+    }),
+  );
+
+  it.effect("a run stopped at its account's limit is left to upstream's resume", () =>
+    Effect.gen(function* () {
+      const data = failedAt(filled(360_000));
+      const { sent, emit } = yield* harness({
+        data,
+        settings: ordinary,
+        accountOrder: [modelSelection.instanceId, otherInstanceId],
+        accounts: { [modelSelection.instanceId]: 100, [otherInstanceId]: 10 },
+      });
+      yield* emit(runUpdated(data.runs[0]!), "handOffWhenDue", 1);
+      expect(sent).toEqual([]);
+    }),
+  );
+
+  it.effect("a fresh session refused: the thread says why, and a person can press again", () =>
+    Effect.gen(function* () {
+      const state = { data: filled(360_000), settings: ordinary, sizeRefusal: true };
+      const { sent, emit, ask, threadState } = yield* harness(state);
+      yield* emit(runUpdated(run()), "readThread", 1);
+      yield* settle;
+      yield* emit(null, "handOffWhenDue", 1);
+      expect(messages(sent)).toEqual([]);
+      // The session carries on. Once what refused it is gone, a press starts the fresh one.
+      expect((yield* threadState()).on).toBe(true);
+      state.sizeRefusal = false;
+      expect(yield* ask()).toEqual({ kind: "started" });
+      yield* settle;
+      yield* emit(null, "handOffWhenDue", 2);
+      expect(messages(sent)).toMatchObject([{ threadId, freshContext: true }]);
     }),
   );
 });

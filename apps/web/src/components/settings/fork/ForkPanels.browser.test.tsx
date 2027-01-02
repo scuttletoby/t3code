@@ -178,9 +178,9 @@ describe("HandoffSettings", () => {
     state.update.mock.calls[1]![1]?.onSaved?.();
     await expect.element(threadId).toHaveValue("");
 
-    // HO6: the role threads' own mode (defaults to Handoff; switch it to Off).
+    // HO6: the role threads' own mode (defaults to Handoff; switch it to When full).
     await userEvent.click(screen.getByRole("combobox", { name: "Handoff mode for role threads" }));
-    await userEvent.click(page.getByRole("option", { name: "Off" }));
+    await userEvent.click(page.getByRole("option", { name: "When full" }));
     expect(state.update.mock.calls[2]![0]).toEqual({ handoff: { ...empty, roles: "off" } });
   });
 
@@ -317,7 +317,7 @@ describe("ForkSettingsPanel", () => {
 
     // Save a primary change on the Fork page: other fields (sizeTokens, source, threads) stay intact.
     await userEvent.click(screen.getByRole("combobox", { name: "Handoff mode for role threads" }));
-    await userEvent.click(page.getByRole("option", { name: "Off" }));
+    await userEvent.click(page.getByRole("option", { name: "When full" }));
     expect(state.update.mock.calls[0]![0]).toEqual({
       handoff: { ...initial, roles: "off" },
     });

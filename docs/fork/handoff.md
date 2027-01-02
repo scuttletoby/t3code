@@ -13,7 +13,15 @@ change it; agents cannot.
 ## When a thread hands off
 
 The handoff service looks at a thread each time one of its runs completes. It reads the thread's
-settings first: with a mode other than `handoff` it reads nothing more and sends nothing.
+settings first. The mode decides when a thread hands off:
+
+| Mode      | A fresh session starts                                                   |
+| --------- | ------------------------------------------------------------------------ |
+| `handoff` | early, at the sizes below                                                |
+| `off`     | only [just before the context is full](#just-before-the-context-is-full) |
+| `compact` | never; the provider compacts                                             |
+
+With the mode `handoff`:
 
 - **Size backstop.** At the end of a turn, a thread at `sizeTokens` (150,000) or more hands off.
 - **Idle.** A thread at `idleTokens` (75,000; `0` never) or more hands off shortly before its prompt
@@ -41,11 +49,32 @@ settings first: with a mode other than `handoff` it reads nothing more and sends
 Token counts are the provider's own last reading for the active session. A provider that reports
 none never hands off.
 
+### Just before the context is full
+
+With the mode `off`, a thread keeps its session for as long as it fits. At the end of a turn within
+20,000 tokens of the point where its provider would compact it (`handoffFullLine`), it hands off in
+place of that compaction. Everything else about the handoff is the same: the settle, the notes, the
+queue, the restart rules, the notices and **Hand off now**.
+
+- The compact point is Claude's reported one, else 33,000 under the model's context window. Claude
+  and Codex report it. With none known, or one under 40,000, the provider's own compaction stays.
+- The 20,000 is measured over 8 days of Claude sessions: a turn adds 5,000 tokens to a long thread
+  in half the cases and up to 27,000 in nine out of ten. Further out, most threads end before they
+  ever fill up, and a fresh session would be for nothing.
+- There is no idle handoff. Until the thread is that full, upstream's idle compaction works as it is
+  set; from there on it skips the thread.
+- It never hands off for its account alone. Upstream's resume moves such a thread, as before.
+- A delegated child is left alone at its turn end: that turn hands its result to the parent, and
+  most children never run again. Its one result stays the one its task's run gave.
+- **Not covered yet:** one long turn that fills the context before it ends still compacts
+  ([#3250](https://github.com/scuttletoby/t3code/issues/3250)).
+- A turn end far from full costs two small reads (the runs, and the session's newest size).
+
 ## Threads with a role
 
 The assistant thread, each project's orchestrator, and the sub-orchestrators and gardener marked
 under it (`server.threadRoles`, the calm sidebar's roles) can have their own mode: `roles` in the handoff settings, for example `handoff` while `mode`
-stays `off`, so only the long-running role threads hand off. A thread's own entry in `threads`
+stays `off`, so only the long-running role threads hand off early. A thread's own entry in `threads`
 still wins, and a project's value replaces the server's whole, its `roles` too. A role pointer to an
 archived or deleted thread changes nothing: that thread is not handed off anyway. A sub-orchestrator
 or gardener whose orchestrator is no longer its project's orchestrator holds no role: `mode` decides.
@@ -55,7 +84,8 @@ The assistant (`threadRoles.assistant`) hands off by default: with no mode of it
 small: `sizeTokens` at most 60,000 and `idleTokens` at most 30,000 (a lower value in the settings
 stands, and `idleTokens` `0` still means never). It never runs the `agent` source, which costs a
 write turn: with `source: agent` its handoff uses `none` (T3's state only); a `command` stands.
-To stop it, set `roles` or the thread's own entry in `threads` to `off` or `compact`.
+To stop it, set `roles` or the thread's own entry in `threads` to `compact`; `off` leaves only the
+handoff just before the context is full.
 
 Rolling back to a build without `roles` after setting it turns handoff off for every thread, not only
 the role threads: an older build reads handoff settings with a field it does not know as off, and
@@ -305,8 +335,9 @@ With handoff on for a thread (mode `handoff`, from the server, its project or th
 entry) and a handoff that can run, upstream's idle compaction skips that thread, so a compaction
 and a handoff never both act on it. The handoff settings alone decide what happens when it sits
 idle: `idleTokens` `0` means no idle action at all. The check happens at the moment compaction
-would send, so a setting changed while compaction waited counts. With any other mode, upstream's
-idle compaction works as before. If the thread is missing, or the thread or the settings cannot be
+would send, so a setting changed while compaction waited counts. With the mode `off` the handoff owns
+the thread only once it is [almost full](#just-before-the-context-is-full); below that, and with
+`compact`, upstream's idle compaction works as before. If the thread is missing, or the thread or the settings cannot be
 read at that moment, compaction goes ahead. Nothing is remembered between two checks.
 
 Three cases where neither acts for a while (each one idle spell; the next turn end decides again):
@@ -355,7 +386,7 @@ end; the provider's own compaction at its context limit still applies.
   after a completed run), so the next turn end decides again.
 
 To change what happens, fix `modelSelection` where it applies (the project's override, if it has
-one, replaces the server's handoff settings whole), or set the mode to `off` or `compact`. A
+one, replaces the server's handoff settings whole), or set the mode to `compact`. A
 thread's own entry wins over any mode, so if the thread has one, change that entry.
 
 ## Only at a quiet thread

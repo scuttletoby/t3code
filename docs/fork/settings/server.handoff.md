@@ -7,10 +7,11 @@ about to run out, T3 starts a fresh session in the same thread with a written ha
 thread's children, watched pull requests and waits keep working. How and when:
 [handoff.md](../handoff.md).
 
-Only the person can change it; agents cannot. `mode` is `off` (upstream's compaction
-settings apply as they are), `handoff` (the default, where idle compaction skips the thread so
-only the handoff acts on it), or `compact` (the same as `off`, so one thread can opt out
-of its project's `handoff`). `threads` maps a thread id to a mode and wins over `mode` (at most
+Only the person can change it; agents cannot. `mode` is `off` (a fresh
+session only [just before the context is full](../handoff.md#just-before-the-context-is-full); until then
+upstream's compaction settings apply), `handoff` (the default, where idle compaction skips the thread so
+only the handoff acts on it), or `compact` (never a fresh session, so one thread can opt
+out). `threads` maps a thread id to a mode and wins over `mode` (at most
 500). `roles` (`handoff` on fresh installs; omitted on a saved profile falls back to `mode`) is the
 mode of a thread that holds a role in
 [`server.threadRoles`](server.threadRoles.md): the assistant, its own project's orchestrator, or a

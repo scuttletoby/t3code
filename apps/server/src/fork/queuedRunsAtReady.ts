@@ -3,7 +3,7 @@
  * next message was only about to start (recovery at startup, and the same step at a clean stop).
  * Nothing but a send or Resume starts that one again. Once the server is ready this resumes it.
  */
-import { CommandId, type OrchestrationV2Run, type ThreadId } from "@t3tools/contracts";
+import { CommandId, handoffWhen, type OrchestrationV2Run, type ThreadId } from "@t3tools/contracts";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as DateTime from "effect/DateTime";
@@ -136,7 +136,7 @@ const resumeHeldQueues = Effect.gen(function* () {
     const sentAgain =
       cut !== undefined &&
       resolveProjectSettings(current, thread.projectId).settings.continueThreadsAfterServerUpdate &&
-      threadHandoffSettings(current, thread.projectId, threadId).mode === "handoff"
+      handoffWhen(threadHandoffSettings(current, thread.projectId, threadId).mode) !== "never"
         ? cut.id
         : undefined;
     const handoffsCut = new Set<string>(

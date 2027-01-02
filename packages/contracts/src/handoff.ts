@@ -1,7 +1,7 @@
 /**
  * Fork: handoff instead of compaction. A long thread moves to a fresh session in the same thread,
  * with a written handoff, so its children, watched PRs and waits keep working. The settings here
- * (person-only); the pure decision lives on the server (fork/handoff). Off by default.
+ * (person-only); the pure decision lives on the server (fork/handoff).
  */
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -11,11 +11,15 @@ import { TrimmedNonEmptyString, TrimmedString } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
 
 /**
- * `off`: the fork does nothing; upstream's compaction settings apply as they are. `compact`: the
- * same, so one thread can opt out of its project's `handoff`. `handoff`: hand off instead.
+ * `off`: no early handoff, only one at a turn end just before the context is full.
+ * `handoff`: hand off early too, at the sizes below. `compact`: never, upstream's compaction only.
  */
 export const HandoffMode = Schema.Literals(["off", "compact", "handoff"]);
 export type HandoffMode = typeof HandoffMode.Type;
+
+/** When a thread in `mode` hands off unasked: at the settings' sizes, just before full, or never. */
+export const handoffWhen = (mode: HandoffMode): "early" | "full" | "never" =>
+  mode === "handoff" ? "early" : mode === "off" ? "full" : "never";
 
 /**
  * `none` (the default): parts 1, 3 and 4 only, as before the sources existed. `command`: a program

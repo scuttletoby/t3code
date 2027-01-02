@@ -1,0 +1,5 @@
+- Change: An ordinary thread starts a fresh session with a handoff at the end of a turn just before its context is full, in place of a compaction. This is what the handoff mode `off` ("When full") now does; `compact` keeps a thread out.
+- Why: One way to go on in a long chat: a fresh session, not a compaction.
+- Setting: `server.handoff`
+- Default: on, also for saved profiles with the mode `off`
+- PR: [#3250](https://github.com/scuttletoby/t3code/issues/3250)
