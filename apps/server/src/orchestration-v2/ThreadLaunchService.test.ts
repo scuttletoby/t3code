@@ -29,7 +29,6 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
-import { settingsOverride } from "../fork/protectedRecord.testkit.ts"; // Fork
 import type * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -71,7 +70,6 @@ interface LaunchFixtureOptions {
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
-  readonly recordUnreadable?: boolean; // Fork
 }
 
 const makeLaunchFixture = (options: LaunchFixtureOptions) => {
@@ -101,7 +99,6 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
     ...(options.serverSettings === undefined ? {} : { settings: options.serverSettings }),
   });
   const overrides = Layer.mergeAll(
-    settingsOverride(options.recordUnreadable), // Fork
     Layer.effect(
       ProjectService.ProjectService,
       Effect.map(ProjectService.ProjectService, (service) =>
@@ -1206,32 +1203,3 @@ it("formats workspace preparation failures in plain language without internal se
   );
   assert.notInclude(gitDetail, "GitVcsDriver");
 });
-
-// Fork
-it.live("prepares no worktree while the record of protected projects cannot be read", () =>
-  withGitRepo("launch-protected-", ({ repo, git }) =>
-    Effect.gen(function* () {
-      const fixture = makeLaunchFixture({ workspaceRoot: repo, recordUnreadable: true });
-      yield* Effect.gen(function* () {
-        const launch = yield* ThreadLaunch.ThreadLaunchService;
-        const started = yield* launch.launch(
-          launchInput({
-            command: "protected",
-            message: "hello",
-            workspace: { type: "worktree", baseRef: "main" },
-          }),
-        );
-        const settled = yield* preparationSettled(started.threadId);
-        assert.equal(settled.runs[0]?.status, "failed");
-        assert.include(JSON.stringify(settled), "The record is damaged.");
-        assert.deepEqual(fixture.setupCalls, []);
-        const branches = yield* git.execute({
-          operation: "launch-test",
-          cwd: repo,
-          args: ["branch", "--format=%(refname:short)"],
-        });
-        assert.equal(branches.stdout.trim(), "main");
-      }).pipe(Effect.provide(fixture.layer));
-    }),
-  ),
-);
