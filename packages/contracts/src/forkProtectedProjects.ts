@@ -193,7 +193,7 @@ export type ProtectedReason = {
 }[ProtectedReasonKey];
 
 /** What stands before and after the reason, always in this order. */
-export const PROTECTED_FRAME = {
+const PROTECTED_FRAME = {
   first: "Not protected on this machine.",
   nothingStarts: "No agents start on this project here.",
   /** Only when the system was seen to keep the folder closed. */

@@ -77,6 +77,7 @@ export const KIND_NAMES: Readonly<Record<ProtectedHostKind, string>> = {
 /** Folder and account numbers, read by this file on Windows, Windows Server and Ubuntu. */
 const IDENTITY_RUN = "https://github.com/scuttletoby/t3code/actions/runs/53242116446";
 
+/** On macOS 26; the same file gave the same answers on macOS 15 in run 53245054502. */
 const IDENTITY_MAC_RUN = "https://github.com/scuttletoby/t3code/actions/runs/53244606160";
 
 export const LINUX_RECORD_FILE = "/etc/t3code/protected/record.json";

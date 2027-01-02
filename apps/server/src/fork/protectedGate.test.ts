@@ -27,6 +27,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -668,7 +669,20 @@ describe("the gate", () => {
             isNonGitProject: () => Effect.succeed(false),
           }),
           processRunner: {
-            run: () => Ref.update(ran, (n) => n + 1).pipe(Effect.andThen(Effect.die("ran"))),
+            run: () =>
+              Ref.update(ran, (n) => n + 1).pipe(
+                // "Not now": the task then waits for its next time, as it does when refused.
+                Effect.as({
+                  stdout: "",
+                  stderr: "",
+                  code: ChildProcessSpawner.ExitCode(1),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                }),
+              ),
           },
           policy: { schemaVersion: 1, organization: "Example", protectedProjects: {} as never },
         });
