@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily check of the off-site storage login, hours before the backup
+
+[Timer]
+# offsite-backup.timer runs at 01:20: a machine with another backup time moves this one too
+OnCalendar=*-*-* 17:00
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

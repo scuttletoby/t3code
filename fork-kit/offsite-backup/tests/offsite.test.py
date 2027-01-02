@@ -1,14 +1,14 @@
-"""offsite-backup run and verify against fake restic, unshare and mount, in a temporary folder. No root.
+"""offsite-backup run, verify and login-check against fake restic, unshare and mount, in a temporary folder. No root.
 
   python3 -I -B fork-kit/offsite-backup/tests/offsite.test.py
 """
-import datetime, hashlib, io, json, os, sqlite3, sys, tempfile, unittest
+import datetime, fcntl, hashlib, io, json, os, sqlite3, sys, tempfile, time, unittest
 from contextlib import contextmanager, redirect_stdout
 from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(KIT, 'lib'))
-from offsitebackup import cli, config  # noqa: E402
+from offsitebackup import cli, config, login  # noqa: E402
 
 FAKE_RESTIC = r'''#!/usr/bin/python3 -I
 import json, os, shutil, sys
@@ -17,7 +17,13 @@ with open(os.path.join(d, 'calls.jsonl'), 'a') as f:
     f.write(json.dumps({'argv': sys.argv[1:], 'repo': os.environ.get('RESTIC_REPOSITORY')}) + '\n')
 code = int(open(os.path.join(d, 'exit')).read()) if os.path.exists(os.path.join(d, 'exit')) else 0
 a = sys.argv[1:]
-if a[0] == 'backup' and code in (0, 3):
+if a[0] == 'cat':
+    said = open(os.path.join(d, 'says')).read()
+    if said == 'hang':
+        import time
+        time.sleep(30)
+    print(said, file=sys.stderr if code else sys.stdout)
+elif a[0] == 'backup' and code in (0, 3):
     print(json.dumps({'message_type': 'status', 'percent_done': 0.5}))
     print(json.dumps({'message_type': 'summary', 'snapshot_id': 'abcdef0123', 'files_new': 2,
                       'files_changed': 0, 'total_files_processed': 2, 'data_added': 10, 'total_duration': 1}))
@@ -252,6 +258,125 @@ class Verify(Temp):
         code, out = self.run_cmd('verify', self.data + '/app.sqlite')
         self.assertEqual(code, 1, out)
         self.assertIn('DIFFERS', out)
+
+
+FAKE_ALERT = '''#!/usr/bin/python3 -I
+import os, sys
+d = os.path.dirname(os.path.realpath(__file__))
+if os.path.exists(os.path.join(d, 'alert-down')):
+    sys.exit(1)
+with open(os.path.join(d, 'alerts'), 'a') as f:
+    f.write(os.environ['FORK_KIT_ALERT_EVENT'] + ' ' + sys.stdin.read() + '\\n')
+'''
+# what rclone 1.60 under restic 0.16 prints; both lines ask "maybe it has expired?"
+TOKEN = ('rclone: Failed to create file system for "private-name:repo": Get "https://storage.example/root": couldn\'t '
+         'fetch token - maybe it has expired? - refresh with "rclone config reconnect private-name:": ')
+REVOKED = TOKEN + 'oauth2: "invalid_grant" "Token has been expired or revoked."'
+OFFLINE = TOKEN + 'Post "https://login.example/t": dial tcp: lookup login.example: no such host'
+
+
+class LoginCheck(Temp):
+
+    def setUp(self):
+        super().setUp()
+        alert = os.path.join(self.fake, 'alert')
+        self.put(alert, FAKE_ALERT)
+        os.chmod(alert, 0o755)
+        self.machine = os.path.join(self.tmp, 'machine.json')
+        self.put(self.machine, json.dumps({'version': 1, 'alert': {'command': [alert]}}))
+        os.chmod(self.machine, 0o644)
+        for target, name, value in ((config, 'MACHINE_PATH', self.machine), (config, 'OWNER_UID', os.getuid()),
+                                    (login, 'PAUSE_SECONDS', 0), (config, 'load', lambda: self.cfg)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        # the last backup's stamp: no check may touch it
+        os.makedirs(os.path.dirname(self.cfg['stampFile']))
+        self.put(self.cfg['stampFile'], 'yesterday')
+
+    def put(self, path, text):
+        with open(path, 'w') as f:
+            f.write(text)
+
+    def check(self, says, code=1):
+        self.put(os.path.join(self.fake, 'says'), says)
+        self.put(os.path.join(self.fake, 'exit'), str(code))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            result = cli.main(['login-check'])
+        self.assertNotIn('private-name', out.getvalue())
+        with open(self.cfg['stampFile']) as f:
+            self.assertEqual(f.read(), 'yesterday')
+        return result
+
+    def works(self):
+        return self.check('{"version": 2, "id": "abc"}', 0)
+
+    def events(self):
+        p = os.path.join(self.fake, 'alerts')
+        if not os.path.exists(p):
+            return []
+        with open(p) as f:
+            text = f.read()
+        self.assertNotIn('private-name', text)
+        return [line.split()[0] for line in text.splitlines()]
+
+    def test_a_rejected_login_is_told_once_and_so_is_its_recovery(self):
+        self.assertEqual(self.works(), 0)
+        self.assertEqual(self.events(), [])
+        self.assertEqual(self.check(REVOKED), 0)
+        self.assertEqual(len(self.calls()), 2)    # a rejected login is not tried again
+        self.assertEqual(self.check(REVOKED), 0)
+        self.assertEqual(self.events(), ['login-rejected'])
+        self.works()
+        self.works()
+        self.assertEqual(self.events(), ['login-rejected', 'login-recovered'])
+        self.check(REVOKED)                       # a new failure is told again
+        self.assertEqual(self.events()[2:], ['login-rejected'])
+        for call in self.calls():                 # only the small read, without a lock in the repository
+            self.assertEqual(call['argv'], ['cat', 'config', '--no-lock', '--no-cache'])
+
+    def test_no_network_and_a_timeout_are_not_a_rejected_login(self):
+        self.check(OFFLINE)
+        self.assertEqual(len(self.calls()), login.TRIES)
+        with mock.patch.object(login, 'TRY_SECONDS', 0.3):
+            start = time.monotonic()
+            self.assertEqual(self.check('hang'), 0)
+            self.assertLess(time.monotonic() - start, 15)
+        self.assertEqual(self.events(), ['login-network'])
+        self.check(REVOKED)                       # another cause needs another action: told too
+        self.check(OFFLINE)
+        self.assertEqual(self.events(), ['login-network', 'login-rejected'])
+
+    def test_an_empty_answer_or_an_unknown_error_is_a_failure_of_its_own(self):
+        self.check('', 0)
+        self.check('Fatal: wrong password or no key found')
+        self.assertEqual(self.events(), ['login-other'])
+
+    def test_a_check_that_stops_half_way_or_cannot_tell_leaves_it_to_the_next_one(self):
+        for target, name in ((login, 'read_once'), (os, 'replace')):   # before the answer, and after the alert
+            with mock.patch.object(target, name, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                self.check(REVOKED)
+        self.assertEqual(self.events(), ['login-rejected'])
+        down = os.path.join(self.fake, 'alert-down')
+        self.put(down, '')
+        self.assertEqual(self.check(REVOKED), 1)
+        os.remove(down)
+        self.check(REVOKED)
+        self.assertEqual(self.events(), ['login-rejected'] * 2)
+        self.put(down, '')
+        self.assertEqual(self.works(), 1)         # the recovery is not lost either
+        os.remove(down)
+        self.works()
+        self.assertEqual(self.events()[2:], ['login-recovered'])
+
+    def test_a_second_check_at_once_stops_and_no_alert_channel_is_an_error(self):
+        with open(os.path.join(os.path.dirname(self.cfg['stampFile']), 'login-check.lock'), 'a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(self.check(REVOKED), 0)
+        self.put(self.machine, '{"version": 1}')
+        self.assertEqual(self.check(REVOKED), 2)
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == '__main__':
