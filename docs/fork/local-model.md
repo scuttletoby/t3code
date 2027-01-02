@@ -52,7 +52,8 @@ the memory that is free at that moment.
 
 - **Measured:** we ran the model with this setting and read its memory use.
 - **Calculated:** llama.cpp worked the numbers out. Nobody has run this setting yet.
-- **Estimate:** never loaded in our trials.
+- **Estimate:** never loaded in our trials. Qwen4 UD-IQ4_XS is listed below the
+  measured 35B models for that reason, so it is not suggested ahead of them.
 
 The graphics column is what the model used plus a part of the card that stays
 free: 1.5 to 2 GB beside other programs, 0.5 to 1 GB with **Use all of this

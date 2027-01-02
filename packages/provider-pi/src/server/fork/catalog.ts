@@ -108,53 +108,6 @@ const qwen4 = "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda";
 // Free RAM = the most the model used + 4 GiB that stays free for the person.
 export const models: LocalModel[] = [
   {
-    name: "Qwen4 35B A3B · UD-IQ4_XS",
-    id: "qwen4-full",
-    abilities: ["Coding"],
-    license: "Apache-2.0",
-    context: 65536,
-    // Never loaded: every number here is an estimate.
-    settings: {
-      room: [
-        {
-          evidence: "estimate",
-          ramGiB: 31,
-          freeRamGiB: 21,
-          freeVramGiB: 9,
-          fitMarginGiB: 2,
-          args: unmapped,
-        },
-      ],
-      full: [
-        {
-          evidence: "estimate",
-          ramGiB: 31,
-          freeRamGiB: 19,
-          freeVramGiB: 7,
-          cardGiB: 7.8,
-          fitMarginGiB: 1,
-          args: unmapped,
-        },
-      ],
-    },
-    files: [
-      weights(
-        "Qwen4-35B-A3B-GGUF",
-        qwen4,
-        "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
-        20516282464,
-        "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832",
-      ),
-      weights(
-        "Qwen4-35B-A3B-GGUF",
-        qwen4,
-        "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
-        11520258240,
-        "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
-      ),
-    ],
-  },
-  {
     name: "Qwen4 35B A3B · UD-IQ2_S",
     id: "qwen4-room",
     abilities: ["Coding"],
@@ -193,6 +146,54 @@ export const models: LocalModel[] = [
         "Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf",
         13211155424,
         "9c964e657212fea1f24905dd7b0a89b82fd807d19fab0b41da14251b07b88fbe",
+      ),
+    ],
+  },
+  {
+    name: "Qwen4 35B A3B · UD-IQ4_XS",
+    id: "qwen4-full",
+    abilities: ["Coding"],
+    license: "Apache-2.0",
+    context: 65536,
+    // Never loaded, so every number here is an estimate. It stays below the measured
+    // 35B models, which are suggested first. Once it is measured it can move up.
+    settings: {
+      room: [
+        {
+          evidence: "estimate",
+          ramGiB: 31,
+          freeRamGiB: 21,
+          freeVramGiB: 9,
+          fitMarginGiB: 2,
+          args: unmapped,
+        },
+      ],
+      full: [
+        {
+          evidence: "estimate",
+          ramGiB: 31,
+          freeRamGiB: 19,
+          freeVramGiB: 7,
+          cardGiB: 7.8,
+          fitMarginGiB: 1,
+          args: unmapped,
+        },
+      ],
+    },
+    files: [
+      weights(
+        "Qwen4-35B-A3B-GGUF",
+        qwen4,
+        "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        20516282464,
+        "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832",
+      ),
+      weights(
+        "Qwen4-35B-A3B-GGUF",
+        qwen4,
+        "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+        11520258240,
+        "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
       ),
     ],
   },

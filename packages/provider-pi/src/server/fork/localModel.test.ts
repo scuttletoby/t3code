@@ -84,7 +84,11 @@ it.each([
     "qwen38-compact",
     "Writing and questions",
   ],
-  ["a 16 GB card", { cards: [{ ...card, vram: 16384, freeVram: 14000 }] }, "qwen4-full"],
+  [
+    "a 16 GB card where a model nobody loaded fits too",
+    { cards: [{ ...card, vram: 16384, freeVram: 14000 }] },
+    "qwen4-room",
+  ],
   [
     "a 24 GB card",
     { ram: 64 * GiB, cards: [{ ...card, vram: 24576, freeVram: 22000 }] },
@@ -165,7 +169,7 @@ it("checks the selected model again after a card replacement or a game starting"
     reason: expect.stringContaining("Try turning on “Use all of this computer”"),
   });
   expect(find(small, "qwen36-compact", "full")).toMatchObject({ fits: true });
-  const setting = models[0]!.settings.full[0]!;
+  const setting = models.find((item) => item.id === "qwen4-full")!.settings.full[0]!;
   expect(selectCard([{ ...card, vram: 4096, freeVram: 4096 }], setting)).toBeUndefined();
   expect(selectCard([{ ...card, freeVram: 500 }], setting)).toBeUndefined();
   expect(selectCard([card], setting)?.uuid).toBe("gpu1");
