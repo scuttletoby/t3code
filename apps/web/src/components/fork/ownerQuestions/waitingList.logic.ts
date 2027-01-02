@@ -81,13 +81,13 @@ export interface WaitingQuestion {
 }
 
 /** The question alone: the title without the words that mark it, or the body's `Question:` line. */
-export function questionText(title: string, parts: OwnerQuestionParts | null): string {
+function questionText(title: string, parts: OwnerQuestionParts | null): string {
   const text = title.trim().replace(/^owner question(?![\p{L}\p{N}])\s*[:–—-]?\s*/iu, "");
   return text.endsWith("?") ? text : (parts?.question ?? text);
 }
 
 /** The recommendation as an answer: "yes, with tax (fairly sure)." is "yes, with tax". */
-export function recommendedAnswer(recommendation: string | null): string {
+function recommendedAnswer(recommendation: string | null): string {
   return (recommendation ?? "")
     .replace(
       /\s*\([^()]*\b(?:sure|unsure|guess|certain|uncertain|confident|confidence)\b[^()]*\)\s*\.?\s*$/i,
@@ -98,7 +98,7 @@ export function recommendedAnswer(recommendation: string | null): string {
 }
 
 /** "Until then …": the issue's `If no answer` words as the end of that sentence. */
-export function untilText(ifNoAnswer: string | null): string | null {
+function untilText(ifNoAnswer: string | null): string | null {
   const text = ifNoAnswer
     ?.replace(/(?<!\.)\.\s*$/, "")
     .replace(

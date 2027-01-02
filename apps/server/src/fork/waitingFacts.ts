@@ -21,8 +21,8 @@ import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 
-export const WAITING_SINCE_FILE = "waiting-since.json";
-export const QUESTION_CHECKS_FOLDER = "question-checks";
+const WAITING_SINCE_FILE = "waiting-since.json";
+const QUESTION_CHECKS_FOLDER = "question-checks";
 
 const WaitingSince = Schema.Struct({
   version: Schema.Literal(1),

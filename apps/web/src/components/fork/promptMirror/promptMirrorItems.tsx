@@ -50,7 +50,7 @@ const entryKey = (entry: MirrorEntry): string =>
   `${entry.taskId ?? `${entry.machine?.environmentId ?? ""}:${entry.childThreadId}`}:${entry.promptId ?? entry.status}:${entry.kind ?? entry.reason ?? ""}`;
 
 /** The card's one line: who waits on what, where. */
-export function promptMirrorEntryTitle(entry: MirrorEntry): string {
+function promptMirrorEntryTitle(entry: MirrorEntry): string {
   if (entry.status === "unknown" || entry.kind === null) {
     return `${taskName(entry)} on ${machineName(entry)}: what it waits on is not known`;
   }
