@@ -270,9 +270,11 @@ class Settings:
 
 
 # --- git ------------------------------------------------------------------------------------------------------------
-def run_git(cwd, *args, stdin=None, binary=False, more=None):
+def run_git(cwd, *args, stdin=None, binary=False, more=None, bare=False):
     """Git with no optional lock, no prompt and no search above `cwd`; only ls-remote may reach another machine (a
-    partial clone never fetches what it lacks). `binary`: bytes in and out. `more`: GIT_ variables of this command."""
+    partial clone never fetches what it lacks). `binary`: bytes in and out. `more`: GIT_ variables of this command.
+    `bare`: `cwd` is the git directory itself; naming a work tree too keeps git from changing to a core.worktree that
+    may be gone."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     env.update(GIT_CEILING_DIRECTORIES=os.path.dirname(cwd), GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0',
                GCM_INTERACTIVE='never', LC_ALL='C', **(more or {}))
@@ -281,6 +283,8 @@ def run_git(cwd, *args, stdin=None, binary=False, more=None):
     if args[0] != 'ls-remote':
         env['GIT_NO_LAZY_FETCH'] = '1'
         options += ['-c', 'protocol.allow=never']
+    if bare:
+        options += ['--git-dir=.', '--work-tree=.']
     try:
         return subprocess.run(['git', '--no-pager', *options, *args], cwd=cwd, env=env, capture_output=True,
                               timeout=GIT_SECONDS, **({} if binary else {'encoding': 'utf-8', 'errors': 'surrogateescape'}),
@@ -291,7 +295,7 @@ def run_git(cwd, *args, stdin=None, binary=False, more=None):
 
 def git(cwd, *args, stdin=None, bare=False):
     """The output of a git command that must succeed. `bare`: `cwd` is the git directory itself."""
-    done = run_git(cwd, *(['--git-dir=.'] if bare else []), *args, stdin=stdin)
+    done = run_git(cwd, *args, stdin=stdin, bare=bare)
     if done.returncode:
         raise Unreadable(f'git {args[0]}: {cause(done.stderr)}')
     return done.stdout
@@ -835,6 +839,9 @@ def only_in_a_reflog(path, kind, git_dir, here, local, expected_logs):
     keeps nothing when each file it changed lives on (lives_on) in a commit that stays, made since it was written; so
     the leftovers of an amend, a rebase, a cherry-pick or a squash go, unless a part of one is only there."""
     named = set()
+    # A clone's git directory is inside the checkout, so it can be exchanged, even for a moment. Another one may lack
+    # a commit that is only here, and a commit that is missing counts as gone.
+    before = stamp(directory(git_dir)) if kind == 'clone' else None
     logs = reflogs(path, kind, git_dir)
     if hashlib.sha256(b''.join(logs)).hexdigest() != expected_logs:
         raise Busy('a reflog changed during the check')
@@ -844,7 +851,10 @@ def only_in_a_reflog(path, kind, git_dir, here, local, expected_logs):
             if not ids:
                 raise Unreadable('a reflog has a line that is none')
             named.update(oid.decode() for oid in ids.groups() if oid.strip(b'0'))
-    named &= local.with_tips(path, named) if named else named       # one that is gone from here cannot be lost again
+    if named:                                   # one that is gone from here cannot be lost again
+        named &= local.with_tips(git_dir, named, bare=True)
+    if before is not None and stamp(directory(git_dir)) != before:
+        raise Busy('its git folder changed during the check')
     if not named:
         return
     alone = git(
@@ -1082,7 +1092,7 @@ def goes_with(totals):
     return ', '.join(shown) + (f', and {len(rest)} more ({amount(sum(size for size, _ in rest))})' if rest else '')
 
 
-def all_pushed(path, kind, remotes, local, head):
+def all_pushed(path, kind, git_dir, remotes, local, head):
     """Keep for a stash entry or a commit that no remote has. A worktree's removal leaves every branch, tag and stash
     in its repository, so only its own HEAD and the stash entries made on its branch count. Returns the commits here that
     a remote has."""
@@ -1107,7 +1117,7 @@ def all_pushed(path, kind, remotes, local, head):
     if not pushed:
         raise (Unreadable if any('no answer' in s for s in silent) else Keep)(
             f'no remote that can say what is pushed ({"; ".join(silent) or "no remote"})')
-    here = sorted(pushed & local.objects(path))
+    here = sorted(pushed & local.objects(git_dir, bare=True))
     alone = git(path, 'rev-list', '--max-count=1', *revisions, '--stdin', stdin=''.join(f'^{oid}\n' for oid in here))
     if alone.strip():
         raise Keep(f'unpushed commits ({alone[:10]}{"; " + "; ".join(silent) if silent else ""})')
@@ -1555,7 +1565,7 @@ class Run:
         head, _, logs = state
         tips = shared_tips(path) if kind == 'worktree' else frozenset()
         try:                                    # before git status, which reads every tracked file
-            here = all_pushed(path, kind, self.remotes, self.local, head)
+            here = all_pushed(path, kind, git_dir, self.remotes, self.local, head)
         except Unreadable:
             if files:
                 no_changes(path, self.cfg)      # a change in it is a better answer than a remote that gave none
