@@ -1289,6 +1289,56 @@ class Configured(unittest.TestCase):
                     self.assertEqual(g.SETTINGS['heavyCommands'], [])
 
 
+
+class LiveDatabase(unittest.TestCase):
+    """liveDatabase (#3459): a file of ruleGuard.liveDatabases is not copied with a file tool while it is in use."""
+
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home)
+        os.makedirs(os.path.join(self.home, '.app/data'))
+        self.db = os.path.join(self.home, '.app/data/live.sqlite')
+        open(self.db, 'w').close()
+        os.symlink(self.db, os.path.join(self.home, 'link'))
+        self.addCleanup(fx.use_machine, fx.NO_MACHINE)
+        machine = fx.machine_file(tempfile.mkdtemp(dir=self.home), {'ruleGuard': {
+            'liveDatabases': [{'file': '~/.app/data/live.sqlite', 'use': 'app copy-database NEW_FILE'}]}})
+        env = mock.patch.dict(os.environ, {'HOME': self.home})
+        env.start()
+        self.addCleanup(env.stop)
+        self.g = fx.load_hook('rule-guard', machine)
+        fx.use_machine(machine)
+
+    def fast_passes(self, cmd, cwd):
+        from agent_guards import fast
+        return fast.rule(json.dumps({'tool_name': 'Bash', 'cwd': cwd, 'tool_input': {'command': cmd}}).encode(), {})
+
+    def test_a_copy_of_it_is_refused_with_the_command_that_copies_it(self):
+        for cmd in ('cp ~/.app/data/live.sqlite /w/a.sqlite', f'cp --reflink=always {self.db} a.sqlite',
+                    'cd ~/.app/data && cp live.sqlite /w/', 'cp "$HOME/.app/data/live.sqlite" /w/a',
+                    'cp ${HOME}/.app/data/live.sqlite{,-wal} /w/', 'cp ~/.app/data/live.sqlite* /w/',
+                    'cp -t /w ~/.app/data/live.sqlite', 'cp ~/link /w/a', 'cp -a ~/.app /w/', 'cp -r ~/.app/* /w/', 'sudo cp -r ~/.app/data /w',
+                    'install -m 600 ~/.app/data/live.sqlite /w/a', 'rsync -a ~/.app/ /w/',
+                    'rsync --info=progress2 ~/.app/data/live.sqlite host:/w/', f'dd if={self.db} of=/w/a bs=1M',
+                    f'dd < {self.db} > /w/a', 'cat ~/.app/data/live.sqlite > /w/a', f'cat < {self.db} >> /w/a',
+                    f"xfs_io -f -c 'reflink {self.db}' /w/a", f"bash -c 'cp {self.db} /w/a'"):
+            with self.subTest(cmd=cmd):
+                self.assertIn('`app copy-database NEW_FILE`', self.g.decide(cmd, '/tmp') or 'passed')
+                self.assertFalse(self.fast_passes(cmd, '/tmp'), 'the fast path must leave it to the guard')
+
+    def test_reading_it_naming_it_and_other_copies_pass(self):
+        for cmd in (f'sqlite3 -readonly {self.db} "SELECT 1"', f"sqlite3 'file:{self.db}?mode=ro' .tables",
+                    f'ls -l {self.db}', f'sha256sum < {self.db}', f'cat {self.db} 2>/dev/null | head -c 16',
+                    f'dd if={self.db} of=/dev/null', f'cp /w/old.sqlite {self.db}', f'echo "never cp {self.db} /w"',
+                    f"git commit -m 'cp {self.db} a is refused'", f"cat > /w/n.md <<'EOF'\ncp {self.db} /w/a\nEOF",
+                    'cp ~/.app/data/other.sqlite /w/', 'cp ~/.app/* /w/', 'cp /w/data/live.sqlite /w/b',
+                    'cp "$COPY/live.sqlite" /w/b', 'rsync -a --exclude data ~/.app/ /w/', 'rsync -a ~/other/ /w/',
+                    "rsync -a --exclude='live.sqlite*' ~/.app/ /w/", f"ssh host 'cp {self.db} /w/a'",
+                    'app copy-database /w/a.sqlite'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, '/tmp'))
+
+
 class Scripts(unittest.TestCase):
     """`vp run NAME` (and pnpm, npm, bun, yarn) runs a package.json script: judged as the command it runs, in the
     nearest package.json from the folder it runs in. The repo's root `test`, `typecheck` and `tc` are whole-repo

@@ -12,6 +12,7 @@ fork build), with a cold copy of the data first and a way back. It is built in s
 | `check`, `settle` | `lib/golive/check.py`       | read only: may this home move to the target build now?       |
 | OS adapter        | `lib/golive/osadapter.py`   | systemd user units only; other systems refuse until written  |
 | `copy`, restore   | `lib/golive/coldcopy.py`    | the practice stop: a cold copy; the restore primitive        |
+| `copy-database`   | `lib/golive/dbcopy.py`      | the live database copied to look at, while T3 runs           |
 | `rehearse`        | `lib/golive/rehearse.py`    | the target build tried on a clone of a copy (R0-R5)          |
 | `stage`           | `lib/golive/stage.py`       | download, verify and extract a release into `stageDir`       |
 | `back`, `status`  | `lib/golive/back.py`        | the way back (W1-W3); read only: is T3 up and right?         |
@@ -376,6 +377,20 @@ putting back the kept files the record names and removing the record. Putting ba
 a T3 ran on it after the stop, run the restore again instead (it keeps what that T3 wrote). The kit never
 removes kept files; `kept_files` lists them, and a restore's refusal for free disk names them, with the ones the
 record of a restore stopped half-way names listed apart as files that must stay.
+
+## `t3-golive copy-database <new file>`: a copy to look at, while T3 runs
+
+For a person or an agent that wants to read the live database. Never copy it with `cp`, `rsync` or `dd`: `cp` may clone
+the file in one call, which on btrfs before Linux 6.10 keeps every read and write of T3 waiting for minutes (#3459), and
+a database copied while it is written is torn. agent-guards refuses such a copy (`ruleGuard.liveDatabases`).
+
+The copy is one moment of the database in one file (no `-wal`), readable by any SQLite program. It is made inside a
+read transaction on the live database, the file cloned 1 MiB at a time and its WAL after it, so it takes little disk
+where the disk clones; elsewhere it is a full copy, and it needs the room for that. T3 keeps reading and writing; only
+its WAL grows until the copy is done. It refuses, and leaves nothing, when the disk would go below the kit's floor, the
+file (or its `-wal`) exists, its folder is in the T3 home, or the database is not in WAL mode. It is made in
+`<new file>.partial/` and gets its name last; a killed run leaves that folder, and the next run to the same name
+removes it. Delete the copy when you are done: it holds what the live one holds.
 
 ## `t3-golive switch [--owner-says-go]`: the move
 

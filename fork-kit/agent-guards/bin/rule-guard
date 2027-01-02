@@ -167,6 +167,11 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             used them up in three minutes, and the kit updates of two machines failed for the rest of the hour.
             Passes: a login of any kind (an Authorization header, -u, a netrc or config file), a header or flags in
             a variable (not known), /rate_limit (not counted), and a user without a gh login.
+  liveDatabase (#3459) cp, install, rsync, `dd if=`, `cat FILE > COPY` and `xfs_io -c 'reflink FILE ..'` whose source
+            is a file of ruleGuard.liveDatabases (or its -wal, -shm, -journal; also by a link, a glob, `~`, `$HOME`,
+            or in a folder copied whole). 2027-01-01: one agent's `cp --reflink` of T3's database kept T3's reads and
+            writes waiting for 2 minutes. Names the row's own command. Reading the file passes, and so does copying
+            onto it. Not seen: a path in another variable, a script file, tar, scp, `cat FILE | ..`.
   dbVolume  (#2646) `docker run|create` (also `docker container run|create`) of a MariaDB or MySQL image (`mariadb`,
             `mysql`, `mysql/mysql-server`, any registry or tag) whose /var/lib/mysql becomes an anonymous volume: no
             mount there, `-v /var/lib/mysql`, or `--mount type=volume` without a source. The image declares the
@@ -238,7 +243,8 @@ NAME = 'rule-guard'
 # ruleGuard.directMergeRepos are still taken and do nothing, so a machine file that lists them stays valid
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
          'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling', 'ciRerun', 'runCancel',
-         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume', 'wideSearch', 'sharedDocker', 'anonGithub')
+         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume', 'wideSearch', 'sharedDocker', 'anonGithub',
+         'liveDatabase')
 
 
 # the built-in defaults, for a copy without the kit's lib (config.SPEC['ruleGuard'] is the same: rule-guard.test.py)
@@ -258,6 +264,7 @@ FALLBACK = {'off': [], 'upstreamRepos': [], 't3Names': ['t3'], 't3Binaries': [],
     'issueLabels': {}, 'issueDuplicates': [], 'directMergeRepos': [], 'issueCheckedRepos': [],
     'wideSearchRoots': ['/', '/home', '/Users'],
     'sharedUnits': ['ci.slice', 'heavy.slice', '*runner*', '*merge-queue*'], 'sharedImages': [],
+    'liveDatabases': [],
     'testJobs': False, 'testKind': 'test', 'testMb': 768,
     'testCommands': [{'words': ['playwright', 'test'], 'kind': 'test.playwright', 'mb': 2304}] + [
         {'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
@@ -3165,6 +3172,104 @@ def secret_read_reason(cmd, ws, p):
     return None
 
 
+# liveDatabase (#3459): short flags of cp, install and rsync that take a value, and the long ones whose value may be
+# the next word
+COPY_VALUES = {'cp': 'tS', 'install': 'gmotS', 'rsync': 'efBMT'}
+COPY_LONG = {'--target-directory', '--suffix', '--mode', '--owner', '--group', '--rsh', '--exclude', '--include',
+             '--filter', '--exclude-from', '--include-from', '--files-from', '--rsync-path', '--temp-dir', '--backup-dir',
+             '--compare-dest', '--copy-dest', '--link-dest', '--log-file', '--max-size', '--min-size', '--bwlimit'}
+COMPANIONS = ('', '-wal', '-shm', '-journal')   # a database file and SQLite's own files beside it
+
+
+def copy_sources(prog, args):
+    """(source words, whether it takes folders whole, the name patterns it leaves out) of a cp, install or rsync."""
+    words, left_out, whole, into, i, flags = [], [], False, False, 0, True
+    while i < len(args):
+        a = args[i]
+        if not flags or not a.startswith('-') or a == '-':
+            words.append(a)
+        elif a == '--':
+            flags = False
+        elif a.startswith('--'):
+            name, eq, value = a.partition('=')
+            if not eq and name in COPY_LONG:
+                i += 1
+                value = args[i] if i < len(args) else ''
+            whole = whole or name in ('--recursive', '--archive')
+            into = into or name == '--target-directory'
+            left_out += [value] if name == '--exclude' else []
+        else:
+            for j, ch in enumerate(a[1:], 1):
+                whole = whole or ch in {'cp': 'arR', 'rsync': 'ar'}.get(prog, '')
+                if ch in COPY_VALUES[prog]:
+                    into = into or (ch == 't' and prog != 'rsync')
+                    i += 0 if a[j + 1:] else 1
+                    break
+        i += 1
+    return (words if into else words[:-1]), whole, left_out
+
+
+def path_names(path, file, whole):
+    """Whether path (a glob, a folder at a time) is file, or with whole a folder it is in."""
+    want, have = [p for p in path.split('/') if p], [p for p in file.split('/') if p]
+    return ((len(want) == len(have) or (whole and len(want) < len(have)))
+            and all(fnmatch.fnmatchcase(h, w) for w, h in zip(want, have)))
+
+
+def live_database(word, raw, cmd, whole=False):
+    """The row of ruleGuard.liveDatabases that `word` names: the file (also by a link or a glob) or one beside it, or
+    with whole, a folder it is in. `$HOME` in the word's source text is the home."""
+    if HID in word:
+        raw = re.sub(r'\$(?:HOME\b|\{HOME\})', lambda _: os.path.expanduser('~'), raw or '').replace('"', '')
+        if re.search(r"[$`'\\]", raw):
+            return None
+        word = raw
+    for one in braces(word):
+        if not one or ((cmd.unknown or not cmd.cwd) and not one.startswith(('/', '~'))):
+            continue
+        path = _path(one, cmd.cwd)
+        real = os.path.realpath(path)
+        for row in SETTINGS.get('liveDatabases', ()):
+            file = os.path.normpath(os.path.expanduser(row['file']))
+            for live in {file, os.path.realpath(file)}:
+                if any(path_names(p, live + end, whole) for p in (path, real) for end in COMPANIONS):
+                    return row
+    return None
+
+
+def live_database_reason(cmd, ws, raws, k):
+    """A copy whose source is a live database file: cp, install, rsync, `dd if=`, `cat FILE > COPY` and `xfs_io -c
+    'reflink FILE ..'`. Reading one (sqlite3 -readonly, a plain cat or grep) and copying onto one pass."""
+    prog, args = base(ws[k]), list(zip(ws[k + 1:], raws[k + 1:]))
+    stdin = [(t, t) for op, t in cmd.redirs if op in ('<', '<>')]
+    whole, left_out = False, []
+    if prog in COPY_VALUES:
+        given, whole, left_out = copy_sources(prog, ws[k + 1:])
+        sources = [(w, r) for w, r in args if w in given]
+    elif prog == 'dd':
+        if 'of=/dev/null' in ws:
+            return None
+        sources = [(w[3:], r.partition('=')[2]) for w, r in args if w.startswith('if=')] or stdin
+    elif prog == 'cat':
+        if not any(op in WRITES and op != '<>' and not t.startswith('/dev/') for op, t in cmd.redirs):
+            return None
+        sources = [a for a in args if not a[0].startswith('-')] + stdin
+    elif prog == 'xfs_io':
+        sources = [(w.split()[1], '') for w, _ in args if re.match(r'(?:reflink|dedupe)\s+\S', w)]
+    else:
+        return None
+    for word, raw in sources:
+        row = live_database(word, raw, cmd, whole)
+        if row and not any(fnmatch.fnmatchcase(part, pat.strip('/')) for pat in left_out
+                           for part in row['file'].split('/') if part):
+            return (f'Refused by {NAME}: `{prog}` would copy the live database `{row["file"]}` while its program runs. '
+                    'A copy may clone the file in one call, and then every read and write of it waits until the call '
+                    'ends: 2 minutes for one such cp (#3459). A file copied while it is written is torn, too. Use '
+                    f'`{row["use"]}`: it copies one moment of the database and holds nothing up. To only look, read '
+                    f'the live one: `sqlite3 -readonly {row["file"]} "SELECT ..."`.')
+    return None
+
+
 # unitFreeze (12-19): what stops a unit's processes in place. A name with no unit suffix is a .service to systemctl
 UNIT_SUFFIXES = ('.service', '.socket', '.target', '.device', '.mount', '.automount', '.swap', '.timer', '.path',
                  '.slice', '.scope')
@@ -3486,6 +3591,10 @@ def reasons(cmd, ctx, depth=0):
             return why
     if cmd.remote:   # runs on another machine: its T3 binary, its load and its files are not this machine's
         return None
+    if 'liveDatabase' not in OFF and SETTINGS.get('liveDatabases'):
+        why = ctx.run(live_database_reason, cmd, ws, raws, k)
+        if why:
+            return why
     if name == 'sed' and 'sedLink' not in OFF:
         why = ctx.run(sed_link_reason, ws[k + 1:], None if cmd.unknown else cmd.cwd)
         if why:
