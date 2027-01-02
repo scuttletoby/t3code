@@ -29,6 +29,24 @@ public static class Lab {
     }
     return bad;
   }
+  [DllImport("advapi32", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool SetFileSecurityW(string f, int info, byte[] sd);
+  // The rights of every file exactly as they are, flags included; written back without Windows passing anything on by itself.
+  static IEnumerable<string> All(string root) {
+    var todo = new Stack<string>(); todo.Push(root); yield return root;
+    while (todo.Count > 0) foreach (var e in new DirectoryInfo(todo.Pop()).EnumerateFileSystemInfos()) {
+      if ((e.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+      yield return e.FullName; if ((e.Attributes & FileAttributes.Directory) != 0) todo.Push(e.FullName);
+    }
+  }
+  public static int Save(string root, string file) { int n = 0; using (var w = new StreamWriter(file)) foreach (var p in All(root)) {
+      FileSystemSecurity s = Directory.Exists(p) ? (FileSystemSecurity)new DirectorySecurity(p, AccessControlSections.Access) : new FileSecurity(p, AccessControlSections.Access);
+      w.WriteLine(p.Substring(root.Length) + "\t" + s.GetSecurityDescriptorSddlForm(AccessControlSections.Access)); n++; } return n; }
+  public static string Restore(string root, string file) { int ok = 0, gone = 0, bad = 0; foreach (var l in File.ReadLines(file)) {
+      var i = l.LastIndexOf('\t'); var p = root + l.Substring(0, i); if (!File.Exists(p) && !Directory.Exists(p)) { gone++; continue; }
+      var d = new RawSecurityDescriptor(l.Substring(i + 1)); var b = new byte[d.BinaryLength]; d.GetBinaryForm(b, 0);
+      // Protected or not is said in the call itself: 0x20000000 takes rights from above, 0x80000000 does not.
+      int info = 4 | ((d.ControlFlags & ControlFlags.DiscretionaryAclProtected) != 0 ? unchecked((int)0x80000000) : 0x20000000);
+      if (SetFileSecurityW(p, info, b)) ok++; else bad++; } return "restored " + ok + " gone " + gone + " failed " + bad; }
   static void Check(string p, bool dir, HashSet<string> ok, List<string> bad) {
     FileSystemSecurity s = dir ? (FileSystemSecurity)new DirectorySecurity(p, AccessControlSections.Access) : new FileSecurity(p, AccessControlSections.Access);
     foreach (FileSystemAccessRule r in s.GetAccessRules(true, true, typeof(SecurityIdentifier)))
@@ -82,7 +100,7 @@ Set-Content 'C:\ProgramData\T3Protect\stopped.txt' "left=`$(`$mine.Count) rounds
   "protect" {
     New-Item -ItemType Directory -Force $Keep | Out-Null
     $save = Join-Path $Keep "before.txt"
-    if (-not (Test-Path $save)) { icacls $Folder /save "$save.part" /T /C /L /Q | Out-Null; Move-Item "$save.part" $save }
+    if (-not (Test-Path $save)) { [void][Lab]::Save($Folder, "$save.part"); Move-Item "$save.part" $save }
     icacls $Folder /inheritance:r /grant:r "*${Me}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /deny "*$(FreeSid):(OI)(CI)F" /Q | Out-Null
   }
   "parents" {
@@ -106,8 +124,8 @@ Set-Content 'C:\ProgramData\T3Protect\stopped.txt' "left=`$(`$mine.Count) rounds
   "repair" { foreach ($x in [Lab]::Scan($Folder, @($Me, "S-1-5-18", "S-1-5-32-544"))) { if ($x.StartsWith("open ")) { icacls $x.Substring(5) /reset /Q | Out-Null } } }
   "unprotect" {
     $save = Join-Path $Keep "before.txt"
-    icacls $Folder /reset /Q | Out-Null
-    icacls (Split-Path $Folder) /restore $save /C /Q | Out-Null; Remove-Item -Recurse $Keep
+    icacls $Folder /reset /T /C /L /Q | Out-Null
+    [Lab]::Restore($Folder, $save); Remove-Item -Recurse $Keep
   }
   "remove" {
     Stop-ScheduledTask $Task -ErrorAction SilentlyContinue; Unregister-ScheduledTask $Task -Confirm:$false -ErrorAction SilentlyContinue
