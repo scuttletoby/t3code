@@ -107,8 +107,8 @@ jobs:
           lab=/c/lab-tools; mkdir -p "$lab"
           cp fork-kit/protected-windows/* apps/server/src/fork/protectedWindows/program.ps1 "$lab/"
           LAB_REPO="$(cygpath -w "$PWD")"; export LAB_REPO
-          powershell -NoProfile -Command '$o = Get-CimInstance Win32_OperatingSystem; "## system: $($o.Caption) $($o.Version) $env:PROCESSOR_ARCHITECTURE"'
+          powershell -NoProfile -Command "\$o = Get-CimInstance Win32_OperatingSystem; '## system: ' + \$o.Caption + ' ' + \$o.Version + ' ' + \$env:PROCESSOR_ARCHITECTURE"
           # A place where the made-up accounts can start it too.
           cp "$(cygpath -u "$(node -p process.execPath)")" "$lab/node.exe"
-          cd "$lab"; read -r script rest <<<"$PART"
-          ./node.exe "$script.mjs" $rest
+          cd "$lab"; read -r -a words <<<"$PART"
+          ./node.exe "${words[0]}.mjs" "${words[@]:1}"
