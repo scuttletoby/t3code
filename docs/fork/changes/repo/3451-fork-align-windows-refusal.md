@@ -1,0 +1,5 @@
+- Change: gardener kit: `fork-align` refuses on Windows in plain words instead of a Python error. Its tests also pass on macOS.
+- Why: the tests used a temporary folder behind a link (`/var` on macOS), which the settings reader rightly refuses, so they looked like a broken Mac install (#3451).
+- Setting: none
+- Default: on
+- PR: [#3451](https://github.com/scuttletoby/t3code/issues/3451)
