@@ -327,6 +327,20 @@ class UsageRelayTest(unittest.TestCase):
             self.assertIn('did not return a reading', shared.problem(usage_cfg, 'env-a', name, NOW))
         self.assertEqual(shared.problem(usage_cfg, None, 'codex_a', NOW), full)
 
+    def test_an_ssh_command_notices_a_dead_link_unless_it_sets_its_own_check(self):
+        interval, count = ['-o', 'ServerAliveInterval=15'], ['-o', 'ServerAliveCountMax=3']
+        windows_ssh = 'C:\\Windows\\System32\\OpenSSH\\ssh.exe'
+        for command, expected in (
+            (['ssh', '-T', 'relay-host'], ['ssh', *interval, *count, '-T', 'relay-host']),
+            ([windows_ssh, 'relay-host'], [windows_ssh, *interval, *count, 'relay-host']),
+            (['ssh', '-oserveraliveinterval=5', 'relay-host'],
+             ['ssh', *count, '-oserveraliveinterval=5', 'relay-host']),
+            (['own-transport', 'relay-host'], ['own-transport', 'relay-host']),
+        ):
+            cfg = self.write_json(self.tmp / 'client-ssh.json', {
+                'sshCommand': command, 'allowedInstances': ['codex_a']})
+            self.assertEqual(relay.load_client_config(cfg)['sshCommand'], expected)
+
     def test_size_limit_invalid_json_and_timeouts_fail_closed(self):
         cases = (
             ('oversized', 'import json; print(json.dumps({"hold": None, "pad": "x" * 40000}))\n'),

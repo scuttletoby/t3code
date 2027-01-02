@@ -20,7 +20,7 @@ import argparse
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import select
 import signal
@@ -43,6 +43,7 @@ ASK_TIMEOUT_S = 4.0
 SERVE_TIMEOUT_S = 3.0
 READER_TIMEOUT_S = 2.0
 PIPE_WRITE_CHUNK = 4096
+SSH_KEEPALIVE = (('ServerAliveInterval', 15), ('ServerAliveCountMax', 3))
 UNLISTED_HOLD = 'Unconfigured Codex instance'   # t3_codex_usage.py on the asking machine knows these words
 DEFAULT_BRIDGE_CONFIG = Path('~/.config/usage-relay/bridge.json')
 DEFAULT_STATE_DIR = Path('~/.local/state/usage-reader')
@@ -187,6 +188,16 @@ def _default_python():
     return exe
 
 
+def _with_keepalive(command):
+    """`command` with ssh's own check for a dead link, unless it sets one. Without it ssh waits forever on a link that
+    died without a word (sleep, a dropped network, a host without power), and `connect` never opens a new one."""
+    if PureWindowsPath(command[0]).name.lower() not in ('ssh', 'ssh.exe'):   # splits at / and at \\
+        return list(command)
+    given = ' '.join(command).lower()
+    options = [arg for name, value in SSH_KEEPALIVE if name.lower() not in given for arg in ('-o', f'{name}={value}')]
+    return [command[0], *options, *command[1:]]
+
+
 def load_client_config(path):
     cfg_path, data = _load_json_config(path)
     unknown = sorted(set(data) - CLIENT_CONFIG_KEYS)
@@ -225,7 +236,7 @@ def load_client_config(path):
     reconnect = _check_positive_timeout(data, 'reconnectSeconds', 0.0, 0.0, 3600.0, cfg_path)
 
     return {
-        'sshCommand': list(ssh_cmd),
+        'sshCommand': _with_keepalive(ssh_cmd),
         'allowedInstances': frozenset(allowed),
         't3Home': str(t3_home),
         'reader': str(reader),
