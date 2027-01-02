@@ -27,6 +27,7 @@ import * as ProviderRuntimeRecovery from "./orchestration-v2/ProviderRuntimeReco
 import * as ServerSettings from "./serverSettings.ts";
 import {
   makeWorkAdmissionGate,
+  memoryDrainStore,
   memoryUpdateHoldStore,
   UPDATE_HOLD_MAX_AGE_MS,
   type UpdateHold,
@@ -160,16 +161,27 @@ describe("work held for an automatic update", () => {
    */
   const heldWorld = Effect.fn("test.heldWorld")(function* (
     threads: ReadonlyArray<ThreadInput>,
-    options: { readonly marker?: MarkerState } = {},
+    options: {
+      readonly marker?: MarkerState;
+      /** "Continue threads after an update"; on unless a test says so. */
+      readonly continueThreads?: boolean;
+    } = {},
   ) {
-    const built = threads.map(threadFor);
-    const projections = new Map(built.map((thread) => [thread.threadId, thread.projection]));
+    const built: Array<ReturnType<typeof threadFor>> = [];
+    const projections = new Map<ThreadId, OrchestrationV2ThreadProjection>();
+    const save = (input: ThreadInput) => {
+      const thread = threadFor(input, built.length);
+      built.push(thread);
+      projections.set(thread.threadId, thread.projection);
+    };
+    threads.forEach(save);
     const commits: Array<Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0]> = [];
     const starts: Array<RunId> = [];
     const prepared: Array<RunId> = [];
     let failStartWrites = false;
     yield* TestClock.setTime(HELD_AT + 10 * MINUTE);
     const memory = yield* memoryUpdateHoldStore;
+    const drainStore = yield* memoryDrainStore;
     let failStartedRecordsAfter = Number.POSITIVE_INFINITY;
     let startedRecords = 0;
     // The marker file; a write that adds started runs can be made to fail.
@@ -192,26 +204,32 @@ describe("work held for an automatic update", () => {
       heldAt: DateTime.formatIso(DateTime.makeUnsafe(HELD_AT)),
       targetVersion: "next",
     };
-    const state = options.marker ?? "fresh";
-    if (state === "fresh") yield* memory.write(fresh);
-    else if (state === "stale") {
-      yield* memory.write({
-        ...fresh,
-        heldAt: DateTime.formatIso(DateTime.makeUnsafe(HELD_AT - UPDATE_HOLD_MAX_AGE_MS)),
-      });
-    } else if (state === "invalid") yield* memory.set("invalid");
-    else if (state !== "none") yield* memory.write({ ...fresh, ...state });
+    const leaveMarker = Effect.fn("test.leaveMarker")(function* (state: MarkerState) {
+      if (state === "none") yield* memory.clear;
+      else if (state === "invalid") yield* memory.set("invalid");
+      else if (state === "stale") {
+        yield* memory.write({
+          ...fresh,
+          heldAt: DateTime.formatIso(DateTime.makeUnsafe(HELD_AT - UPDATE_HOLD_MAX_AGE_MS)),
+        });
+      } else yield* memory.write(state === "fresh" ? fresh : { ...fresh, ...state });
+    });
+    yield* leaveMarker(options.marker ?? "fresh");
 
     /** One server process: startup recovery, which keeps held work but starts none of it. */
     const startProcess = Effect.fn("test.startProcess")(function* () {
-      const gate = yield* makeWorkAdmissionGate({ marker });
+      const gate = yield* makeWorkAdmissionGate({ marker, drainStore });
       yield* gate.setPreparationResumer((preparation) =>
         Effect.sync(() => {
           prepared.push(preparation.runId);
         }),
       );
       const layer = ProviderRuntimeRecovery.layer.pipe(
-        Layer.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
+        Layer.provide(
+          ServerSettings.layerTest({
+            continueThreadsAfterServerUpdate: options.continueThreads ?? true,
+          }),
+        ),
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
@@ -230,6 +248,7 @@ describe("work held for an automatic update", () => {
               getThreadRecords: (threadId) => Effect.succeed(projections.get(threadId)!),
             }),
             Layer.mock(EventSink.EventSinkV2)({
+              withProviderBatch: (effect) => effect,
               commitCommand: (command) => {
                 commits.push(command);
                 return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
@@ -263,13 +282,17 @@ describe("work held for an automatic update", () => {
         Effect.provideService(WorkAdmission, gate),
       );
       const recover = recovery.reconcile("startup");
-      return { gate, recover, summary: yield* recover };
+      const stop = recovery.reconcile("shutdown");
+      return { gate, recover, stop, summary: yield* recover };
     });
 
     return {
       threads: built,
+      save,
       startProcess,
       marker: memory.current,
+      leaveMarker,
+      drainStore,
       runUpdates: () =>
         commits.flatMap((command) =>
           command.events.flatMap((event) => (event.type === "run.updated" ? [event.payload] : [])),
@@ -635,4 +658,77 @@ describe("work held for an automatic update", () => {
       assert.deepEqual(world.starts(), [thread!.runId]);
     }),
   );
+
+  describe("on a drained machine", () => {
+    const drain = { by: "owner", trigger: "owner" } as const;
+    const four = [
+      "user message",
+      "t3_thread_send",
+      "scheduled run",
+      "worktree preparation",
+    ] as const;
+
+    it.effect.each([
+      { marker: "none", continueThreads: false },
+      { marker: "none", continueThreads: true },
+      { marker: "stale", continueThreads: false },
+      { marker: "fresh", continueThreads: false },
+    ] as const)(
+      "waiting work starts once at the undrain, through two restarts (marker $marker, continue $continueThreads)",
+      ({ marker, continueThreads }) =>
+        Effect.gen(function* () {
+          const world = yield* heldWorld([], { marker: "none", continueThreads });
+          const begun = () => [...world.starts(), ...world.prepared()].toSorted();
+          const saved = () => world.threads.map((thread) => thread.runId).toSorted();
+          const first = yield* world.startProcess();
+          yield* first.gate.startHeldWork;
+          yield* first.gate.startDrain(drain);
+          for (const kind of four) world.save({ kind, live: true });
+          yield* first.stop;
+          yield* world.leaveMarker(marker);
+          const second = yield* world.startProcess();
+          yield* second.gate.startHeldWork;
+          // Sent to the drained machine after its restart: it waits like the rest.
+          world.save({ kind: "t3_thread_send", live: true });
+          yield* second.stop;
+          yield* TestClock.adjust(UPDATE_HOLD_MAX_AGE_MS * 2);
+          const third = yield* world.startProcess();
+          yield* third.gate.startHeldWork;
+          assert.deepEqual(begun(), []);
+          // Neither cancelled nor moved to the queue the user has to release.
+          assert.deepEqual(world.runUpdates(), []);
+          yield* third.gate.endDrain();
+          assert.deepEqual(begun(), saved());
+          assert.isUndefined(yield* world.marker);
+          yield* third.gate.endDrain();
+          yield* third.gate.startHeldWork;
+          assert.deepEqual(begun(), saved());
+        }),
+    );
+
+    it.effect(
+      "a stop half-way through the undrain's starts leaves the rest for the next start",
+      () =>
+        Effect.gen(function* () {
+          const world = yield* heldWorld([{ kind: "user message" }, { kind: "scheduled run" }], {
+            marker: "none",
+          });
+          const [first, second] = world.threads;
+          yield* world.drainStore.set("invalid");
+          const drained = yield* world.startProcess();
+          yield* drained.gate.startHeldWork;
+          yield* TestClock.adjust(UPDATE_HOLD_MAX_AGE_MS * 2);
+          world.failStartedRecordsAfter(1);
+          yield* drained.gate.endDrain();
+          assert.deepEqual(world.starts(), [first!.runId]);
+          world.failStartedRecordsAfter(Number.POSITIVE_INFINITY);
+          // Drained again before that start: the run it already started still never starts twice.
+          yield* drained.gate.startDrain(drain);
+          const next = yield* world.startProcess();
+          yield* next.gate.startHeldWork;
+          yield* next.gate.endDrain();
+          assert.deepEqual(world.starts(), [first!.runId, second!.runId]);
+        }),
+    );
+  });
 });

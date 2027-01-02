@@ -1,7 +1,7 @@
-// Gate in front of outbox claims and worktree preparation; an automatic update, the update barrier
-// or a machine drain (its own file, no time limit) closes it. The marker makes startup start held work once, after the update commits (`runs` and
-// `started`; a failed update restores the database). A marker holding the barrier makes the next
-// process boot behind it: nothing admitted starts until it lifts or expires.
+// Gate in front of outbox claims and worktree preparation; an update, the update barrier or a machine
+// drain (its own file, no time limit) closes it. The marker makes startup start held work once, after
+// the update commits or the undrain (`runs`, `started`; a failed update restores the database). One
+// that holds the barrier makes the next process boot behind it, until it lifts or expires.
 import type { CommandId, RunId, ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -78,7 +78,7 @@ const MachineDrain = Schema.Struct({
 });
 export type MachineDrain = typeof MachineDrain.Type;
 
-/** What a fresh marker tells startup recovery. */
+/** What a fresh marker, or a machine drain, tells startup recovery. */
 export interface HeldForUpdate {
   readonly heldAt: DateTime.Utc;
   readonly runs: ReadonlySet<string> | undefined;
@@ -316,7 +316,8 @@ export interface WorkAdmissionGate {
   /** Records that new work is held for an update, for the next startup. */
   readonly markHeldForUpdate: (hold: UpdateHold) => Effect.Effect<void, UpdateHoldMarkerError>;
   /** A fresh marker: work saved while it was held never reached a provider. A stale or invalid
-   * marker is removed and reads as none. */
+   * marker is removed and reads as none. On a drained machine the gate never opened, so all its
+   * waiting work is held, whatever the marker's age, minus the runs a startup already started. */
   readonly heldForUpdate: Effect.Effect<HeldForUpdate | undefined>;
   /** Saves which runs this startup kept, unless an earlier startup after the hold already did. */
   readonly recordHeldRuns: (
@@ -380,8 +381,8 @@ export interface WorkAdmissionGate {
   >;
   /**
    * Ends the drain (`onlyTrigger: "sleep"`: only a sleep's, as a wake does). The file goes first;
-   * the gate opens unless an update hold or the barrier still holds it, and work an update held
-   * starts. A file that cannot be removed fails and leaves the machine drained.
+   * the gate opens unless an update hold or the barrier still holds it, and work held through a
+   * restart starts. A file that cannot be written or removed fails and leaves the machine drained.
    */
   readonly endDrain: (input?: {
     readonly onlyTrigger?: MachineDrain["trigger"] | undefined;
@@ -699,6 +700,21 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
     heldForUpdate: Effect.gen(function* () {
       const hold = yield* marker.read;
       yield* Ref.set(freshMarker, undefined);
+      const { barrier, drain } = yield* Ref.get(state);
+      // An undrain before startup asked for its held work does not change what this boot found.
+      const bootedDrained = bootDrain !== undefined && (yield* Ref.get(heldStart)) === "not-asked";
+      if (drain !== undefined || bootedDrained) {
+        const now = yield* DateTime.now;
+        const started = hold === undefined || hold === "invalid" ? [] : (hold.started ?? []);
+        yield* Ref.set(freshMarker, {
+          heldAt: DateTime.formatIso(now),
+          targetVersion:
+            hold === undefined || hold === "invalid" ? "machine drain" : hold.targetVersion,
+          started,
+          ...(barrier === undefined ? {} : { barrier }),
+        });
+        return { heldAt: now, runs: undefined, started: new Set(started) };
+      }
       if (hold === undefined) return undefined;
       const since =
         hold === "invalid"
@@ -872,6 +888,12 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
             (input?.onlyTrigger !== undefined && drain.trigger !== input.onlyTrigger)
           ) {
             return { ended: false, drain, startNow: false } as const;
+          }
+          // From here the marker alone keeps the held runs: a stop before they all started leaves a
+          // plain update hold, as young as this undrain.
+          const heldAt = DateTime.formatIso(yield* DateTime.now);
+          if ((yield* Ref.get(freshMarker)) !== undefined) {
+            yield* rewriteMarker((hold) => ({ ...hold, heldAt }));
           }
           yield* drainStore.clear;
           yield* Ref.update(state, (next) => ({ ...next, drain: undefined }));
