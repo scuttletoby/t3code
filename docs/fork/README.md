@@ -288,9 +288,12 @@ it: restart continuations, held work and new work all wait at the gate until the
 once. A second restart, or a rollback to a build with this rule, boots behind it again. A build
 without it reads the marker as a plain update hold, so its continuations start at once. A lift that
 dies half-way leaves a plain update hold: the next start begins the held work once, after the update
-commits. A missing, unreadable or invalid marker boots open. So does one older than 2 hours. A barrier
+commits. A caller that goes away during a raise or a lift does not stop it. A missing, unreadable or invalid marker boots open. So does one older than 2 hours. A barrier
 nobody lifts lifts itself 2 hours after it was raised, in the running server or at the next start, and
-logs a warning.
+logs a warning; when the marker cannot be written then, it tries again every minute.
+
+An answer given while the barrier is up reaches the continued run as text: what was chosen or
+attached for a question, or that an approval was declined, with the reason the person gave.
 
 **Safe points: Claude and Codex.** While the barrier is up, a Claude or Codex run's next tool call (a
 native sub-agent's too) waits in its PreToolUse hook before it starts, so the run stays running and a
@@ -334,9 +337,10 @@ nothing (the token is not in its state folder). Moving the drained threads (S4) 
   the barrier's status: `drained` is true once nothing starts through the gate and every thread is at
   a safe point, so the machine may go.
 - `POST /api/fork/machine-drain/end` `{onlyTrigger?}` undrains it: the file goes first, then the gate
-  opens unless an update hold or the barrier still holds it, and work an update held starts. A wake
+  opens unless an update hold or the barrier still holds it, and the held work starts, also when the
+  caller has gone away. A wake
   sends `{"onlyTrigger": "sleep"}`, which leaves an owner's drain on (`state: "none"` with that
-  drain). `409` when the file cannot be removed: the machine stays drained.
+  drain). `409` when its files cannot be written or removed: the machine stays drained.
 
 **Machine room** (`POST /api/fork/machine-room`, [#2855](https://github.com/scuttletoby/t3code/issues/2855)) lets a
 linked machine do this for the [slot filler's make-room](../../fork-kit/slot-filler/README.md#make-room). Only a peer link
@@ -348,9 +352,12 @@ answers `kept` where a later message could not bring the work back. The filler a
 `t3_thread_send` of its parent.
 
 **State.** A drain has no time limit. A restart boots drained, as long as the file is there:
-continuations and held work start at the undrain. A file that cannot be read boots drained too,
-since one was written only for a drain. A machine that drops while drained stays drained when it
-comes back. Its parents get the machine-lost notice as before (P10).
+continuations and held work (messages, scheduled runs, worktree preparations) start at the undrain,
+once, however many restarts or days later. An undrain that dies half-way leaves a plain update hold:
+the next start begins the rest. Without held work a drained machine can be updated as usual; with
+it, an update has to wait for the undrain. A file that cannot be read boots drained too, since one
+was written only for a drain. A machine that drops while drained stays drained when it comes back.
+Its parents get the machine-lost notice as before (P10).
 
 ## Machine facts on `t3_environment_read`
 
