@@ -414,8 +414,9 @@ only find out later:
 Before queueing, `add` checks the brief as each listed machine would receive it, including its preamble and any
 lens format. With no `machines` list it checks every machine that takes the item's kind. If any machine would
 refuse the brief, `add` names the machine and the reason, including any file only this machine can read. Put the
-file's contents in the brief or narrow `machines`. To queue it anyway, use `--allow-brief-refusal`. The receipt
-includes a warning (`warning` with `--json`) and the timer still checks each start. Both `status` and
+file's contents in the brief or narrow `machines`. To queue it for the machines that take it, use
+`--allow-brief-refusal`. The receipt then names the refusing machines in a warning (`warning` with `--json`), and the
+timer checks each start and skips them. An item that no other machine can run is refused with that option too. Both `status` and
 `status --parent` check queued briefs again, so an edit can clear the warning without requeueing.
 
 It writes the item as given (not with the defaults filled in) to `<queueDir>/<id>.json`, or the backlog folder with
