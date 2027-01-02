@@ -16,6 +16,7 @@ checkout-cleanup event --branch NAME [--config FILE] # a pull request from branc
 checkout-cleanup event --path FOLDER [--config FILE] # a folder T3 is done with (a worktree it removed, its clone)
 checkout-cleanup run [--config FILE]                 # every checkout in the roots (by hand)
 ... --dry-run                                        # print what it would delete and why the rest stays; changes nothing
+checkout-cleanup check [--config FILE]               # only: can it read its settings and T3's databases (exit 2: no)
 ```
 
 `event` takes `--thread`, `--branch` and `--path` as often as needed and judges only the checkouts they name: the
@@ -114,33 +115,38 @@ python3 fork-kit/checkout-cleanup/bin/checkout-cleanup-user-install [--config FI
 py -3 fork-kit\checkout-cleanup\bin\checkout-cleanup-user-install --config FILE         # Windows
 ```
 
-As the user whose checkouts these are, never root. It does a dry run first and installs nothing when the settings are
-refused, and copies the tool to `~/.local/share/fork-kit/checkout-cleanup`; it starts no timer. The daily job an
-earlier install started (a systemd user timer, a launchd agent, a scheduled task) is stopped and its files removed.
-It prints the command the machine's event sources run. Run it again to update (the whole folder is switched at once),
-or list the kit in
-[fork-align's `userKits`](../gardener/README.md#fork-align-every-repository-and-machine-on-the-latest-release) so it
-follows each release; `--uninstall` removes the copy.
+As the user whose checkouts these are, never root. The new copy first reads the settings and T3's databases
+(`checkout-cleanup check`: no scan of the checkouts) and nothing is installed when it cannot; then the installer
+copies the tool to `~/.local/share/fork-kit/checkout-cleanup`; it starts no timer. The daily job an earlier install
+started (a systemd user timer, a launchd agent, a scheduled task) is stopped and its files removed. It prints the
+command the machine's event sources run, and the dry run that shows what a run would delete. Run it again to update
+(the whole folder is switched at once), or list the kit in [fork-align's
+`userKits`](../gardener/README.md#fork-align-every-repository-and-machine-on-the-latest-release) so it follows each
+release; `--uninstall` removes the copy.
 
 ### Events from T3 Code
 
-The server sends nothing by default. To enable it, set **`T3_CHECKOUT_CLEANUP_COMMAND`** in the T3 server's
-environment and restart that server. Use a JSON array with the absolute path to Python and the arguments from
-the installer's command. Leave out `event` and the selectors. Adapt this example to the paths on the host.
+The server sends nothing by default. To enable it, set
+[`checkoutCleanupCommand`](../../docs/fork/settings/server.checkoutCleanupCommand.md) in the T3 server's `settings.json`
+(a server older than that setting reads the environment variable `T3_CHECKOUT_CLEANUP_COMMAND` instead). No restart is
+needed. Use the absolute path to Python and the arguments from the installer's command. Leave out `event` and the
+selectors. Adapt this example to the paths on the host.
 
 ```json
-[
-  "/usr/bin/python3",
-  "-I",
-  "-B",
-  "/opt/checkout-cleanup/bin/checkout-cleanup",
-  "--config",
-  "/etc/fork-kit.json"
-]
+{
+  "checkoutCleanupCommand": [
+    "/usr/bin/python3",
+    "-I",
+    "-B",
+    "/opt/checkout-cleanup/bin/checkout-cleanup",
+    "--config",
+    "/etc/fork-kit.json"
+  ]
+}
 ```
 
 Include the host's T3 database in `t3Databases`. Try the installer's command by hand with
-`--dry-run` to see its output before enabling it. Unset the variable and restart to switch it off. T3 runs the program
+`--dry-run` to see its output before enabling it. Set it to `[]` to switch it off. T3 runs the program
 without a shell from the server state directory. It appends `event` and repeats the following arguments as needed.
 
 | What T3 observes                            | Arguments                                                |

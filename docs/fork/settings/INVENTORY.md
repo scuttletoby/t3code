@@ -36,6 +36,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.branchNameInstructions`             | fleet           | harmless | none (#2400)                        |
 | `server.branchNamePrefix`                   | fleet           | harmless | none (#2400)                        |
 | `server.branchNamingMode`                   | fleet           | harmless | none (#2400)                        |
+| `server.checkoutCleanupCommand`             | machine-meaning | guard    | none (#2400)                        |
 | `server.childPullRequestWatch`              | fleet           | harmless | none (#2400)                        |
 | `server.cloudSpeechCredentials`             | secret          | person   | none (#2400)                        |
 | `server.codexMcpToolApprovals`              | fleet           | guard    | none (#2400)                        |

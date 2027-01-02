@@ -64,6 +64,10 @@
       "value": true,
       "locked": true
     },
+    "checkoutCleanupCommand": {
+      "value": [],
+      "locked": true
+    },
     "childPullRequestWatch": {
       "value": false,
       "locked": true

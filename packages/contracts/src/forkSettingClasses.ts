@@ -108,6 +108,7 @@ export const SERVER_SETTING_CLASSES = {
   stopFinishedChildren: fleet(),
   autoUnlinkFinishedPullRequests: fleet(),
   childPullRequestWatch: fleet(),
+  checkoutCleanupCommand: machineMeaning("guard"),
   orchestratorState: machineMeaning("risky"),
   limitReportOnce: fleet(),
   limitResumeChildMaxAge: fleet(),

@@ -140,6 +140,7 @@ describe("settings saved by an older build", () => {
         "server.assistant",
         "server.stopFinishedChildren",
         "server.childPullRequestWatch",
+        "server.checkoutCleanupCommand",
         "server.limitReportOnce",
         "server.lanes",
         "server.hostTools",

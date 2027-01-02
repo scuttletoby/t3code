@@ -124,6 +124,8 @@ export interface ForkReport {
       readonly stopFinishedChildren: "on" | "off";
       /** Watching a pull request a delegated child links, for its parent. */
       readonly childPullRequestWatch: "on" | "off";
+      /** Running the checkout cleanup command when threads and pull requests end. */
+      readonly checkoutCleanupCommand: "on" | "off";
       /** The armed pull request sweep's mode: `dry` lists and logs, `on` also wakes. */
       readonly armedSweep: "off" | "dry" | "on";
       /** Reporting a delegated task's usage-limit stop to its parent once per account and window. */
@@ -604,6 +606,7 @@ function readSettings(
     activityProbe: onOff("activityProbe"),
     stopFinishedChildren: onOff("stopFinishedChildren"),
     childPullRequestWatch: onOff("childPullRequestWatch"),
+    checkoutCleanupCommand: onOff("checkoutCleanupCommand"),
     armedSweep: settings.armedSweep.mode,
     limitReportOnce: onOff("limitReportOnce"),
   } as const;

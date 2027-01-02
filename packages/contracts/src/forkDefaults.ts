@@ -330,6 +330,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "checkoutCleanupCommand",
+    default: [],
+    off: true,
+    reason:
+      "T3 removes no checkout through another program. A machine with the checkout-cleanup kit names its command here.",
+    decidedIn: "#3016",
+  },
+  {
+    scope: "server",
     key: "limitReportOnce",
     default: true,
     off: false,

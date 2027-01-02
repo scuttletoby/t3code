@@ -752,6 +752,7 @@ describe("__fork-report on old, newer and empty state", () => {
       activityProbe: "off",
       stopFinishedChildren: "on",
       childPullRequestWatch: "on",
+      checkoutCleanupCommand: "off",
       armedSweep: "off",
       limitReportOnce: "on",
     });
@@ -1298,6 +1299,7 @@ describe("__fork-report settings", () => {
       activityProbe: false,
       stopFinishedChildren: { enabled: false },
       childPullRequestWatch: false,
+      checkoutCleanupCommand: [],
       armedSweep: { mode: "off" },
       limitReportOnce: false,
     };
@@ -1767,6 +1769,7 @@ describe("__fork-report contract", () => {
       "agentSlots",
       "armedSweep",
       "automaticUpdates",
+      "checkoutCleanupCommand",
       "childPullRequestWatch",
       "handoff",
       "limitReportOnce",

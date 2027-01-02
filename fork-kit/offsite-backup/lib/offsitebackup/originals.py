@@ -361,7 +361,12 @@ class Inventory:
             and k not in self.retries
             and k not in self.failed
         }
-        covered = self.native | {k[:4] + k[5:] for k in archived if k[4] == "session"}
+        # A Codex sidecar is a second rollout file, which agent history lists by its own name.
+        covered = self.native | {
+            k[:4] + k[5:]
+            for k in archived | self.observed.keys()
+            if k[4] == "session" or (k[0] == "codex" and k[4] == "sidecar")
+        }
         self.counts.update(
             archivedOnly=len(archived),
             sourceItems=sum(k[0] != "registry" for k in self.observed),
