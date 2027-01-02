@@ -91,7 +91,7 @@ const native = (pattern) => {
   if (!hit) throw new Error("no program " + pattern);
   return path.join(tools, "node_modules", hit);
 };
-const own = mode === "own" || mode === "ownread";
+const own = mode === "own" || mode === "ownread" || mode === "ownhook";
 const put = (file, value) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value));
@@ -103,7 +103,8 @@ const starts = {
   claude(home, prompt) {
     const settings = own
       ? {
-          sandbox: { enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, network: { allowLocalBinding: true } },
+          // ownhook: only the path check, without the sandbox.
+          ...(mode === "ownhook" ? {} : { sandbox: { enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, network: { allowLocalBinding: true } } }),
           hooks: { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: `"${process.execPath}" "${path.join(import.meta.dirname, "hook.mjs")}" "${project}"`.replaceAll("\\", "/") }] }] },
         }
       : {};
@@ -118,13 +119,13 @@ const starts = {
     const limit = mode === "own"
       ? ["-c", 'mcp_servers.lab.default_tools_approval_mode="approve"', "-c", 'mcp_servers.lab.tools.hit.approval_mode="approve"', "-s", "workspace-write", "-c", 'approval_policy="never"', "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", ...(win ? ["-c", 'windows.sandbox="elevated"'] : [])]
       : mode === "ownread"
-        ? ["-c", 'approval_policy="never"', "-c", 'default_permissions="lab"', "-c", `permissions.lab.filesystem={":minimal"="read",":workspace_roots"={"."="write"},${[tools, path.dirname(path.dirname(process.execPath))].map((t) => `${q(t)}="read"`).join(",")}}`]
+        ? ["-c", 'approval_policy="never"', "-c", 'default_permissions="lab"', "-c", `permissions.lab.filesystem={":minimal"="read",":workspace_roots"={"."="write"},${[...new Set([tools, win ? path.dirname(process.execPath) : path.dirname(path.dirname(process.execPath))])].map((t) => `${q(t)}="read"`).join(",")}}`]
         : ["--dangerously-bypass-approvals-and-sandbox"];
     const shared = ["-c", 'model="gpt-5.5-codex"', "-c", 'model_provider="lab"', "-c", `model_providers.lab={name="lab",base_url="${base}/v1",wire_api="responses",env_key="LAB_KEY",request_max_retries=1,stream_max_retries=1}`, "-c", `mcp_servers.lab={command=${q(mcpCommand.command)},args=${q(mcpCommand.args)}}`, "-c", `projects.${q(project)}.trust_level="trusted"`];
     // asksup: what T3's Supervised sends today. ask: questions wherever the folder profile stops something.
     if (mode.startsWith("ask")) {
       const thread = mode === "asksup" ? { approvalPolicy: "untrusted", turn: { approvalPolicy: "untrusted", sandboxPolicy: { type: "readOnly" } } } : { approvalPolicy: "on-request" };
-      const profile = ["-c", 'default_permissions="lab"', "-c", `permissions.lab.filesystem={":minimal"="read",":workspace_roots"={"."="write"},${[tools, path.dirname(path.dirname(process.execPath))].map((t) => `${q(t)}="read"`).join(",")}}`, "-c", 'mcp_servers.lab.default_tools_approval_mode="prompt"', ...(win ? ["-c", 'windows.sandbox="elevated"'] : [])];
+      const profile = ["-c", 'default_permissions="lab"', "-c", `permissions.lab.filesystem={":minimal"="read",":workspace_roots"={"."="write"},${[...new Set([tools, win ? path.dirname(process.execPath) : path.dirname(path.dirname(process.execPath))])].map((t) => `${q(t)}="read"`).join(",")}}`, "-c", 'mcp_servers.lab.default_tools_approval_mode="prompt"', ...(win ? ["-c", 'windows.sandbox="elevated"'] : [])];
       return {
         file: process.execPath,
         args: [path.join(import.meta.dirname, "codex-ask.mjs"), native(/\/codex(\.exe)?$/), project, prompt, JSON.stringify(thread), ...shared, ...(mode === "ask" ? profile : [])],
