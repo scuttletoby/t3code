@@ -61,6 +61,9 @@ queue, the restart rules, the notices and **Hand off now**.
 - The 20,000 is measured over 8 days of Claude sessions: a turn adds 5,000 tokens to a long thread
   in half the cases and up to 27,000 in nine out of ten. Further out, most threads end before they
   ever fill up, and a fresh session would be for nothing.
+- The session's own wake goes first. When its background agent or command ends, what it says is held in
+  that session alone, so a wake that is queued runs there before a handoff (any mode). That turn's end
+  decides again.
 - There is no idle handoff. Until the thread is that full, upstream's idle compaction works as it is
   set; from there on it skips the thread.
 - It never hands off for its account alone. Upstream's resume moves such a thread, as before.
@@ -76,11 +79,18 @@ tool call of a Claude turn, a delegated child's too. Within the same 20,000 toke
 
 1. T3 queues the fresh session behind the running turn (message id `handoff:<thread>:<run>:turn:loud`).
    Its first text stands on its own and holds the request word for word.
-2. Only then is the call refused, before it starts. The refusal asks the agent to end the turn with
-   its notes as the reply. There is no extra notes turn.
+2. Only then is the call refused, before it starts. The refusal says that T3 refuses it, at what size
+   and where the session would compact (an agent that only reads "almost full" counts far less than
+   its model's window and tries again), and asks the agent to end the turn with its notes as the
+   reply. There is no extra notes turn. The kit's `bg-guard` lets such a reply through.
 3. At the turn's end T3 puts the notes into the queued message and lets it start. The fresh session
    carries the same request on, and its last reply is the answer.
 
+- **The size is stored at once** from the full line on (`nearCompaction`). Under it a working turn's
+  size is stored every 10 seconds, and a fast turn passes the whole 20,000 in less.
+- **Only the session's own calls are refused.** Claude's own subagents have a context of their own and
+  work on. A turn with one in the background is not moved while it works: a fresh session would cut
+  it off.
 - **A parent gets one result.** A child with a queued run still works, so the notes are never taken
   for its result. The fresh session keeps the child's task and the result shape a program asked for.
   If a child's fresh session fails, that failure is the one result: T3 does not try it again.
@@ -95,7 +105,7 @@ tool call of a Claude turn, a delegated child's too. Within the same 20,000 toke
 - A message sent meanwhile waits behind the fresh session and reaches it.
 - A fresh session that fills up moves again, and still holds the first request.
 - **Not covered:** Codex has no such check before a call here, so a long Codex turn still compacts.
-  Claude's own subagents have no T3 session. In 2 of 106 measured compactions one step jumped over
+  In 2 of 106 measured compactions one step jumped over
   the whole 20,000, so a rare one is left.
 
 ## Threads with a role

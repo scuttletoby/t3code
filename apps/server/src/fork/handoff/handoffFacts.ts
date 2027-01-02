@@ -306,10 +306,32 @@ export function handoffBehindWrite(
   });
 }
 
-/** The records without the queued runs: the thread as the first of them finds it. */
-export const withoutQueued = <Records extends { readonly runs: ReadonlyArray<OrchestrationV2Run> }>(
+/**
+ * The session's own wake (its background agent or command ended): what it says is buffered in that
+ * session alone, so in a fresh one its run ends empty and the result is lost. Upstream's rule too
+ * (`isClaudeProviderContinuationTurn`).
+ */
+const isSessionWake = (message: HandoffRecords["messages"][number]) =>
+  message.createdBy === "agent" && message.creationSource === "provider";
+
+/**
+ * The records without the queued runs: the thread as the first of them finds it. A queued wake of
+ * the session stays, and keeps the thread busy: it goes first, and its own turn end decides again.
+ */
+export const withoutQueued = <
+  Records extends {
+    readonly runs: ReadonlyArray<OrchestrationV2Run>;
+    readonly messages?: HandoffRecords["messages"];
+  },
+>(
   records: Records,
-): Records => ({ ...records, runs: records.runs.filter((run) => run.status !== "queued") });
+): Records => {
+  const wakes = new Set(records.messages?.filter(isSessionWake).map((message) => message.id));
+  return {
+    ...records,
+    runs: records.runs.filter((run) => run.status !== "queued" || wakes.has(run.userMessageId)),
+  };
+};
 
 /**
  * The run a tool call belongs to: the one under way. A queued follow-up is newer but has not
@@ -447,6 +469,16 @@ export const midTurnFullLine = (
 ): { readonly usedTokens: number; readonly at: number } | undefined => {
   const at = usage === undefined ? undefined : handoffFullLine(compactAtTokens(usage));
   return usage === undefined || at === undefined ? undefined : { usedTokens: usage.usedTokens, at };
+};
+
+/**
+ * Whether a working turn's size is stored at once (`turnUsageCheckpoints.ts` holds others back for
+ * 10 s): the check before a tool call reads the stored one, and a fast turn reads from under the
+ * full line to past the compact point in less.
+ */
+export const nearCompaction = (usage: ReturnType<typeof newestTokenUsage>): boolean => {
+  const full = midTurnFullLine(usage);
+  return full !== undefined && full.usedTokens >= full.at;
 };
 
 export const threadAvailable = (thread: HandoffRecords["thread"]) =>

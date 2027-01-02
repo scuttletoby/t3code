@@ -24,6 +24,7 @@ import {
   threadId,
   turnItem,
 } from "./handoff.testkit.ts";
+import { makeTurnUsageCheckpoints } from "../../orchestration-v2/turnUsageCheckpoints.ts";
 import { handoffRecordMessageIds } from "./handoffDispatch.ts";
 import {
   HANDOFF_ACCOUNT_SUFFIX,
@@ -289,6 +290,23 @@ describe("handoffBlockers", () => {
     expect(kinds({ ...base, turnItems: [item("app_owned")] })).toEqual([]);
     expect(kinds({ ...base, turnItems: [item("provider_native")] })).toEqual(["background-work"]);
   });
+});
+
+it("a working turn's size is stored at once from the full line on, not each ten seconds", () => {
+  // Seen in a real run: two quick reads went from under the line past the compact point.
+  const turn = base.providerTurns[0]!;
+  const sized = (usedTokens: number) =>
+    ({
+      type: "provider_turn.updated",
+      providerTurn: {
+        ...turn,
+        status: "running",
+        tokenUsage: { ...turn.tokenUsage!, usedTokens, autoCompactThreshold: 367_000 },
+      },
+    }) as unknown as Parameters<ReturnType<typeof makeTurnUsageCheckpoints>["offer"]>[0];
+  const sizes = makeTurnUsageCheckpoints();
+  const held = (usedTokens: number) => sizes.offer(sized(usedTokens), 0, false).hold;
+  expect([300_000, 346_999, 347_000, 357_000].map(held)).toEqual([false, true, false, false]);
 });
 
 describe("handoffDispatchDropped: the send's own check", () => {

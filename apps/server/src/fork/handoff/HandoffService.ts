@@ -1224,6 +1224,7 @@ export const make = Effect.gen(function* () {
       settings:
         full === undefined ? resolved.settings : { ...resolved.settings, sizeTokens: full.at },
       usedTokens: usage.usedTokens,
+      compactAt: compactAtTokens(usage),
       hardLine: handoffHardLine(compactAtTokens(usage), resolved.settings.refuseMarginTokens),
     };
   });
@@ -2122,7 +2123,11 @@ export const make = Effect.gen(function* () {
     if (run === undefined || !isActiveRun(run)) return null;
     const refuse = (runId: string) => {
       toldToMove.add(runId);
-      return { kind: "hold", refusal: turnMoveRefusal(reading.settings.instructions) } as const;
+      const { usedTokens, compactAt = usedTokens } = reading;
+      return {
+        kind: "hold",
+        refusal: turnMoveRefusal(reading.settings.instructions, { usedTokens, compactAt }),
+      } as const;
     };
     const known = handoffWriteChain(threadId, run, runs);
     if (known !== null) return known.write.turn ? refuse(known.write.runId) : "write-turn";

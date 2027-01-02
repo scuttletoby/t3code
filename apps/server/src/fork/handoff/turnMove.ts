@@ -28,13 +28,22 @@ import {
 const ENDS_THE_WORK = new Set(["mcp__t3-code__t3_submit_output"]);
 export const endsTheWork = (toolName: string) => ENDS_THE_WORK.has(toolName);
 
-/** The refusal of a moved turn's tool calls. `instructions`: the setting's own, for the notes. */
-export function turnMoveRefusal(instructions: string): string {
+/**
+ * The refusal of a moved turn's tool calls. It says who refuses and gives the numbers: an agent that
+ * only reads "almost full" counts far fewer tokens than its model's window, doubts it and tries
+ * again. `instructions`: the setting's own, for the notes.
+ */
+export function turnMoveRefusal(
+  instructions: string,
+  size: { readonly usedTokens: number; readonly compactAt: number },
+): string {
+  const thousands = (tokens: number) => `${Math.round(tokens / 1000)}K`;
   return [
-    "This call did not run, and no other call in this session will: its context is almost full. T3 has a fresh session ready that carries this same request on.",
-    "End the turn now, with your notes as the reply. Only that fresh session reads them, so do not answer the request or say goodbye. Write what it cannot know: what you did and found so far, also what belongs in the final answer; what you were in the middle of (files changed, commands that ran and how they ended, this call that did not run); decisions and their reasons; promises not kept yet; the next step. Facts, not a story.",
+    `T3 Code, the app that runs this session, did not run this call and runs no other call in it: a retry gets the same answer. The session holds ${thousands(size.usedTokens)} tokens and is set to compact at ${thousands(size.compactAt)}, which can be far under the model's own window. In place of that compaction T3 has queued a fresh session in this same thread. It has the request word for word and finishes it, so nothing is lost by stopping here.`,
+    "End the turn now, with your notes as the reply. They go to that fresh session, not to a person, so leave the answer itself to it. Write what it cannot know: what you did and found so far, also what belongs in the final answer; what you were in the middle of (files changed, commands that ran and how they ended, this call that did not run); decisions and their reasons; promises not kept yet; the next step. Facts, not a story.",
     ...(instructions.trim() === "" ? [] : [instructions.trim()]),
     HANDOFF_T3_ADDS,
+    // The kit's `bg-guard` knows a moved turn by this line in a refused call (fork-kit/agent-guards).
     `Start the reply with this line, alone: ${HANDOFF_AGENT_MARKER}`,
     `Keep it under ${HANDOFF_NOTES_ASKED_KB} KB.`,
   ].join("\n\n");
@@ -42,14 +51,15 @@ export function turnMoveRefusal(instructions: string): string {
 
 /**
  * The records as the handoff finds them when it moves the running turn: at its end, without the
- * calls it has open now, which end with it. Background work stays: the session's own list has it.
+ * calls it has open now, which end with it. Background work stays: a command is on the session's own
+ * list, an agent only among the turn's items, and a fresh session would cut it off.
  */
 export const recordsAtTurnMove = <Records extends Pick<HandoffRecords, "runs" | "turnItems">>(
   records: Records,
   runId: string,
 ): Records => ({
   ...recordsAtRunEnd(records, runId),
-  turnItems: records.turnItems.filter((item) => item.runId !== runId),
+  turnItems: records.turnItems.filter((item) => item.runId !== runId || item.type === "subagent"),
 });
 
 /**

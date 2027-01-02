@@ -7200,6 +7200,53 @@ describe("HandoffService: a due handoff runs first and alone", () => {
       }),
   );
 
+  it.effect("its own agent's wake goes first, in the old session; that turn's end hands off", () =>
+    Effect.gen(function* () {
+      // Seen in a real run: sent ahead of the wake, the handoff lost the agent's result.
+      const { state, queueGate, starts, sent, events } = yield* gated({
+        data: working(sized(160_000), "subagent"),
+      });
+      yield* Queue.offer(events, runUpdated(ended));
+      yield* pass(MINUTE_MS);
+      const wake = run({
+        id: RunId.make("wake-run"),
+        ordinal: 2,
+        userMessageId: MessageId.make("wake:1"),
+        status: "queued",
+        startedAt: null,
+        completedAt: null,
+      });
+      const at160K = working(sized(160_000), null);
+      state.data = {
+        ...at160K,
+        runs: [...at160K.runs, wake],
+        messages: [
+          ...at160K.messages,
+          {
+            ...at160K.messages[0]!,
+            id: wake.userMessageId,
+            createdBy: "agent",
+            creationSource: "provider",
+          },
+        ],
+      };
+      yield* Queue.offer(events, runUpdated(wake));
+      yield* turns;
+      yield* pass(HANDOFF_SETTLE_MS + MINUTE_MS);
+      expect(sent).toEqual([]);
+      expect(queueGate.isHeld(threadId)).toBe(false);
+      expect(starts).toContain(threadId);
+      const told = { ...wake, status: "completed" as const, startedAt: at(), completedAt: at() };
+      state.data = { ...state.data, runs: [...at160K.runs, told] };
+      yield* Queue.offer(events, runUpdated(told));
+      yield* turns;
+      yield* pass(HANDOFF_SETTLE_MS + MINUTE_MS);
+      expect(messages(sent)).toMatchObject([
+        { messageId: expect.stringMatching(/^handoff:.*:wake-run/) },
+      ]);
+    }),
+  );
+
   it.effect("a usage_limit failed run with a queued wake still moves to an open account", () =>
     Effect.gen(function* () {
       const queuedWake = run({
@@ -7503,6 +7550,23 @@ describe("HandoffService: one long turn that fills its context (#3250 S1)", () =
       "run",
     ],
     [
+      // Seen in a real run: an agent is on no list but the turn's items, and was cut off.
+      "with a background agent of this turn at work",
+      () => {
+        const data = atWork(350_000);
+        const agent = {
+          ...data.turnItems[1]!,
+          id: "item-agent",
+          type: "subagent",
+          origin: "provider_native",
+          subagentId: "node-agent",
+          prompt: "read the logs",
+        } as unknown as OrchestrationV2TurnItem;
+        return { data: { ...data, turnItems: [...data.turnItems, agent] }, settings: ordinary };
+      },
+      "run",
+    ],
+    [
       "when the fresh session is refused",
       () => ({ data: atWork(350_000), settings: ordinary, refuses: 1 }),
       "run",
@@ -7553,7 +7617,10 @@ describe("HandoffService: one long turn that fills its context (#3250 S1)", () =
       answers.push(yield* sizeGuard(bash));
       expect(answers.map((one) => one.kind)).toEqual(["hold", "hold", "hold"]);
       const [answer] = answers;
-      expect(answer?.kind === "hold" ? answer.refusal : "").toContain(HANDOFF_AGENT_MARKER);
+      const refusal = answer?.kind === "hold" ? answer.refusal : "";
+      // The line the kit's `bg-guard` looks for, and the size an agent would not believe unsaid.
+      expect(refusal).toContain(`Start the reply with this line, alone: ${HANDOFF_AGENT_MARKER}`);
+      expect(refusal).toContain("set to compact at 367K");
       expect(moves(sent)).toMatchObject([
         // The thread's own send: a child's task stays the same one for its parent.
         { messageId: moveId, freshContext: true, threadId, senderThreadId: threadId },
