@@ -3,7 +3,7 @@ import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled"
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../i18n/messages";
-import * as ForkRoleMenu from "@t3tools/client-runtime/state/thread-roles"; // Fork (calm sidebar)
+import * as ForkRoleMenu from "./fork/calmSidebar/threadRoleMenu.logic"; // Fork (calm sidebar)
 import * as ForkHandoffMenu from "./fork/handoff/handoffMenu"; // Fork (HO5)
 import * as ForkMcpMenu from "./fork/mcpProfile/threadMcpProfile.logic"; // Fork (MCP profile)
 import * as ForkAccountRuleMenu from "./fork/accountRule/threadAccountRuleMenu.logic"; // Fork (account order)
