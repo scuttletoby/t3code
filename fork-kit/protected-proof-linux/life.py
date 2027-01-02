@@ -72,6 +72,7 @@ cases = [
     ("its own user manager is allowed again", "systemctl unmask user@%d" % uid, ""),
     ("the account was deleted", "userdel t3free", "setup"),
     ("something is added to the unit (drop-in)", "mkdir -p {0} && printf '[Service]\\nNoNewPrivileges=no\\n' > {0}/x.conf && systemctl daemon-reload".format(DROP), "rm -r %s; systemctl daemon-reload" % DROP),
+    ("the unit gets a hole through a distribution-wide addition", "mkdir -p /etc/systemd/system/service.d && printf '[Service]\\nBindReadOnlyPaths=/srv\\n' > /etc/systemd/system/service.d/x.conf && systemctl daemon-reload", "rm -r /etc/systemd/system/service.d; systemctl daemon-reload"),
     ("the folder is renamed", "mv {0} {0}-2".format(P2), "mv {0}-2 {0}".format(P2)),
     ("the folder is swapped for another", "mv {0} {0}-2 && mkdir {0} && chown {1}: {0}".format(P2, PERSON), "rmdir {0}; mv {0}-2 {0}".format(P2)),
     ("the folder became a link", "mv {0} {0}-2 && ln -s {0}-2 {0}".format(P2), "rm {0}; mv {0}-2 {0}".format(P2)),
@@ -80,7 +81,7 @@ cases = [
     ("the record is empty", ": > /etc/t3code/protected/record.json", "setup"),
     ("the record is gone", "rm /etc/t3code/protected/record.json", "setup"),
     ("the note for other T3 versions is gone", "mv /etc/t3code/policy.json /root/", "mv /root/policy.json /etc/t3code/"),
-    ("Docker listens on its network port", "(setsid %s -m http.server 2375 --bind 127.0.0.1 >/dev/null 2>&1 & echo $! > /run/lab-2375); sleep 1" % sys.executable, "pkill -f 'http.server 2375'"),
+    ("Docker listens on its network port", "(setsid %s -m http.server 2375 --bind 127.0.0.1 >/dev/null 2>&1 & echo $! > /run/lab-2375); sleep 1" % sys.executable, "kill $(cat /run/lab-2375)"),
     ("Docker listens to everybody", "%s -c \"import socket,os;s=socket.socket(socket.AF_UNIX);os.path.exists('/run/docker.sock') and os.rename('/run/docker.sock','/run/docker.sock.lab');s.bind('/run/docker.sock');os.chmod('/run/docker.sock',0o666)\"" % sys.executable, "rm /run/docker.sock; mv /run/docker.sock.lab /run/docker.sock || true"),
 ]
 if lab.shutil.which("Xvfb"):

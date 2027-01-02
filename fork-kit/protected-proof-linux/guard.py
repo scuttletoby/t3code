@@ -298,7 +298,8 @@ RootDirectory=%s
 MountAPIVFS=yes
 BindReadOnlyPaths=/usr /etc %s -/run/systemd/resolve -/run/NetworkManager/resolv.conf -/var/lib/ca-certificates -/mnt/wsl/resolv.conf
 BindPaths=%s
-InaccessiblePaths=-%s -/etc/shadow -/etc/gshadow -/etc/shadow- -/etc/gshadow-
+# "+" means inside RootDirectory=; without it these lines do nothing here.
+InaccessiblePaths=-+%s -+/etc/shadow -+/etc/gshadow -+/etc/shadow- -+/etc/gshadow-
 TemporaryFileSystem=/dev/shm:mode=1777
 PrivateTmp=yes
 PrivateDevices=yes
@@ -330,6 +331,26 @@ OOMPolicy=continue
         "t3code-guard.socket": "[Socket]\nListenStream=/run/t3code-guard.sock\nSocketUser=%s\nSocketMode=0600\nAccept=yes\n[Install]\nWantedBy=sockets.target\n" % person.pw_name,
         "t3code-guard@.service": "[Unit]\nStartLimitIntervalSec=0\n[Service]\nStandardInput=socket\nStandardOutput=socket\nStandardError=journal\nExecStart=%s %s serve\n" % (sys.executable, ME),
     }
+
+
+def unit_problems():
+    """What systemd will really do, after every addition (drop-in) from elsewhere."""
+    want = {"FragmentPath": UNITS + "t3code-free.service", "NeedDaemonReload": "no", "User": ACCOUNT, "Group": ACCOUNT, "SupplementaryGroups": "", "DynamicUser": "no",
+            "RootDirectory": ROOT, "RootImage": "", "NoNewPrivileges": "yes", "CapabilityBoundingSet": "", "AmbientCapabilities": "", "PrivateTmp": "yes", "PrivateDevices": "yes", "PrivateIPC": "yes",
+            "ProtectProc": "invisible", "ProtectControlGroups": "yes", "RestrictSUIDSGID": "yes", "KillMode": "control-group", "Delegate": "no", "BindPaths": HOME + ":" + HOME + ":rbind", "Requires": None}
+    got = dict(l.split("=", 1) for l in sh("systemctl", "show", "t3code-free.service", "-p", ",".join(list(want) + ["DropInPaths", "RestrictAddressFamilies", "BindReadOnlyPaths"]))[1].split("\n") if "=" in l)
+    bad = ["the unit is changed: %s is '%s'" % (k, got.get(k)) for k, v in want.items() if v is not None and got.get(k, "") != v]
+    if "t3code-gate.service" not in got.get("Requires", "").split():
+        bad.append("the unit is changed: it starts without the test")
+    if set(got.get("RestrictAddressFamilies", "").split()) != {"AF_INET", "AF_INET6", "AF_UNIX", "AF_NETLINK"}:
+        bad.append("the unit is changed: kinds of network")
+    allowed = {"/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/run/systemd/resolve", "/run/NetworkManager/resolv.conf", "/var/lib/ca-certificates", "/mnt/wsl/resolv.conf"}
+    if not {p.lstrip("-").split(":")[0] for p in got.get("BindReadOnlyPaths", "").split()} <= allowed:
+        bad.append("the unit is changed: it shows more folders")
+    # Some distributions ship additions for every service; only those may be there.
+    if [p for p in got.get("DropInPaths", "").split() if not p.startswith("/usr/lib/systemd/system/service.d/")]:
+        bad.append("something is added to the unit: " + got["DropInPaths"])
+    return bad
 
 
 def make_root():
@@ -490,9 +511,7 @@ def check(record=None, state="protected"):
     for name, text in units(record, who).items():
         if not os.path.exists(UNITS + name) or open(UNITS + name).read() != text:
             bad.append("changed: " + name)
-    shown = sh("systemctl", "show", "t3code-free.service", "-p", "FragmentPath", "-p", "DropInPaths", "-p", "NeedDaemonReload")[1]
-    if sorted(shown.split("\n")) != ["DropInPaths=", "FragmentPath=" + UNITS + "t3code-free.service", "NeedDaemonReload=no"]:
-        bad.append("something changes the unit: " + shown.replace("\n", " "))
+    bad += unit_problems()
     if sh("systemctl", "is-enabled", "user@%d.service" % who.pw_uid)[1] != "masked" or os.path.exists(LINGER):
         bad.append("the Free time account may run things on its own")
     missing = False

@@ -20,10 +20,17 @@ t("the internet by name (https)", lambda: get("https://registry.npmjs.org/is-odd
 put(FREE + "/try.py", TRY, who="t3free"); put("/srv/other.py", "import http.server; http.server.HTTPServer(('0.0.0.0', 18081), http.server.SimpleHTTPRequestHandler).serve_forever()")
 subprocess.Popen(["setpriv", "--reuid", PERSON, "--regid", PERSON, "--init-groups", sys.executable, "/srv/other.py"], cwd="/", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); sh("systemctl start ssh")
 for title, rules in (("without the rule", None), ("with the rule", """table inet t3lab {
- chain out { type filter hook output priority 0; oif lo meta skuid t3free ct state new ip daddr != { 127.0.0.53, 127.0.0.54 } meta mark set 0x7333
-             oif lo meta skuid t3free ct state new ip6 daddr ::/0 meta mark set 0x7333 }
- chain in { type filter hook input priority 0; meta mark 0x7333 ct state new socket cgroupv2 level 2 "system.slice/t3code-free.service" accept
-            meta mark 0x7333 ct state new reject } }""")):
+ chain out {
+  type filter hook output priority 0; policy accept;
+  oif lo meta skuid t3free ct state new ip daddr != { 127.0.0.53, 127.0.0.54 } meta mark set 0x7333
+  oif lo meta skuid t3free ct state new ip6 daddr ::/0 meta mark set 0x7333
+ }
+ chain in {
+  type filter hook input priority 0; policy accept;
+  meta mark 0x7333 ct state new socket cgroupv2 level 2 "system.slice/t3code-free.service" accept
+  meta mark 0x7333 ct state new reject
+ }
+}""")):
     put(FREE + "/start", "sleep 2; python3 $HOME/try.py > $HOME/try.out 2>&1; echo 0 > $HOME/done; python3 -m http.server 18098 --bind 127.0.0.1", 0o600, "t3free")
     sh("rm -f %s/done" % FREE); r = by_socket("start")
     if rules:
