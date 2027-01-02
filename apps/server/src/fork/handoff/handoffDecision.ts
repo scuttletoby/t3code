@@ -257,6 +257,24 @@ export function handoffHardLine(
   return compactAtTokens - refuseMarginTokens;
 }
 
+/**
+ * How far under the compact point an ordinary thread (`handoffWhen`: `full`) hands off at a turn
+ * end. Measured over 8 days: a turn grows a long thread by 5K (half of them) to 27K (nine in ten),
+ * so the next turn would often compact; further out most threads end before they ever fill up.
+ */
+const HANDOFF_FULL_MARGIN_TOKENS = 20_000;
+
+/**
+ * The size at which an ordinary thread hands off: just before its provider compacts it. Absent when
+ * the compact point is unknown, or so low that a fresh session would not fit under it: the
+ * provider's own compaction is then the way on.
+ */
+export function handoffFullLine(compactAtTokens: number | undefined): number | undefined {
+  if (compactAtTokens === undefined || !Number.isFinite(compactAtTokens)) return undefined;
+  const line = compactAtTokens - HANDOFF_FULL_MARGIN_TOKENS;
+  return line >= HANDOFF_MIN_TOKENS ? line : undefined;
+}
+
 /** What decides whether background work holds a size handoff. */
 export interface SizeHandoffHold {
   readonly usedTokens: number;

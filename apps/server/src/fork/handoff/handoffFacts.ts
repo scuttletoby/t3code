@@ -2,11 +2,12 @@
  * Fork: the handoff facts read from a thread's records. Pure, and the one source of "quiet" for both
  * the handoff service's decision and its busy check (`handoffDispatch.ts`, right before the send),
  * so the two can never disagree. */
-import type {
-  OrchestrationV2Run,
-  OrchestrationV2ThreadProjection,
-  OrchestrationV2TurnItem,
-  ThreadId,
+import {
+  isDelegatedAppThread,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
+  type ThreadId,
 } from "@t3tools/contracts";
 import {
   backgroundWorkHoldsCompletion,
@@ -15,7 +16,7 @@ import {
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 
 import { isActiveRun } from "../../orchestration-v2/CommandPolicy.ts";
-import type { HandoffBlocker, HandoffFacts } from "./handoffDecision.ts";
+import { type HandoffBlocker, type HandoffFacts, handoffFullLine } from "./handoffDecision.ts";
 
 export type HandoffRecords = Pick<
   OrchestrationV2ThreadProjection,
@@ -382,6 +383,19 @@ export function compactAtTokens(usage: ReturnType<typeof newestTokenUsage>): num
     ? window - COMPACT_RESERVE_TOKENS
     : undefined;
 }
+
+/**
+ * Where an ordinary thread (mode `off`) hands off at a turn end. Absent for a delegated child: its
+ * turn end hands its result to the parent, and most never run again, so a fresh session is waste.
+ */
+export const fullLineOf = (
+  thread: HandoffRecords["thread"],
+  usage: ReturnType<typeof newestTokenUsage>,
+): { readonly usedTokens: number; readonly at: number } | undefined => {
+  if (usage === undefined || isDelegatedAppThread(thread)) return undefined;
+  const at = handoffFullLine(compactAtTokens(usage));
+  return at === undefined ? undefined : { usedTokens: usage.usedTokens, at };
+};
 
 export const threadAvailable = (thread: HandoffRecords["thread"]) =>
   thread.deletedAt === null &&

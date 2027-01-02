@@ -9,6 +9,7 @@ import {
   type HandoffFacts,
   handoffAtTurnEnd,
   handoffDecision,
+  handoffFullLine,
   handoffHardLine,
   handoffSizeGuard,
   startsSessionBackgroundWork,
@@ -519,4 +520,11 @@ describe("handoffDecision: runs again", () => {
     });
     expect(ids).toEqual([Object.values(IDS), Object.values(IDS), Object.values(IDS)]);
   });
+});
+
+it("the full line: 20K under the compact point, none where a fresh session would not fit", () => {
+  expect(handoffFullLine(367_000)).toBe(347_000);
+  for (const unknown of [undefined, Number.NaN, 39_999]) {
+    expect(handoffFullLine(unknown)).toBeUndefined();
+  }
 });

@@ -1,9 +1,10 @@
 /**
- * Fork: one owner per thread. Upstream's idle compaction skips a thread whose handoff mode is
- * `handoff` and whose handoff can run, decided at the send, so a compaction and a handoff never both
- * act on it. Every other command passes through; `IdleCompactionService.ts` stays upstream's.
+ * Fork: one owner per thread. Upstream's idle compaction skips a thread whose handoff can run and
+ * whose mode is `handoff`, or `off` with its context almost full, decided at the send, so a
+ * compaction and a handoff never both act on it. Every other command passes through; `IdleCompactionService.ts` stays upstream's.
  */
 import {
+  handoffWhen,
   type HandoffSettings,
   type ModelSelection,
   type OrchestrationV2ServerCommand,
@@ -25,6 +26,7 @@ import * as ServerSettings from "../../serverSettings.ts";
 import { type LineageThread, makeThreadMcpProfiles } from "../claudeMcpProfile.ts";
 import { mcpProfileDriverRefusal } from "../mcpProfile.ts";
 import { onlyPicked } from "../protectedAccount.ts";
+import { fullLineOf, newestTokenUsage } from "./handoffFacts.ts";
 
 /**
  * A thread's handoff settings and mode: its project's override, else the server's; a thread that
@@ -107,7 +109,8 @@ export const threadHandoff = Effect.fn("HandoffOwner.threadHandoff")(function* (
   profileFor: HandoffProfileFor,
 ) {
   const resolved = threadHandoffSettings(current, thread.projectId, thread.id);
-  if (resolved.mode !== "handoff") return { ...resolved, blocked: null, modelSkipped: null };
+  if (handoffWhen(resolved.mode) === "never")
+    return { ...resolved, blocked: null, modelSkipped: null };
   const modelSkipped = yield* settingModelSkipped(
     thread,
     resolved.settings.modelSelection,
@@ -149,10 +152,6 @@ export const handoffInstanceBlocked = Effect.fn("HandoffOwner.handoffInstanceBlo
   );
   return registered ? null : ({ instanceId, reason: "instance-missing" } as HandoffBlocked);
 });
-
-/** Handoff owns a thread when its mode is `handoff` and the handoff can run. */
-const handoffOwnsThread = (handoff: Effect.Success<ReturnType<typeof threadHandoff>>) =>
-  handoff.mode === "handoff" && handoff.blocked === null;
 
 const isIdleCompaction = (
   command: OrchestrationV2ServerCommand,
@@ -203,12 +202,25 @@ export const make = Effect.gen(function* () {
         Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
         Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
       );
-      if (handoff.mode === "handoff" && handoff.blocked !== null)
+      const when = handoffWhen(handoff.mode);
+      if (when === "never") return false;
+      if (when === "full") {
+        // Idle below the full line, an ordinary thread is upstream's to compact.
+        const active = thread.activeProviderThreadId;
+        if (active === null) return false;
+        const { providerTurns } = yield* projections.getThreadRecords(threadId, ["providerTurns"], {
+          providerTurnThreadIds: [active],
+          latestProviderTurnUsageOnly: true,
+        });
+        const line = fullLineOf(thread, newestTokenUsage(providerTurns, active));
+        if (line === undefined || line.usedTokens < line.at) return false;
+      }
+      if (handoff.blocked !== null)
         yield* Effect.logWarning("handoff cannot run; idle compaction covers this thread", {
           threadId,
           ...handoff.blocked,
         });
-      return handoffOwnsThread(handoff);
+      return handoff.blocked === null;
     },
     (effect, threadId) =>
       effect.pipe(
