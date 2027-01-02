@@ -1200,7 +1200,8 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
   read longer ago than `maxAgeMinutes`, or is missing. Windows scoped to another model family and windows whose
   reset time has passed do not count: the same rules as the usage guard.
   `maxUsedPercentByAccount` `{meterName: percent}` (also from `guardConfig`) gives one meter its own cap in place of
-  `maxUsedPercent`; a meter not in it uses `maxUsedPercent`.
+  `maxUsedPercent`; a meter not in it uses `maxUsedPercent`. `0` closes the account for agents, by the
+  [usage guard's rule](../agent-guards/README.md#closing-an-account-for-agents): nothing starts on it at any reading.
 - `defaults.effortOptionIds` `{account or provider: optionId}`: the id of the effort option sent for an item that
   starts as that account (or an instance of that provider). Without one, the provider's own id: Claude `effort`,
   Codex `reasoningEffort`, antigravity `thought_level` (another id is dropped). An item named by account only (no

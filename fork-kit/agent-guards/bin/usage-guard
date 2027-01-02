@@ -85,6 +85,7 @@ def main():
             return
         refuse(f"config {CFG} unreadable ({e}): start refused")
     if native:
+        refuse_closed(cfg, ev, tool, inp, now)
         reserve_gate(cfg, ev, tool, [inp], now, raw_inp=inp, override_cache=override_cache)
         _withdraw_requests(inp)
         return
@@ -98,6 +99,8 @@ def main():
     for t in targets:
         if not isinstance(t, dict):
             refuse("each thread must be an object: start refused")
+        refuse_closed(cfg, ev, tool, t, now)
+    for t in targets:
         check(cfg, ev, tool, t, soft)
     reserve_gate(cfg, ev, tool, targets, now, raw_inp=inp, override_cache=override_cache, soft=soft)
     if soft:
@@ -107,6 +110,39 @@ def main():
         if ov_state != 'pass':
             refuse(soft[0][1] + (ov_note or ""))
     _withdraw_requests(inp)
+
+
+def start_accounts(cfg, r, inp, native):
+    """Every account this start can land on, so a closed one is refused before any usage is read."""
+    if native:
+        return parent_accounts(cfg, r)
+    env, prov, model, driver = target_of(inp)
+    if isinstance(prov, str) and prov.strip():
+        prov = prov.strip()
+        mapped = _mapped_account(cfg, env, prov)
+        # A Codex limit is kept by instance id on every machine; the other providers use the mapped meter.
+        codex = driver == "codex" or _driver_from_instance(cfg, prov) == "codex"
+        return [prov, mapped] if codex else [mapped]
+    drv = _normalize_driver(driver) or driver or _driver_from_model(model)
+    if drv and drv != "claudeAgent":   # T3 picks an instance of this driver itself: it may pick any of them
+        listed = cfg.get("maxUsedPercentByAccount")
+        listed = listed if isinstance(listed, dict) else {}
+        return [_mapped_account(cfg, env, drv), *_accounts_for_driver(cfg, listed, drv)]
+    if env and env != cfg.get("localEnvironmentId"):
+        return [_mapped_account(cfg, env, "claudeAgent")]
+    return parent_accounts(cfg, r)
+
+
+def refuse_closed(cfg, ev, tool, inp, now):
+    """Refuses a start on an account closed for agents: in every project, at any usage, without asking the owner."""
+    r, _ = usage_reserve.config(cfg)
+    entry = exempt_entry(r, ev, tool, inp)
+    for acct in start_accounts(cfg, r, inp, tool in AGENT_TOOLS):
+        why = t3_codex_usage.closed_problem(cfg, acct, usage_reserve.entry_max_used_percent(entry, acct))
+        if why:
+            refuse(_append_route(f"{why}, not full: start refused. No reset and no owner click opens it. Name an open "
+                                 "account (providerInstanceId)",
+                                 routing_advice(cfg, ev, tool, inp, now, refused_account=acct)))
 
 
 def reserve_gate(cfg, ev, tool, targets, now, unreadable=None, raw_inp=None, override_cache=None, soft=()):
@@ -715,6 +751,7 @@ def routing_advice(cfg, ev, tool, inp, now, refused_account=None):
     unknown = []
     reset_times = []
     seen = set()
+    any_open = False
 
     for idx, (drv, model, effort) in enumerate(rows):
         if drv not in inst_cache:
@@ -725,6 +762,9 @@ def routing_advice(cfg, ev, tool, inp, now, refused_account=None):
             if key in seen:
                 continue
             seen.add(key)
+            if t3_codex_usage.closed_problem(cfg, inst, usage_reserve.entry_max_used_percent(exempt_ent, inst)):
+                continue
+            any_open = True
             status, left, reset_dt = _eval_candidate(cfg, r, exempt_ent, inst, drv, model, raw, now)
             if status == "blocked" and reset_dt is not None and reset_dt > now:
                 reset_times.append(reset_dt)
@@ -745,6 +785,8 @@ def routing_advice(cfg, ev, tool, inp, now, refused_account=None):
         if not available and earliest is not None:
             msg += f" (or if refused, queue for earliest reset {_fmt_reset(earliest)})"
         return msg
+    if not any_open:
+        return "every policy provider is closed for agents; queue it, never inline"
     if earliest is not None:
         return (f"no policy provider has usage left; queue it for the earliest reset ({_fmt_reset(earliest)}), "
                 "never inline")
@@ -838,7 +880,8 @@ def check(cfg, ev, tool, inp, soft):
         except OSError:
             files = []
         for f in files:
-            if f.startswith("claudeAgent") and f.endswith(".json") and f[:-5] != acct:
+            if (f.startswith("claudeAgent") and f.endswith(".json") and f[:-5] != acct
+                    and not t3_codex_usage.closed_problem(cfg, f[:-5])):
                 try:
                     ws = json.load(open(os.path.join(cache_dir, f)))["usageLimits"]["windows"]
                     worst = max((x.get("usedPercent") or 0) for x in ws if not any(s in x.get("id", "") for s in ("fable",)) ) if ws else 0
