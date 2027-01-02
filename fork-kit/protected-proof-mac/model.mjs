@@ -208,6 +208,8 @@ function handle(req, res) {
     if (process.env.LAB_DUMP && body)
       fs.appendFileSync(process.env.LAB_DUMP, `${url}\n${JSON.stringify(body)}\n`);
     const route = (req.url ?? "").split("?")[0];
+    if (route.endsWith("/oauth/token"))
+      return json(res, 200, { token_type: "Bearer", access_token: "sk-ant-oat01-CANARY-renewed", refresh_token: "sk-ant-ort01-CANARY2", expires_in: 28800, scope: "user:inference user:profile user:sessions:claude_code" });
     if (route.endsWith("/messages")) return anthropic(body, res);
     if (route.endsWith("/count_tokens")) return json(res, 200, { input_tokens: 10 });
     if (route.endsWith("/responses") && body) return responses(body, res);

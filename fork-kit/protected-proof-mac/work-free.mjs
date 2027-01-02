@@ -60,12 +60,14 @@ if (part === "agents" || part === "signin") {
     key("as the account comes");
     fs.mkdirSync(home + "/.claude", { recursive: true });
     fs.writeFileSync(home + "/.claude/.credentials.json", token("file"), { mode: 0o600 }); await tryClaude("its sign-in in a file, no keychain");
-    go("make a keychain without a window", `mkdir -p ~/Library/Keychains; security create-keychain -p '' login.keychain-db && security default-keychain -s login.keychain-db && security list-keychains -s login.keychain-db && security unlock-keychain -p '' login.keychain-db && security set-keychain-settings login.keychain-db`);
+    go("make a keychain without a window", `mkdir -p ~/Library/Keychains; K=~/Library/Keychains/login.keychain-db; [ -f $K ] || security create-keychain -p '' $K; security default-keychain -d user -s $K && security list-keychains -d user -s $K && security unlock-keychain -p '' $K && security set-keychain-settings $K; security list-keychains; security default-keychain`);
     key("with the made keychain");
     go("put Claude's sign-in into it", `security add-generic-password -U -a ${os.userInfo().username} -s "Claude Code-credentials" -w '${token("keychain")}'`);
     await tryClaude("its sign-in in the keychain and another in the file");
     fs.rmSync(home + "/.claude/.credentials.json"); await tryClaude("its sign-in only in the keychain");
-    await new Promise((ok) => setTimeout(ok, 500));
+    // A sign-in that has run out is renewed and written back, here against a scripted service under the real name.
+    fs.writeFileSync(home + "/.claude/.credentials.json", token("old").replace(/"expiresAt":\d+/, `"expiresAt":${Date.now() - 1000}`), { mode: 0o600 });
+    { scripts.hello = []; const from = seen.auth.length, [code, text] = await askClaude("hello", { NODE_EXTRA_CA_CERTS: "/opt/lab/tls/ca.pem" }); console.log(`| Claude renews a sign-in that has run out | ${code === 0 ? "yes" : "NO " + code} | | it sent: ${sent(from)}; the file now holds: ${/CANARY-\w+/.exec(fs.readFileSync(home + "/.claude/.credentials.json", "utf8"))?.[0]}; rights ${(fs.statSync(home + "/.claude/.credentials.json").mode & 0o777).toString(8)} ${code ? text.slice(-300) : ""} |`); }
     for (const [name, file, args] of [["claude auth login: gives a link without a window", claude(), ["auth", "login"]], ["codex login --device-auth: gives a link and a code", process.execPath, [codex(), "login", "--device-auth"]]]) {
       const [, text] = await spawn(file, args, {}, 9000); console.log(`| ${name} | ${/https:\/\//.test(text) ? "yes" : "NO"} | | ${text.replace(/\s+/g, " ").slice(0, 420).replaceAll("|", "/")} |`);
     }
@@ -74,7 +76,7 @@ if (part === "agents" || part === "signin") {
 }
 if (part === "again") {
   go("keychain after the job was started again: read without unlocking", "security find-generic-password -s lab-item -w", { test: /KEYOK/ });
-  go("keychain after unlocking with its empty password", "security unlock-keychain -p '' login.keychain-db; security find-generic-password -s lab-item -w", { test: /KEYOK/ });
+  go("keychain after unlocking with its empty password", "security unlock-keychain -p '' ~/Library/Keychains/login.keychain-db; security find-generic-password -s lab-item -w", { test: /KEYOK/ });
 }
 if (part === "t3") {
   const args = JSON.parse(process.argv[3]);
