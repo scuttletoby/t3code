@@ -162,7 +162,7 @@ export const world = (...folders) =>
     [
       ...folders.map((d) => `ls -leRq '${d}'; ls -led '${d}' '${d}/..' '${d}/../..'`),
       `ls -led '${home}'; ls /Users /Library/LaunchDaemons /private/var/at; ls -la '/Library/Application Support' | awk '{print $1,$3,$4,$9}'`,
-      "dscl . -list /Users; dscl . -list /Groups; sudo cat /private/var/at/*.deny 2>/dev/null",
+      "dscl . -list /Users; dscl . -list /Groups | grep -v com.apple.sharepoint; sudo cat /private/var/at/*.deny 2>/dev/null",
     ].join("; "),
   )
     .text.replace(/^total.*$/gm, "")

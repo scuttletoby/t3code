@@ -277,7 +277,9 @@ bash(
     "'/{new,locked,theirs}.txt",
 );
 expect("nothing of ours is left on a file", !/deny|t3free/.test(bash(`ls -leR '${folder}'`).text));
-// The rows above changed modes and rights of their own.
+// The rows above changed modes and rights of their own, macOS's entry on the home folder included.
+if (clean.includes("group:everyone deny delete"))
+  bash(`chmod +a "group:everyone deny delete" '${home}'`);
 bash(
   `chmod -R -N '${folder}'; chmod -R u=rwX,go=rX '${folder}'; chmod a-x ${files.map((f) => `'${f}'`).join(" ")}`,
 );
