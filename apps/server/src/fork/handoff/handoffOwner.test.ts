@@ -195,6 +195,16 @@ const compaction = (state: State, completions = 1) =>
 const longThread = (expiresInMs = 2 * MINUTE_MS) =>
   projection({ usedTokens: 250_000, cacheExpiresInMs: expiresInMs });
 
+/** The same thread with Claude's compact point known, 10K above its size. */
+const nearlyFull = () => {
+  const data = longThread();
+  const turns = data.providerTurns.map((turn) => ({
+    ...turn,
+    tokenUsage: { ...turn.tokenUsage!, autoCompactThreshold: 260_000 },
+  }));
+  return { ...data, providerTurns: turns };
+};
+
 const compactions = (sent: ReadonlyArray<OrchestrationV2ServerCommand>) =>
   sent.filter((command) => command.type === "message.dispatch" && command.idleCompaction);
 
@@ -243,6 +253,19 @@ describe("one owner per thread: idle compaction and handoff", () => {
       // Nothing else is sent on the thread's behalf.
       expect(sent).toHaveLength(compacts);
     }),
+  );
+
+  it.effect.each([
+    { name: "mode off", server: {}, compacts: 0 },
+    { name: "mode compact", server: { mode: "compact" }, compacts: 1 },
+  ] as ReadonlyArray<{ name: string; server: Partial<HandoffSettings>; compacts: number }>)(
+    "almost full, $name: the handoff owns the thread or not (compacts $compacts)",
+    ({ server, compacts }) =>
+      Effect.gen(function* () {
+        const { sent, done } = yield* compaction({ data: nearlyFull(), server });
+        yield* done;
+        expect(compactions(sent)).toHaveLength(compacts);
+      }),
   );
 
   it.effect("handoff switched on while compaction waits: decided at the send, so none", () =>

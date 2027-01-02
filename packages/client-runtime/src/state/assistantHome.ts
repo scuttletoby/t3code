@@ -8,8 +8,8 @@ import type { EnvironmentId } from "@t3tools/contracts";
 /** What a client knows of one server. */
 export interface AssistantHomeServer {
   readonly environmentId: EnvironmentId;
-  /** `assistant.enabled`. */
-  readonly enabled: boolean;
+  /** `assistant.enabled`; `null`: its settings are not loaded yet. */
+  readonly enabled: boolean | null;
   /** `assistant.home`; `null`: none named. */
   readonly home: string | null;
   /** Its `threadRoles.assistant` names a thread able to hold the role. */
@@ -37,12 +37,12 @@ const steadyFirst = (a: AssistantHomeServer, b: AssistantHomeServer) =>
   Number(b.alwaysOn === true) - Number(a.alwaysOn === true) || byId(a, b);
 
 /**
- * The home: the one most servers name (a tie: the always-on one, then the smallest id). With none
- * named, the only always-on server among two or more; otherwise none, so a single machine, or
- * machines whose uptime is not known yet, keep their own assistant as before.
+ * The home: the one most servers name (a tie: always-on, then the smallest id); with none named, the
+ * only always-on server among two or more; otherwise none, so each keeps its own. A server whose
+ * settings are not loaded has no say, and its assistant is shown only while no other is.
  */
 export function assistantHomeView(servers: ReadonlyArray<AssistantHomeServer>): AssistantHomeView {
-  const on = servers.filter((server) => server.enabled);
+  const on = servers.filter((server) => server.enabled === true);
   const votes = new Map<string, number>();
   for (const server of on) {
     if (server.home !== null) votes.set(server.home, (votes.get(server.home) ?? 0) + 1);
@@ -64,12 +64,14 @@ export function assistantHomeView(servers: ReadonlyArray<AssistantHomeServer>): 
   }
   const conflict = votes.size > 1;
   // A server whose home is elsewhere is a device: its own (if not retired yet) is never shown.
-  const candidates = on
+  const candidates = servers
     .filter(
       (server) =>
-        server.hasAssistant && (server.home === null || server.home === server.environmentId),
+        server.enabled !== false &&
+        server.hasAssistant &&
+        (server.home === null || server.home === server.environmentId),
     )
-    .sort(steadyFirst);
+    .sort((a, b) => Number(a.enabled === null) - Number(b.enabled === null) || steadyFirst(a, b));
   const shown =
     candidates.find((server) => server.environmentId === home)?.environmentId ??
     candidates[0]?.environmentId ??

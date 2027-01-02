@@ -20,6 +20,7 @@
 // running past the timeout is killed with its process group and reported as
 // TIMEOUT. A rerun on exactly the files of the last passing run prints that
 // run's summary.
+import "./fork-heavy-run.ts"; // Fork: where `heavy` works, the whole run is one queued job.
 import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
 

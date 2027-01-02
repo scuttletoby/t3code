@@ -5402,6 +5402,8 @@ class Filler:
     def count(self, children):
         """{machine: {'agents': n, 'writers': n}} of live children; unknown machines under None."""
         recs = self.recs = self.started_records()
+        by_thread = {r['childThreadId']: r for r in sorted(recs.values(), key=lambda r: str(r.get('startedAt') or ''))
+                     if r.get('childThreadId')}
         unknown_as = self.cfg.get('unknownKindCountsAs', 'writer')
         counts = {name: {'agents': 0, 'writers': 0} for name in self.cfg['machines']}
         for c in children:
@@ -5410,7 +5412,9 @@ class Filler:
             m = self.machine_of_env(c.get('environmentId'))
             slot = counts.setdefault(m, {'agents': 0, 'writers': 0})
             slot['agents'] += 1
-            kind = (recs.get(c.get('taskId')) or {}).get('kind', unknown_as)
+            # A message to a finished child starts a new task in the same thread: its newest start there (#2685).
+            rec = recs.get(c.get('taskId')) or by_thread.get(c.get('childThreadId')) or {}
+            kind = rec.get('kind', unknown_as)
             if kind == 'writer':
                 slot['writers'] += 1
         return counts
@@ -6426,6 +6430,17 @@ class Filler:
             return os.path.join(os.path.dirname(expand(u['cacheDir']).rstrip('/')), 'userdata', 'usage-readings')
         return expand('~/.t3/userdata/usage-readings')
 
+    def _usage_history_files(self, u, meter):
+        """The meter's existing history files: T3's present name (`historyFileName` in UsageReadingsHistory.ts) and the
+        `<meter>.jsonl` of older versions, by exact listed name: a volume that ignores case opens another meter's."""
+        folder = self._usage_readings_dir(u)
+        present = re.sub('[A-Z]', lambda m: '~' + m.group().lower(), meter) + '~.jsonl'
+        try:
+            names = os.listdir(folder)
+        except FileNotFoundError:
+            return []
+        return [os.path.join(folder, n) for n in (present, meter + '.jsonl') if n in names]
+
     def _parse_antigravity_reading(self, lim):
         if not isinstance(lim, dict):
             return None, 'not an object'
@@ -6453,7 +6468,6 @@ class Filler:
     def _read_antigravity_sources(self, u, meter):
         """Read Antigravity usage from T3's cache JSON and/or usage-readings JSONL. Fails closed on corrupt files."""
         cache_path = os.path.join(expand(u.get('cacheDir') or '~/.t3/caches'), meter + '.json')
-        readings_path = os.path.join(self._usage_readings_dir(u), meter + '.jsonl')
         readings = []
         if os.path.exists(cache_path):
             try:
@@ -6465,7 +6479,11 @@ class Filler:
             if err:
                 return None, f'corrupt usage reading for {meter} ({err})'
             readings.append(parsed)
-        if os.path.exists(readings_path):
+        try:
+            history_files = self._usage_history_files(u, meter)
+        except OSError:
+            return None, f'corrupt usage reading for {meter}'
+        for readings_path in history_files:
             try:
                 with open(readings_path, encoding='utf-8') as f:
                     lines = [ln.strip() for ln in f if ln.strip()]
@@ -6480,17 +6498,14 @@ class Filler:
             readings.append(parsed)
         if not readings:
             return None, f'no usage reading for {meter}'
-        if len(readings) == 1:
-            return readings[0], None
-        # Both exist: newest checkedAt wins; on a tie (or missing checkedAt), an unavailable reading wins (fail closed).
-        a, b = readings[0], readings[1]
-        if a['checked'] is None or b['checked'] is None:
-            return (a if a['unavailable'] else b), None
-        if a['checked'] > b['checked']:
-            return a, None
-        if b['checked'] > a['checked']:
-            return b, None
-        return (a if a['unavailable'] else b), None
+        # Newest checkedAt wins; on a tie (or missing checkedAt), an unavailable reading wins (fail closed).
+        best = readings[0]
+        for r in readings[1:]:
+            if best['checked'] is None or r['checked'] is None or best['checked'] == r['checked']:
+                best = best if best['unavailable'] else r
+            elif r['checked'] > best['checked']:
+                best = r
+        return best, None
 
     def _has_antigravity_meter(self, u, name, account):
         env = self.cfg['machines'][name].get('environmentId')
@@ -6499,8 +6514,10 @@ class Filler:
                 return True
             return bool(((u.get('remoteAccounts') or {}).get(env) or {}).get(account))
         cache_path = os.path.join(expand(u.get('cacheDir') or '~/.t3/caches'), account + '.json')
-        readings_path = os.path.join(self._usage_readings_dir(u), account + '.jsonl')
-        return os.path.exists(cache_path) or os.path.exists(readings_path)
+        try:
+            return os.path.exists(cache_path) or bool(self._usage_history_files(u, account))
+        except OSError:
+            return True                                # an unreadable folder is a meter that cannot be read, not no meter
 
     def antigravity_usage_problem(self, u, name, instance, model):
         """None when Antigravity `instance` has usage left under cap and pace line, else why not (fails closed)."""
@@ -7040,14 +7057,24 @@ class Filler:
         return inline, '', None, fmt
 
     def brief_refusals(self, it):
+        return '; '.join(self.brief_refusers(it).values())
+
+    def brief_refusers(self, it):
+        """{machine: why} of the item's machines whose start would refuse its brief."""
         machines = it.get('machines') or [m for m in self.cfg['machines'] if self.takes(m, it['kind'])]
-        reasons = []
+        refusers = {}
         for name in dict.fromkeys(machines):
             try:
                 self.brief_parts(it, name)
             except (OSError, UnicodeError, BriefTooLong) as e:
-                reasons.append(f'{name} refuses the brief: {e}')
-        return '; '.join(reasons)
+                refusers[name] = f'{name} refuses the brief: {e}'
+        return refusers
+
+    def runs_apart_from(self, it, refusers):
+        """Whether a machine that does not refuse the brief could run the item (takes its kind, has an account and a
+        project for it): an item without one would wait in the queue for ever."""
+        return any(self.takes(m, it['kind']) and self.accounts_on(m, it) and not self.project_on(m, it)[1]
+                   for m in it.get('machines') or self.cfg['machines'] if m not in refusers)
 
     def new_prompt(self, it, name):
         inline, preamble, text, fmt = self.brief_parts(it, name)
@@ -10021,7 +10048,8 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_
     why = why or add_problem(f, it, backlog)
     if why:
         return refuse(f'{iid}: {why}')
-    brief_warning = warning = f.brief_refusals(it)
+    refusers = f.brief_refusers(it)
+    brief_warning = warning = '; '.join(refusers.values())
     if legacy:
         warning = ('upgrade the calling kit to include ownerChoices. ' + warning).strip()
     if os.path.exists(path):
@@ -10032,6 +10060,8 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_
         return refuse(f.choices_help())
     if brief_warning and not allow_brief_refusal:
         return refuse(f'{iid}: {warning}; use --allow-brief-refusal if intentional')
+    if brief_warning and not f.runs_apart_from(it, refusers):
+        return refuse(f'{iid}: {brief_warning}; no other machine can run it')
     if check:
         return answer('ok', f'ok, would be added to the {where} ({path})', path=path, where=where)
     os.makedirs(folder, exist_ok=True)
@@ -10170,7 +10200,7 @@ def main(argv=None):
     ap.add_argument('--repo-dir', default='.', help='restore: a checkout of the repo (default: here)')
     ap.add_argument('--backlog', action='store_true', help='add: into the backlog folder, not the queue')
     ap.add_argument('--allow-brief-refusal', action='store_true',
-                    help='add: accept an item even when a listed machine will refuse its brief')
+                    help='add: accept an item when some of its machines refuse its brief and another can run it')
     ap.add_argument('--check', action='store_true', help='add: check only, write nothing')
     ap.add_argument('--json', action='store_true', help='add: one JSON receipt (or refusal) on stdout')
     ap.add_argument('--if-due', action='store_true', help='run: only when something changed or the next run is due')

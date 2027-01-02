@@ -43,12 +43,19 @@ THREAD_ENV = 'T3CODE_THREAD_ID'
 HOME_ENV = 'T3CODE_HOME'
 DEFAULT_LOG = '~/.local/state/guard-overrides/uses.jsonl'
 OVERRIDE_LIFE = 15 * 60.0       # 15 minutes (matches server OVERRIDE_VALID_MS)
-MAX_PENDING = 5                 # open override requests per thread at most
+REFUSED_LIFE = 24 * 3600.0      # a kept refusal can be asked about this long
 MAX_SCAN = 2000                 # newest request files scanned for dedupe
 MAX_STORED = 64_000             # longest canonical payload stored in a request file
 HTTP_TIMEOUT = 3.0
 APPROVAL_ID = re.compile(r'^[a-z0-9]{16}\Z')
 GUARD_NAME = re.compile(r'^[A-Za-z0-9._-]{1,64}\Z')
+# A refusal is no card for the owner (issue #3377): only the agent knows whether its work can go on without this.
+HOW_TO_ASK = (' The owner was not asked. Take another way. Only if the work cannot go on without exactly this start, call '
+              '`needs_you_step` with `step` (a title), `request` {rid}, `blocks`, `why`, `until` and `tried` (the other '
+              'ways); if that tool has no `request`, leave it and `tried` out.')
+WAITS = (' Request {rid} for this same start already waits for the owner in T3. Do not retry, wait or poll; on a yes T3 '
+         'wakes this thread, and the same call then passes once. If you no longer need it, take it back: '
+         't3_pending_request respond with `requestId` and `withdraw`.')
 # Defense in depth: guards protecting secrets, destructive deletes or public-repo leaks never use this helper.
 DISALLOWED_GUARDS = frozenset({'leak-guard', 'rule-guard', 'actions-disable-guard'})
 
@@ -265,20 +272,6 @@ def _log_use(log_path, record):
         pass
 
 
-def _drop_old_tmp(folder, now):
-    try:
-        with os.scandir(folder) as entries:
-            for e in entries:
-                if e.name.startswith('.') and e.name.endswith('.tmp'):
-                    try:
-                        if now - e.stat(follow_symlinks=False).st_mtime > 3600:
-                            os.unlink(e.path)
-                    except OSError:
-                        pass
-    except OSError:
-        pass
-
-
 def _pending_requests(folder):
     found = []
     try:
@@ -305,29 +298,43 @@ def _pending_requests(folder):
     return out
 
 
-def _file_request(folder, guard, thread_id, title, tool_name, canonical, sha, cwd, reason, now):
-    """Write a pending override request (deduped per (guard, threadId, sha), capped at MAX_PENDING).
-    Returns (note_text, request_id_or_None)."""
-    req_dir = os.path.join(folder, 'requests')
-    os.makedirs(req_dir, mode=0o700, exist_ok=True)
-    mine = []
-    for r in _pending_requests(req_dir):
-        if r.get('kind') != 'override' or r.get('threadId') != thread_id:
-            continue
+def _same_start(folder, guard, thread_id, sha, now, life):
+    """This thread's own record in `folder` of exactly this start, at most `life` seconds old, or None."""
+    for r in _pending_requests(folder):
         created = _when(r.get('createdAt'))
-        if created is None or now - created > OVERRIDE_LIFE:
-            continue
-        if r.get('guard') == guard and r.get('commandSha256') == sha:
-            rid = r['id']
-            return (f' Waiting for owner confirmation: request {rid} is already shown above the composer in T3 '
-                    '("Allow this once?"). Do not retry, wait or poll; T3 will wake this thread if the owner clicks '
-                    'Allow once.'), rid
-        mine.append(r)
-    if len(mine) >= MAX_PENDING:
-        return (f' This thread already has {len(mine)} confirmation requests open, so no new one was filed. '
-                'Wait for the owner to answer them or end your turn.'), None
+        if (r.get('kind') == 'override' and r.get('threadId') == thread_id and r.get('guard') == guard
+                and r.get('commandSha256') == sha and created is not None and now - created <= life):
+            return r
+    return None
+
+
+def _drop_old(folder, now):
+    """Removes refusals nobody asked the owner about within a day (T3 does so too, an older one does not)."""
+    try:
+        with os.scandir(folder) as entries:
+            for e in entries:
+                try:
+                    if now - e.stat(follow_symlinks=False).st_mtime > REFUSED_LIFE:
+                        os.unlink(e.path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _keep_refusal(folder, guard, thread_id, title, tool_name, canonical, sha, cwd, reason, now):
+    """Keep the refused start where no card comes from (issue #3377), so its agent can ask the owner for it.
+    Returns (status, note_text, request_id)."""
+    asked = _same_start(os.path.join(folder, 'requests'), guard, thread_id, sha, now, OVERRIDE_LIFE)
+    if asked is not None and isinstance(asked.get('ask'), dict):
+        return 'pending', WAITS.format(rid=asked['id']), asked['id']
+    refused_dir = os.path.join(folder, 'refused')
+    os.makedirs(refused_dir, mode=0o700, exist_ok=True)
+    # One an older kit put in requests/ by itself is asked about by the same id.
+    known = asked or _same_start(refused_dir, guard, thread_id, sha, now, REFUSED_LIFE)
+    if known is not None:
+        return 'refused', HOW_TO_ASK.format(rid=known['id']), known['id']
     rid = secrets.token_hex(8)
-    clean_reason = re.sub(r'\s+', ' ', str(reason or '')).strip()[:300]
     req = {
         'version': 1,
         'id': rid,
@@ -339,17 +346,39 @@ def _file_request(folder, guard, thread_id, title, tool_name, canonical, sha, cw
         'command': canonical,
         'commandSha256': sha,
         'cwd': cwd,
-        'reason': clean_reason,
+        'reason': re.sub(r'\s+', ' ', str(reason or '')).strip()[:300],
         'createdAt': _iso(now),
     }
-    _drop_old_tmp(req_dir, now)
-    tmp = os.path.join(req_dir, f'.{rid}.tmp')
+    _drop_old(refused_dir, now)
+    tmp = os.path.join(refused_dir, f'.{rid}.tmp')
     with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
         json.dump(req, f)
-    os.replace(tmp, os.path.join(req_dir, f'{rid}.json'))
-    return (f' Waiting for owner confirmation: request {rid} is shown above the composer in T3 ("Allow this once?"). '
-            'Do not retry, wait or poll; if the owner clicks Allow once, T3 wakes this thread and retrying the exact '
-            'same call passes once.'), rid
+    os.replace(tmp, os.path.join(refused_dir, f'{rid}.json'))
+    return 'refused', HOW_TO_ASK.format(rid=rid), rid
+
+
+def works(inp, clean=lambda text: text):
+    """What each start of a call is to do: its text, `clean`ed of a guard's own marker lines, white space folded. The
+    route, model and title do not count. Empty when a start has no text, so it never matches."""
+    starts = inp.get('threads') if isinstance(inp, dict) else None
+    out = set()
+    for start in starts if isinstance(starts, list) and starts else [inp]:
+        texts = [start.get(k) for k in ('prompt', 'task', 'message')] if isinstance(start, dict) else []
+        text = ' '.join(clean(next((t for t in texts if isinstance(t, str) and t.strip()), '')).split())
+        if not text:
+            return set()
+        out.add(text)
+    return out
+
+
+def withdraw_same_work(guard, inp, clean=lambda text: text, env=None):
+    """Take back this thread's open requests of `guard` whose every start is one of this call's. Runs after the
+    decision and never changes it: on a fault the card stays until it expires."""
+    try:
+        now = works(inp, clean)
+        withdraw_requests(guard, lambda asked: set() < works(asked, clean) <= now, env)
+    except Exception:  # noqa: BLE001 - only the card is at stake here
+        pass
 
 
 def withdraw_requests(guard, same_work, env=None):
@@ -373,16 +402,15 @@ def withdraw_requests(guard, same_work, env=None):
 
 
 def check_or_request(guard, tool_name, tool_input, reason, ev=None, env=None, *,
-                     machine_path=None, owner_uid=0, server_url_override=None, log_path=None, now=None,
-                     ask_owner=True):
-    """Check T3 server for a UI-approved one-time override; if absent, file a pending confirmation card.
+                     machine_path=None, owner_uid=0, server_url_override=None, log_path=None, now=None):
+    """Check T3 server for a UI-approved one-time override; if absent, keep the refusal so the agent can ask for it.
 
     Returns (status, note_or_None, info_or_None):
       - ('pass', None, {'id', 'guard', 'title', 'approvedAt', 'expiresAt'}) -> let this single call pass
       - ('declined', note, id_or_None) -> owner explicitly declined; do not file a new request
-      - ('pending', note, request_id_or_None) -> pending confirmation filed (or already open)
+      - ('refused', note, request_id) -> no approval; the note says how the agent asks the owner for it
+      - ('pending', note, request_id) -> the agent asked before, and the owner has not answered
       - ('unavailable', None, None) -> outside T3, server unreachable, or fail-closed error (no override)
-      - ('not-asked', None, None) -> no approval, and `ask_owner=False`: the caller has another way on, so no card
     """
     if not isinstance(guard, str) or not GUARD_NAME.match(guard) or guard in DISALLOWED_GUARDS:
         return 'unavailable', None, None
@@ -454,12 +482,8 @@ def check_or_request(guard, tool_name, tool_input, reason, ev=None, env=None, *,
         return 'declined', note, rid
     if why not in ('none', 'expired', 'used'):
         return 'unavailable', None, None
-    if not ask_owner:
-        return 'not-asked', None, None
     title = task_title(tool_name, tool_input)
     try:
-        note, rid = _file_request(folder, guard, thread_id, title, str(tool_name or ''), canonical, sha, cwd, reason,
-                                  now_ts)
+        return _keep_refusal(folder, guard, thread_id, title, str(tool_name or ''), canonical, sha, cwd, reason, now_ts)
     except OSError:
         return 'unavailable', None, None
-    return 'pending', note, rid

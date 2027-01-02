@@ -4,13 +4,7 @@
  * holds the asking thread's own card (a task's secret or link card, any prompt index card).
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import type {
-  EnvironmentId,
-  MirrorEntry,
-  MirrorKind,
-  PromptIndex,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { EnvironmentId, MirrorEntry, MirrorKind, ThreadId } from "@t3tools/contracts";
 import {
   CircleHelpIcon,
   HandIcon,
@@ -21,8 +15,8 @@ import {
 import type { ReactNode } from "react";
 
 import { Button } from "../../ui/button";
-import { stepMachineTitle } from "../ownerQuestions/needsYouSteps.logic";
 import { StepInstructions } from "../ownerQuestions/StepInstructions";
+import { StepFrom } from "./StepFrom";
 import { ComposerBanner } from "../../chat/ComposerBanner";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
 
@@ -53,33 +47,16 @@ const taskName = (entry: MirrorEntry): string =>
 const machineName = (entry: MirrorEntry): string =>
   entry.machine === null ? "this machine" : entry.machine.label;
 
-export const promptStepTitle = (entry: MirrorEntry) => stepMachineTitle(machineName(entry));
-
 const entryKey = (entry: MirrorEntry): string =>
   `${entry.taskId ?? `${entry.machine?.environmentId ?? ""}:${entry.childThreadId}`}:${entry.promptId ?? entry.status}:${entry.kind ?? entry.reason ?? ""}`;
 
 /** The card's one line: who waits on what, where. */
-export function promptMirrorEntryTitle(entry: MirrorEntry): string {
+function promptMirrorEntryTitle(entry: MirrorEntry): string {
   if (entry.status === "unknown" || entry.kind === null) {
     return `${taskName(entry)} on ${machineName(entry)}: what it waits on is not known`;
   }
   const label = entry.label === null ? "" : `: ${entry.label}`;
   return `${taskName(entry)} on ${machineName(entry)} waits on ${KIND_TEXT[entry.kind]}${label}`;
-}
-
-/** An offline machine's last card: it cannot be answered until that machine answers again. */
-const OFFLINE_TEXT =
-  "Machine offline, cannot be answered now. This was open when it last answered; the card goes or updates once it is back.";
-
-/** Where a "Waiting on you" row's prompt shows, as its second line. */
-export function promptIndexShownWhere(row: PromptIndex["entries"][number]): string {
-  if (row.entry.status === "offline") return OFFLINE_TEXT;
-  if (row.reading === null) {
-    return "No thread shows it above the composer. Answer it here or in its own thread.";
-  }
-  return row.reading.title === null
-    ? "Shown in the thread that reads for it, on another machine."
-    : `Shown in “${row.reading.title}”.`;
 }
 
 /** A task whose prompts could not be read: it may be waiting on nothing. */
@@ -237,6 +214,7 @@ function stepItem(
         <ChevronDownIcon className={expanded ? "size-3 shrink-0 rotate-180" : "size-3 shrink-0"} />
       </button>
     ),
+    description: <StepFrom entry={entry} />,
     actions: (
       <Button type="button" variant="ghost" size="xs" onClick={() => controls?.later(entry)}>
         Not now
@@ -247,10 +225,6 @@ function stepItem(
         <div className="flex min-w-0 flex-col gap-2 ps-7 pe-2 text-xs wrap-anywhere">
           {entry.why ? <p>{entry.why}</p> : null}
           <StepInstructions link={entry.link} code={entry.code} />
-          <p className="text-muted-foreground">
-            {entry.task ? `From ${entry.task} · ` : null}
-            {machineName(entry)}
-          </p>
           {answer?.card}
         </div>
       </ComposerBanner.Scroll>

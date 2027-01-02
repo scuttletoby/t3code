@@ -34,11 +34,22 @@ SECRET = re.compile(
     re.IGNORECASE,
 )
 DRIVERS = {"claudeAgent": "claude", "codex": "codex", "antigravity": "neon"}
+FOLDERS = {
+    "claude": [""],
+    "codex": ["sessions", "archived_sessions"],
+    "neon": ["conversations", "media_cas"],
+}
 ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
 
 
 def reparse(s):
     return os.name == "nt" and s.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def history_key(provider, native):
+    # Agent history names a Codex session by its rollout file, the archive by its UUIDs.
+    match = CODEX.fullmatch(f"archived_sessions/{native}.jsonl") if provider == "codex" else None
+    return "_".join(filter(None, match.groups())) if match else native
 
 
 def signature(s):
@@ -536,6 +547,25 @@ def prompts(db, scope, accounts, archive):
     counts["runGaps"] += len(message_runs - runs)
 
 
+def real_folder(path):
+    root = Path(path).expanduser()
+    info = root.lstat()
+    if root.resolve(strict=True) != root.absolute() or not stat.S_ISDIR(info.st_mode):
+        raise ValueError("link")
+    return root, info
+
+
+def collect_copy(scope, path, archive):
+    """Read one folder without registering it as a source."""
+    if not all(isinstance(s, str) and s for s in scope):
+        raise ValueError("scope")
+    root, _ = real_folder(path)
+    for sub in FOLDERS[scope[0]]:
+        # A copy need not hold every folder. The list of IDs proves it is complete.
+        if os.path.lexists(root / sub):
+            collect(root, sub, scope, archive)
+
+
 def scan(config, archive):
     counts = archive.counts
     roots = {}
@@ -551,14 +581,10 @@ def scan(config, archive):
         # A registered but unreachable scope never falls back to a cache.
         if not source.get("root"):
             counts["unverified"] += 1
+            archive.unread.add(scope)
             continue
-        root = Path(source["root"]).expanduser()
         try:
-            info = root.lstat()
-            if root.resolve(strict=True) != root.absolute() or not stat.S_ISDIR(
-                info.st_mode
-            ):
-                raise ValueError("link")
+            root, info = real_folder(source["root"])
             identity = (
                 (kind, root.absolute())
                 if os.name == "nt"
@@ -578,25 +604,26 @@ def scan(config, archive):
                         "SELECT source,account,session_id FROM sessions WHERE machine=? AND is_subagent=0",
                         (origin,),
                     ):
-                        archive.expected.add((provider, origin, owner, label, native))
+                        key = history_key(provider, native)
+                        archive.expected.add((provider, origin, owner, label, key))
                 if len(archive.expected) == before:
                     counts["empty"] += 1
             else:
                 archive.provider_scopes.add(scope)
+                unverified = counts["unverified"]
                 found = 0
-                for sub in {
-                    "claude": [""],
-                    "codex": ["sessions", "archived_sessions"],
-                    "neon": ["conversations", "media_cas"],
-                }[kind]:
+                for sub in FOLDERS[kind]:
                     try:
                         found += collect(root, sub, scope, archive)
                     except ERRORS:
                         counts["unverified"] += 1
                 if not found:
                     counts["empty"] += 1
+                if not found or counts["unverified"] != unverified:
+                    archive.unread.add(scope)
         except ERRORS:
             counts["unverified"] += 1
+            archive.unread.add(scope)
 
     # A missing configuration entry is still a gap even for a source which never
     # returned a file. Its registration is independent of the source inventory.

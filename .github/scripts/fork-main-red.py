@@ -4,8 +4,9 @@
 Fork tests' `main_red` and `main_red_issue` jobs (.github/workflows/fork-tests.yml), on a push to main only:
 
   find     main_red (actions, checks, contents: read): the failing test files of this red run, from the fork test
-           records (fork-ci-tests.cjs: a record whose run failed) and the failed jobs' failure annotations on a test
-           file (Vitest's and the fork test runner's), and the merges since L, the newest main commit whose push run
+           records (fork-ci-tests.cjs: a record whose run failed), the failed jobs' failure annotations on a test
+           file (Vitest's and the fork test runner's) and their logs' FAIL lines (Vitest puts its annotation on the
+           top stack frame, often a helper and no test file, #3448), and the merges since L, the newest main commit whose push run
            passed `Main verified` (fork-tested-tree.py's lookup), on main's first-parent line. Writes PLAN.
   bisect   main_red, with no token (the tests are the merged code): runs only the failing files. One merge in the
            range: it is the culprit F. Several: bisects them to the first red merge F whose parent is green.
@@ -21,6 +22,7 @@ Fork tests' `main_red` and `main_red_issue` jobs (.github/workflows/fork-tests.y
            in a command or a title but the file's path, which must look like a test file path.
 
 No failing test file (a build or setup failure, a lost runner) or no L names no culprit: a summary line, no issue.
+A job that failed in a step but names no test file, or whose log is empty or unreadable, is named in that line.
 The host conveyor queues one fix writer per culprit, `main-red-<sha12>`, from the open issue's marker (MARKER).
 
 State: nothing is stored here but the issues. Runs again ("Re-run failed jobs"): the same range and verdict, and the
@@ -28,13 +30,20 @@ issue is found by its title, so nothing is filed twice. Stops half-way: an issue
 and the rest are filed by the next red push (whose range still starts at L). Old state: an open Main red issue on a
 main that is green again is closed by the next verified push. Test: fork-main-red.test.py.
 """
-import importlib.util, json, os, re, shlex, signal, subprocess, sys, urllib.parse, urllib.request
+import http.client, importlib.util, json, os, re, shlex, signal, subprocess, sys, time
+import urllib.error, urllib.parse, urllib.request
 
 sys.dont_write_bytecode = True   # the bisect checks out other commits: no __pycache__ of this one left behind
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FOLLOWERS = re.compile(r'^(fork-ci-result|fork-full-result|Main red)\b')   # jobs that fail only because others did
 TEST_FILE = re.compile(r'(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9_./+-]*\.test\.[A-Za-z]+')
+ANSI = re.compile(r'\x1b\[[0-9;]*m')
+LOG_TIME = re.compile(r'^\d{4}-\d\d-\d\dT\S+Z ')
+VITEST_ROOT = re.compile(r'^ *RUN +v\S+ +(/\S+)')                                 # " RUN  v5.1.2 /work/packages/ssh"
+VITEST_FAIL = re.compile(r'^ *FAIL +(?:.*? )??(\S+\.test\.[A-Za-z]+)(?: > (.+)| \[ .* \])?$')   # a project name first
+RUNNER_FAIL = re.compile(r'^##\[error\](\S+) (?:.*? )??(?:failed \(exit [^)]*\)|timed out after \d+ s)(?:: (.+))?$')
+LOST = 'lost communication with the server'   # GitHub's annotation on a job whose runner went away
 SHA = re.compile(r'[0-9a-f]{40}')
 SUBJECT_PR = re.compile(r'\(#(\d+)\)$|^Merge pull request #(\d+) ')
 BOT = 'github-actions[bot]'
@@ -83,6 +92,20 @@ class GitHub:
     def get(self, path):
         return self.call('GET', path)
 
+    def log(self, job_id):
+        """A job's log; a blip gets two more tries."""
+        req = urllib.request.Request(f'{self.api}/repos/{self.repo}/actions/jobs/{job_id}/logs',
+                                     headers={'User-Agent': 'fork-main-red'})
+        req.add_unredirected_header('Authorization', f'Bearer {self.token}')   # not for the storage host it redirects to
+        for left in (2, 1, 0):
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    return r.read().decode('utf-8', 'replace')
+            except (OSError, http.client.HTTPException) as e:
+                if not left or (isinstance(e, urllib.error.HTTPError) and e.code in (404, 410)):
+                    raise
+                time.sleep(5)
+
 
 def git(*args, cwd=None):
     return subprocess.run(['git', *args], cwd=cwd, capture_output=True, text=True, timeout=120,
@@ -122,35 +145,107 @@ def record_failures(folder, run_id, attempt):
     return found
 
 
-def annotation_failures(api, run_id, attempt):
-    """{test file: [test names]} from the failure annotations of this run's failed jobs (the followers left out)."""
+def add_failure(found, file, name):
+    names = found.setdefault(file, [])
+    if name and name[:WIDTH] not in names and len(names) < MAX_NAMES:
+        names.append(name[:WIDTH])
+
+
+def annotation_failures(notes, found):
+    """Adds the test files that a failed job's failure annotations are on to {test file: [test names]}."""
+    for note in notes:
+        path = note.get('path') or ''
+        if not is_test_file(path):
+            continue
+        _, _, name = str(note.get('title') or '').strip().partition(' > ')   # Vitest: "src/x.test.ts > describe > test"
+        if not name:   # the fork test runner: "<file> failed (exit N): Class.test_a, Class.test_b"
+            m = re.search(r' (?:failed \(exit [^)]*\)|timed out after \d+ s): (.+)$',
+                          str(note.get('message') or '').split('\n')[0])
+            name = m[1] if m else ''
+        add_failure(found, path, name)
+
+
+def in_package(root, file, tree):
+    """The repository path of `file`, which Vitest names from `root`, a package's absolute path on the runner."""
+    parts = root.strip('/').split('/')
+    for i in range(len(parts) + 1):
+        path = '/'.join([*parts[i:], file])
+        if path in tree:
+            return path
+    return None
+
+
+def log_failures(text, notes, tree, found):
+    """Adds the test files a failed job's log names as failed to `found`. Returns [(file, [paths])] of those that are
+    in no package of this commit, or in several that the log cannot tell apart (packages tested at the same time)."""
+    unclear, seen, group = {}, [], []   # the packages tested so far, and since the last log group began
+    for line in text.splitlines():
+        line = LOG_TIME.sub('', ANSI.sub('', line)).rstrip()
+        if line.startswith('##[group]'):
+            group = []
+        elif m := VITEST_ROOT.match(line):
+            seen.append(m[1])
+            group.append(m[1])
+        elif (m := RUNNER_FAIL.match(line)) and is_test_file(m[1]) and m[1] in tree:
+            add_failure(found, m[1], m[2])
+        elif (m := VITEST_FAIL.match(line)) and is_test_file(m[1]):
+            paths = []
+            for roots in (group, seen):
+                paths = paths or sorted({p for p in (in_package(r, m[1], tree) for r in roots) if p})
+            if len(paths) > 1:   # the failure's annotation is on a file of its package
+                at = [str(n.get('path')) for n in notes if m[1] in str(n.get('title') or '').split(' > ')[0].split()]
+                near = [p for p in paths if any(a.startswith(p[:-len(m[1])]) for a in at)]
+                paths = near if len(near) == 1 else paths
+            if len(paths) == 1:
+                add_failure(found, paths[0], m[2])
+            else:
+                unclear[m[1]] = paths
+    return list(unclear.items())
+
+
+def job_failures(api, run_id, attempt, tree):
+    """({test file: [test names]}, [what could not be told]) of this run's failed jobs (the followers left out)."""
     jobs = api.get(f'actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100')
     jobs = jobs.get('jobs') if isinstance(jobs, dict) else None
     if not isinstance(jobs, list):
         raise ValueError(f'the job list of run {run_id} is unreadable')
-    found = {}
+    found, unknown = {}, []
     for job in jobs:
         if not isinstance(job, dict) or job.get('conclusion') not in ('failure', 'timed_out') \
                 or FOLLOWERS.match(str(job.get('name') or '')) or not isinstance(job.get('id'), int):
             continue
+        name = job.get('name')
         notes = api.get(f'check-runs/{job["id"]}/annotations?per_page=100')
-        for note in notes if isinstance(notes, list) else []:
-            if not isinstance(note, dict) or note.get('annotation_level') != 'failure':
-                continue
-            path = note.get('path') or ''
-            if not is_test_file(path):
-                continue
-            names = found.setdefault(path, [])
-            title = str(note.get('title') or '').strip()
-            first, sep, rest = title.partition(' > ')    # Vitest: "src/x.test.ts > describe > test"
-            name = rest if sep else ''
-            if not name:   # the fork test runner: "<file> failed (exit N): Class.test_a, Class.test_b"
-                m = re.search(r' (?:failed \(exit [^)]*\)|timed out after \d+ s): (.+)$',
-                              str(note.get('message') or '').split('\n')[0])
-                name = m[1] if m else ''
-            if name and name not in names and len(names) < MAX_NAMES:
-                names.append(name[:WIDTH])
-    return found
+        notes = [n for n in (notes if isinstance(notes, list) else [])
+                 if isinstance(n, dict) and n.get('annotation_level') == 'failure']
+        mine, unclear, unread = {}, [], None
+        annotation_failures(notes, mine)
+        try:
+            text = api.log(job['id'])
+            if text.strip():
+                unclear = log_failures(text, notes, tree, mine)
+            else:
+                unread = 'is empty'
+        except (OSError, http.client.HTTPException) as e:
+            unread = f'could not be read ({type(e).__name__}: {e})'
+        for file, names in mine.items():
+            found.setdefault(file, [])
+            for test in names:
+                add_failure(found, file, test)
+        step = next((s.get('name') for s in job.get('steps') or [] if s.get('conclusion') in ('failure', 'timed_out')),
+                    None)
+        how = f'failed in its step `{step}`' if step else 'timed out' if job['conclusion'] == 'timed_out' else None
+        if any(LOST in str(n.get('message') or '') for n in notes):
+            how = None
+        for file, paths in unclear:
+            unknown.append(f'`{name}` failed in `{file}`, which is in '
+                           + (f'several packages ({", ".join(f"`{p}`" for p in paths)})' if paths else
+                              'no package of this commit'))
+        if how and unread:
+            unknown.append(f'`{name}` {how} and its log {unread}')
+        elif how and not mine and not unclear:
+            unknown.append(f'`{name}` {how} and its log names no test file')
+    return found, unknown
 
 
 def verified_base(env, api, ftt):
@@ -175,13 +270,19 @@ def merge_of(sha, subject):
 
 def find(env, api, records, rev_parse=git, ftt=None):
     """The plan: {'files': {file: [names]}, 'since', 'since_run', 'merges' (oldest first), 'earlier' (`since` and the
-    merges before it, newest first, as far as the checkout goes), 'why'}."""
+    merges before it, newest first, as far as the checkout goes), 'unknown' (what job_failures
+    could not tell), 'why'}."""
     ftt = ftt or tested_tree()
     run_id, attempt, sha = int(env['RUN_ID']), int(env.get('RUN_ATTEMPT') or 1), env['SHA']
-    files = annotation_failures(api, run_id, attempt)
+    tree = set(rev_parse('ls-tree', '-r', '--name-only', sha).splitlines())
+    files, unknown = job_failures(api, run_id, attempt, tree)
     for file in record_failures(records, run_id, attempt):
         files.setdefault(file, [])
-    plan = {'files': dict(sorted(files.items())), 'since': None, 'since_run': None, 'merges': [], 'sha': sha}
+    plan = {'files': dict(sorted(files.items())), 'since': None, 'since_run': None, 'merges': [], 'sha': sha,
+            'unknown': unknown}
+    if not files and unknown:
+        plan['why'] = 'no failing test file was found, which does not mean that no test failed; no merge is named'
+        return plan
     if not files:
         plan['why'] = ('no failing test file in this run (a build or setup step failed, or a runner was lost), so no '
                        'merge is named')
@@ -219,6 +320,7 @@ def find_main(env, api, **kw):
            browser='true' if any('.browser.test.' in f for f in files) else 'false')
     line = (f'Main red: {len(files)} failing test files ({", ".join(f"`{f}`" for f in files[:5])}'
             f'{", …" if len(files) > 5 else ""}); {plan["why"]}.')
+    line += ''.join(f' {u}.' for u in plan.get('unknown') or [])
     print(line)
     summary(line)
     return 0

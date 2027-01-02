@@ -17,6 +17,18 @@ BUSY = ("sh -c 'echo >&3; sleep 30; true' shell-snapshots/snapshot-bg-test >{out
         'read _ <{ready}; ')
 
 
+def result(text, **record):
+    """A transcript line with a tool's result, as Claude Code writes it."""
+    return json.dumps({'type': 'user', 'message': {'role': 'user', 'content': [
+        {'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': text}]}, **record}) + '\n'
+
+
+def started(tid, text='Command running in background with ID: {}. Output is being written to: tasks/{}.output.',
+            own=True):
+    """The result of a call that started `tid` in the background. A subagent's transcript has no toolUseResult."""
+    return result(text.format(tid, tid), **({'toolUseResult': {'stdout': '', 'backgroundTaskId': tid}} if own else {}))
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='bg-guard-test-')
@@ -82,14 +94,13 @@ class Stop(Base):
 
     def session(self, sid='s1'):
         """A session with an in-process subagent: (its Stop event, its folder of task output files). Its transcript
-        names the background command bown1."""
+        has the start of the background command bown1."""
         tasks, session = os.path.join(self.tmp, 'tmp', sid, 'tasks'), os.path.join(self.tmp, 'project', sid)
         os.makedirs(tasks)
         os.makedirs(os.path.join(session, 'subagents'))
         open(os.path.join(session, 'subagents', 'agent-a1.jsonl'), 'w').close()
         with open(session + '.jsonl', 'w') as f:
-            f.write(json.dumps({'content': 'Command running in background with ID: bown1. Output: tasks/bown1.output'})
-                    + '\n')
+            f.write(started('bown1'))
         return {'hook_event_name': 'Stop', 'session_id': sid, 'transcript_path': session + '.jsonl'}, tasks
 
     def test_a_command_of_an_in_process_subagent_does_not_block(self):
@@ -102,6 +113,63 @@ class Stop(Base):
         self.assert_passed(self.stop(event=ev, out=child))
         self.assert_blocked(self.stop(event=ev, out=os.path.join(tasks, 'bown1.output')))   # its own command
         self.assert_blocked(self.stop(event=dict(ev, transcript_path=ev['transcript_path'] + '.gone'), out=child))
+
+    def test_only_the_result_of_its_own_call_makes_a_command_the_sessions(self):
+        """#3443: an id that the session's transcript only quotes is not the session's own command."""
+        ev, tasks = self.session()
+        B, parent = fx.load_hook(HOOK), ev['transcript_path']
+        agent = os.path.join(self.tmp, 'project', 's1', 'subagents', 'agent-a1.jsonl')
+        timeout = ('Command did not complete within its 120s timeout and was moved to the background (ID: {}). Output '
+                   'is being written to: tasks/{}.output.')
+        notice = json.dumps({'type': 'queue-operation', 'operation': 'enqueue', 'content':
+                             '<task-notification>\n<task-id>bother2</task-id>\n<summary>Background command "cat '
+                             'tasks/bchild7.output" completed</summary>'}) + '\n'
+        sentence = 'Command running in background with ID: bchild7. Output'
+        lookup = result('tasks/bchild7.output', toolUseResult={'stdout': 'tasks/bchild7.output'})
+        quoted = result(sentence, toolUseResult={'stdout': sentence})
+        summary = json.dumps({'type': 'user', 'isCompactSummary': True, 'message': {
+            'role': 'user', 'content': 'bchild7 still runs'}}) + '\n'
+
+        def write(path, text):
+            with open(path, 'w') as f:
+                f.write(text)
+
+        # a real stop: the notice alone does not hold it, the session's own start does
+        write(parent, notice)
+        self.assert_passed(self.stop(event=ev, out=os.path.join(tasks, 'bchild7.output')))
+        write(parent, notice + started('bchild7'))
+        self.assert_blocked(self.stop(event=ev, out=os.path.join(tasks, 'bchild7.output')))
+
+        B.task_id = lambda pid, session: 'bchild7'
+        childs = {7}
+        background, moved = started('bchild7', own=False), started('bchild7', 'out\n' + timeout, own=False)
+        by_person = started('bchild7', 'Command was manually backgrounded by user with ID: {}. Output: {}', own=False)
+        at_most = started('bchild7', 'Command was moved to the background (ID: {}) after running for 600s. {}',
+                          own=False)
+        for name, own, child, want in (
+                ('a lookup of a command a child started', lookup, background, childs),
+                ('of one a timeout moved', lookup, moved, childs),
+                ('of one the person moved', lookup, by_person, childs),
+                ('of one the longest foreground time moved', lookup, at_most, childs),
+                ('a quoted start', quoted, background, childs),
+                ("a compaction's summary that names a child's", summary, background, childs),
+                ('a half line', notice + lookup[:-9], background, childs),
+                ('its own, moved by a timeout', started('bchild7', 'out\n' + timeout), '', set()),
+                ('its own, before a compaction', started('bchild7') + summary + notice, '', set()),
+                ('its own, which a child quotes', started('bchild7'), background, set()),
+                ('a result of a kind it does not know', result('went on as bchild7'), '', set()),
+                ('a summary, and the start is in no file', summary, '', set()),
+                ('a half line, and the start is in no file', started('bchild7')[:-9], '', set()),
+                ('an empty transcript', '', '', childs)):
+            with self.subTest(name):
+                write(parent, own)
+                write(agent, child)
+                self.assertEqual(B.subagents_commands([(7, 'x')], parent), want)
+                self.assertEqual(B.subagents_commands([(7, 'x')], parent), want)      # again: the same answer
+        write(parent, lookup)
+        os.unlink(agent)
+        os.mkdir(agent)                                              # a child's transcript it cannot read: it counts
+        self.assertEqual(B.subagents_commands([(7, 'x')], parent), set())
 
     def test_a_command_started_before_clear_blocks(self):
         # /clear starts a new transcript, which does not name the commands that run on from the old session
@@ -176,6 +244,15 @@ class Marker(Base):
         self.assertEqual(out['decision'], 'block')
         self.assertIn('not T3\'s handoff request', out['reason'])
         self.assert_passed(self.stop(busy=False, event=dict(ev, stop_hook_active=True)))
+
+    def test_notes_asked_by_a_refused_call_pass_and_a_quote_of_it_does_not(self):
+        """#3250: T3 moves a long turn by refusing its tool calls; the refusal asks for the notes."""
+        said = f'PreToolUse:Read hook error: T3 did not run this.\n\nStart the reply with this line, alone: {self.M}'
+        call = lambda **more: {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'content': said, **more}]}}
+        notes = ('Read the parts.', f'{self.M}\nRead 1 to 4.')
+        self.assert_passed(self.stop(busy=False, event=self.turn(*notes, call(is_error=True))))
+        r = self.stop(busy=False, event=self.turn(*notes, call()))
+        self.assertEqual(json.loads(r.stdout)['decision'], 'block', r.stderr)
 
     def test_the_handoff_turn_and_normal_replies_pass(self):
         ask = f'T3 is about to move this thread.\n\nStart your reply with this line, alone: {self.M}'

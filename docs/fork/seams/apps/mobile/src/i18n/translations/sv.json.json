@@ -1,6 +1,0 @@
-{
-  "why": "Scheduled tasks (#3265) explain when supervised runs may pause.",
-  "added": [
-    "\"fef9e6c7e62340b5\": \"En övervakad uppgift kan pausa tills du svarar på en fråga.\","
-  ]
-}

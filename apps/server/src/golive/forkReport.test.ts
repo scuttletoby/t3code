@@ -752,6 +752,7 @@ describe("__fork-report on old, newer and empty state", () => {
       activityProbe: "off",
       stopFinishedChildren: "on",
       childPullRequestWatch: "on",
+      checkoutCleanupCommand: "off",
       armedSweep: "off",
       limitReportOnce: "on",
     });
@@ -1236,6 +1237,7 @@ describe("__fork-report settings", () => {
     antigravityUsageLimits: "on by default in every fork build; reads usage, changes no work",
     limitResumeChildMaxAge:
       "on by default in every fork build; only holds old resumes for the parent",
+    limitResumesPerAccount: "on by default in every fork build; only spaces resumes out",
     mcpProfiles: "MCP profiles: nothing applies a profile yet",
     mcpProfile: "MCP profiles: nothing applies a profile yet",
     mcpSubagentProfile: "MCP profiles: nothing applies a profile yet",
@@ -1296,6 +1298,7 @@ describe("__fork-report settings", () => {
       activityProbe: false,
       stopFinishedChildren: { enabled: false },
       childPullRequestWatch: false,
+      checkoutCleanupCommand: [],
       armedSweep: { mode: "off" },
       limitReportOnce: false,
     };
@@ -1765,6 +1768,7 @@ describe("__fork-report contract", () => {
       "agentSlots",
       "armedSweep",
       "automaticUpdates",
+      "checkoutCleanupCommand",
       "childPullRequestWatch",
       "handoff",
       "limitReportOnce",

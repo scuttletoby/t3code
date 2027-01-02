@@ -1,0 +1,7 @@
+{
+  "0efb4454314fd41a": "Al alcanzar el límite de uso, cambia a otra cuenta del mismo proveedor. El orden de cuentas personalizado tiene prioridad.",
+  "1815b06d5c649004": "Restablecer el cambio automático de cuenta",
+  "32c11c5169b43b3a": "Introduce la ruta completa de un programa para gestionar las actualizaciones manuales y desactivar las automáticas.",
+  "4603c6f7308ad3a8": "Actualizar el servicio en segundo plano solo cuando los agentes y terminales estén inactivos. Configurar un programa de actualización desactiva las actualizaciones automáticas.",
+  "e002baf8aa71bb99": "Cambiar de cuenta automáticamente"
+}

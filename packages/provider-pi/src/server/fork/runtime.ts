@@ -6,7 +6,8 @@ import * as NodeNet from "node:net";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeStreamPromises from "node:stream/promises";
 import { trackChild } from "./ownership.ts";
-import { launchEnv, type Machine, type install } from "./install.ts";
+import type { Setting } from "./catalog.ts";
+import { prepareLaunch, type Card, type Machine, type install } from "./install.ts";
 
 const host = "127.0.0.1";
 const route = "/v1/chat/completions";
@@ -26,49 +27,89 @@ async function newPort() {
   return port;
 }
 
+// --fit keeps its target free of what llama.cpp sees as free. On Windows it sees
+// nearly the whole card, also the part other programs hold, so count that part
+// here. This can count the driver's own share twice, which keeps more free, never
+// less. On Linux other programs are already left out.
+function fitTargetMiB(
+  platform: NodeJS.Platform,
+  card: Pick<Card, "vram" | "freeVram">,
+  marginGiB: number,
+) {
+  const held = platform === "win32" ? Math.max(0, card.vram - card.freeVram) : 0;
+  return Math.ceil(marginGiB * 1024 + held);
+}
+
+export function llamaArgs(input: {
+  platform: NodeJS.Platform;
+  card: Pick<Card, "vram" | "freeVram">;
+  context: number;
+  setting: Setting;
+  weights: string;
+  port: number;
+  alias: string;
+}) {
+  const { platform, card, context, setting, weights, port, alias } = input;
+  return [
+    "--host",
+    host,
+    "--port",
+    String(port),
+    "--alias",
+    alias,
+    "--model",
+    weights,
+    "--ctx-size",
+    String(context),
+    "--parallel",
+    "1",
+    "--flash-attn",
+    "on",
+    "--cache-type-k",
+    "q8_0",
+    "--cache-type-v",
+    "q8_0",
+    "--cache-ram",
+    "512",
+    "--ctx-checkpoints",
+    "8",
+    "--jinja",
+    "--no-webui",
+    "--device",
+    "CUDA0",
+    ...(setting.fitMarginGiB === undefined
+      ? ["--fit", "off", "--n-gpu-layers", "all"]
+      : [
+          "--fit",
+          "on",
+          "--fit-target",
+          String(fitTargetMiB(platform, card, setting.fitMarginGiB)),
+        ]),
+    "--sleep-idle-seconds",
+    "600",
+    ...setting.args,
+  ];
+}
+
 type Installation = Awaited<ReturnType<typeof install>>;
 export async function startLlama(machine: Machine, files: Installation, signal: AbortSignal) {
-  const { model, weights, serverPath, bin } = files;
-  const env = await launchEnv(machine, bin, model, signal);
+  const { weights, serverPath, bin } = files;
+  const { env, card, setting } = await prepareLaunch(machine, bin, files.model, files.mode, signal);
   const key = NodeCrypto.randomUUID();
   const alias = NodeCrypto.randomUUID();
   const port = await newPort();
   signal.throwIfAborted();
   const child = NodeChildProcess.spawn(
     serverPath,
-    [
-      "--host",
-      host,
-      "--port",
-      String(port),
-      "--alias",
-      alias,
-      "--model",
+    llamaArgs({
+      platform: machine.platform,
+      card,
+      context: files.model.context,
+      setting,
       weights,
-      "--ctx-size",
-      String(model.context),
-      "--parallel",
-      "1",
-      "--flash-attn",
-      "on",
-      "--cache-type-k",
-      "q8_0",
-      "--cache-type-v",
-      "q8_0",
-      "--ctx-checkpoints",
-      "32",
-      "--jinja",
-      "--no-webui",
-      "--device",
-      "CUDA0",
-      "--fit",
-      "on",
-      "--fit-target",
-      String(model.marginMiB),
-      "--sleep-idle-seconds",
-      "600",
-      ...model.args,
-    ],
+      port,
+      alias,
+    }),
     { cwd: bin, env: { ...env, LLAMA_API_KEY: key }, windowsHide: true, stdio: "ignore" },
   );
   let exited = false;

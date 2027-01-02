@@ -12,9 +12,12 @@ Commands of the session's in-process subagents (native `Agent` children) run und
 not the agent's own and never block it (a child running a build would hold the parent's turn end for as long, #1808):
 Claude Code writes each Bash command's output to …/<session>/tasks/<id>.output and tells the agent that started a
 command in the background (or moved it there) that id, so when the session has subagents (…/<session>/subagents/
-agent-*.jsonl beside its transcript, also in subagents/workflows/…), a command whose id is not in the session's own
-transcript is a subagent's. A command whose id or transcript cannot be read still counts, and so does one in another
-session's folder: after /clear the agent's older commands run on, and the new transcript does not name them.
+agent-*.jsonl beside its transcript, also in subagents/workflows/…), a command is the session's own only when the
+result of its own call gave it that id, never because the id is somewhere in its transcript: the notice of a child's
+command quotes the command, which can name another one's output file, and so can a lookup (#3443). An id in a line that
+may hold a start this code does not know counts too, unless a subagent's transcript has the start (started_ids).
+A command whose id or transcript cannot be read still counts, and so does one in another session's folder: after
+/clear the agent's older commands run on, and the new transcript does not name them.
 A Monitor's command has no such file (its stdout is a socket, #2738): it is a subagent's when its text, read back from
 the `eval '…'` Claude Code runs it in, is the command of a Monitor call in a subagent transcript and of none in the
 session's own transcript (the same text in both, or a transcript it cannot read: it counts, as before).
@@ -28,21 +31,27 @@ General (any project, any Claude config dir). Settings, all optional (machine fi
 Second check, the handoff marker (#2381): T3's handoff asks the session for its notes in one turn of its own, whose
 reply starts with HANDOFF_MARKER; T3 hides that reply. A reply that starts with the marker in any other turn reaches
 the person as internal notes. So a stop whose last reply starts with it is blocked when the turn's prompt (the last
-user text in the transcript, past hook feedback and T3's own notices) does not name the marker, and the agent is told
-to answer normally. Blocked once per stop (`stop_hook_active` passes), so it never loops.
+user text in the transcript, past hook feedback and T3's own notices) does not name the marker, and no tool call of the
+turn was refused with a request for the notes (T3 moves a long turn that way, #3250), and the agent is told to answer
+normally. Blocked once per stop (`stop_hook_active` passes), so it never loops.
 
 Never fails a stop because of its own error (exit 0 on anything unexpected). A broken machine file section: the
 defaults, and one line on stderr. Tests: fork-kit/agent-guards/tests/bg-guard.test.py
 """
-import fcntl, json, os, sys
+import fcntl, json, os, re, sys
 
 CLAUDE = 'claude'                                  # Claude Code's process name
 SNAPSHOT = 'shell-snapshots/snapshot-'             # in the command line of each of its Bash tool commands
 NAME = 'bg-guard'
 HANDOFF_MARKER = '[T3 handoff notes]'            # apps/server/src/fork/handoff/handoffAgent.ts HANDOFF_AGENT_MARKER
+NOTES_ASKED = f'Start the reply with this line, alone: {HANDOFF_MARKER}'  # turnMove.ts turnMoveRefusal
 TAIL_BYTES = 4 * 1024 * 1024                       # the transcript's end that is read for the marker check
 QUOTE = "'\"'\"'"                                    # how Claude Code writes a ' inside the eval '…' of a command
 MONITOR = b'"Monitor"'                             # in each transcript line that can hold a Monitor call
+# what Claude Code tells an agent about a command that went to the background; after the output so far when it moved
+STARTED = re.compile(r'^(?:Command running in background with ID: |Command was manually backgrounded by user with ID: |'
+                     r'Command (?:did not complete within its [^\n]{1,40} timeout and )?was moved to the background '
+                     r'\(ID: |Monitor started \(task )([A-Za-z0-9]+)', re.M)
 
 
 def _settings():
@@ -145,6 +154,48 @@ def monitor_calls(path):
     return out
 
 
+def result_texts(record):
+    """The texts of the tool results in a transcript record."""
+    msg = record.get('message') if isinstance(record, dict) else None
+    content = msg.get('content') if isinstance(msg, dict) else None
+    for b in content if isinstance(content, list) else ():
+        if isinstance(b, dict) and b.get('type') == 'tool_result':
+            c = b.get('content')
+            for part in c if isinstance(c, list) else [c]:
+                text = part.get('text') if isinstance(part, dict) else part
+                if isinstance(text, str):
+                    yield text
+
+
+def started_ids(path, ids):
+    """Which of `ids` the agent of this transcript got from its own call that started the command in the background
+    (or had it moved there by a timeout or the person): (started, told, unsure).
+    started  the call's result says so in its own field (toolUseResult.backgroundTaskId; taskId for a Monitor)
+    told     a tool result has Claude Code's sentence about it: all a subagent's transcript keeps
+    unsure   the id is in a line that may hold a start this code does not know: another tool result, a compaction's
+             summary, a line that is not whole JSON
+    An id that is only in other lines (a notice that quotes a command, a message, a tool call) is in none of them.
+    OSError when the file cannot be read."""
+    started, told, unsure = set(), set(), set()
+    with open(path, 'rb') as f:
+        for line in f:
+            named = {t for t in ids - started if t.encode() in line}
+            if not named:
+                continue
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                unsure |= named
+                continue
+            result = record.get('toolUseResult') if isinstance(record, dict) else None
+            if isinstance(result, dict):
+                started |= {t for t in named if t in (result.get('backgroundTaskId'), result.get('taskId'))}
+            told |= named & {t for text in result_texts(record) for t in STARTED.findall(text)}
+            if b'"tool_result"' in line or b'"isCompactSummary"' in line:
+                unsure |= named
+    return started, told, unsure
+
+
 def subagents_commands(running, transcript):
     """The PIDs of `running` that belong to an in-process subagent of the session (see the top of this file): none
     when the session has no subagent transcripts, or its own transcript cannot be read."""
@@ -157,17 +208,20 @@ def subagents_commands(running, transcript):
     try:
         session = os.path.basename(transcript)[:-len('.jsonl')]
         ids = {pid: task_id(pid, session) for pid, _ in running}
-        unseen = {t.encode() for t in ids.values() if t}
-        with open(transcript, 'rb') as f:
-            tail = b''
-            while unseen:
-                chunk = f.read(1 << 22)
-                if not chunk:
+        named = {t for t in ids.values() if t}
+        if named:
+            own, _, unsure = started_ids(transcript, named)
+            unsure -= own
+            for a in agents:
+                if not unsure:
                     break
-                window = tail + chunk
-                unseen = {t for t in unseen if t not in window}
-                tail = window[-64:]
-        theirs = {pid for pid, t in ids.items() if t and t.encode() in unseen}
+                try:
+                    started, told, _ = started_ids(a, unsure)
+                    unsure -= started | told
+                except OSError:
+                    pass                # a child's transcript gone or unreadable: what it started stays unsure
+            named -= own | unsure
+        theirs = {pid for pid, t in ids.items() if t in named}
         texts = {pid: monitor_text(pid) for pid, t in ids.items() if not t}
         texts = {pid: text for pid, text in texts.items() if text}
         if texts:
@@ -270,6 +324,19 @@ def _tail(path):
     return lines[1:] if size > TAIL_BYTES else lines
 
 
+def _asked_by_refusal(entry):
+    """A tool call of this turn T3 refused, asking for the notes: a file or output that quotes the line is no refusal."""
+    content = (entry.get('message') or {}).get('content')
+    for part in content if isinstance(content, list) else []:
+        if isinstance(part, dict) and part.get('type') == 'tool_result' and part.get('is_error') is True:
+            said = part.get('content')
+            said = said if isinstance(said, str) else '\n'.join(
+                str(p.get('text')) for p in said or [] if isinstance(p, dict))
+            if said.startswith('PreToolUse:') and NOTES_ASKED in said:
+                return True
+    return False
+
+
 def marker_reply(data):
     """A block when this turn's last reply starts with HANDOFF_MARKER and its prompt does not ask for one."""
     if data.get('stop_hook_active'):
@@ -292,6 +359,8 @@ def marker_reply(data):
         elif e.get('type') == 'user' and not e.get('isMeta'):
             texts = [t for t in _texts(e) if t.strip()]
             if not texts:
+                if _asked_by_refusal(e):
+                    return None                       # a long turn T3 moves to a fresh session
                 continue                              # a tool result
             text = '\n'.join(texts)
             if HANDOFF_MARKER in text:

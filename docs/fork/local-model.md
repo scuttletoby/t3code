@@ -24,42 +24,87 @@ cards. This only reads the computer and files. You can check while a model is
 enabled, too. Stop it first to see the memory it was using. Turn it off to
 choose another one. Only **Set up** or **Resume** saves a selection.
 
-### Estimated requirements
+### How much free memory each model needs
 
-Leave **Use all of this computer** off alongside an editor or game. The table
-shows the suggested computer size and the minimum free memory in that mode.
-Memory is in GB (1,024 MB). The graphics check uses the exact MB reported by
-the driver. Downloads are decimal GB for the weights alone. Setup counts the
+Leave **Use all of this computer** off alongside an editor or game. Memory is in
+GB (1,024 MB). Downloads are decimal GB for the weights alone. Setup counts the
 programs and unpacking space too, and subtracts files and parts already there.
 
-| Model                                                                     | Good for                                             | Download | Context | Graphics / RAM installed | Graphics / RAM free |
-| ------------------------------------------------------------------------- | ---------------------------------------------------- | -------: | ------: | -----------------------: | ------------------: |
-| [Qwen3.5 4B](https://huggingface.co/Qwen/Qwen3.5-4B) Q4_K_M               | Short questions and drafts                           |   2.7 GB |     32k |                   4 / 16 |               3 / 6 |
-| [Qwen3.5 9B](https://huggingface.co/Qwen/Qwen3.5-9B) Q4_K_M               | Writing, questions and simple edits only             |   5.7 GB |     32k |                   4 / 16 |             3.5 / 9 |
-| [Qwen3.6 35B A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) UD-IQ3_XXS | First drafts of tests on a smaller computer          |  13.2 GB |     64k |                   8 / 16 |              7 / 12 |
-| [Qwen4 35B A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) UD-IQ2_S       | Coding with other programs open                      |  25.5 GB |     64k |                   8 / 32 |              6 / 17 |
-| Qwen4 35B A3B UD-IQ4_XS                                                   | Coding with less compression                         |  32.0 GB |     64k |                  10 / 32 |              9 / 21 |
-| [Qwen3.8 27B](https://huggingface.co/Qwen/Qwen3.8-27B) UD-IQ3_XXS         | Writing, questions and code on 12 or 16 GB cards     |  10.9 GB |     32k |                  12 / 16 |             10 / 10 |
-| Qwen3.8 27B UD-Q5_K_XL                                                    | Longer documents, questions and code on a 24 GB card |  21.0 GB |     64k |                  24 / 32 |             20 / 14 |
+Some models have more than one setting. The more of the model is on the graphics
+card, the faster it writes. T3 starts the first setting in the table that fits
+the memory that is free at that moment.
 
-**Use all of this computer** also lets the larger Qwen4 run on an 8 GB
-card with 7 GB free and 19 GB of RAM free. It keeps 1 GB of graphics memory
-in reserve instead of 2 GB. Other choices keep their limits. With 64 GB
-of RAM the same list applies. More RAM cannot replace the graphics card.
+| Model                                                                     | Good for                                             | Download | Context | On the CPU      | Graphics free: beside programs / whole computer |               RAM free | Numbers    |
+| ------------------------------------------------------------------------- | ---------------------------------------------------- | -------: | ------: | --------------- | ----------------------------------------------: | ---------------------: | ---------- |
+| [Qwen3.5 4B](https://huggingface.co/Qwen/Qwen3.5-4B) Q4_K_M               | Short questions and drafts                           |   2.7 GB |     32k | llama.cpp picks |                                           3 / 3 |                      6 | Estimate   |
+| [Qwen3.5 9B](https://huggingface.co/Qwen/Qwen3.5-9B) Q4_K_M               | Writing, questions and simple edits only             |   5.7 GB |     64k | nothing         |                                       8.1 / 7.1 |                      6 | Measured   |
+|                                                                           | The pick beside a large editor                       |          |         | all FFN layers  |                                       4.2 / 4.2 |                    8.5 | Measured   |
+| [Qwen3.6 35B A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) UD-IQ3_XXS | First drafts of tests                                |  13.2 GB |     64k | 10 MoE layers   |                                       12.5 / 12 |                    8.7 | Measured   |
+|                                                                           |                                                      |          |         | 17 MoE layers   |                                     10.6 / 10.1 |                     11 | Measured   |
+|                                                                           | An 8 GB card with nothing else on it                 |          |         | 24 MoE layers   |                                       8.5 / 7.5 |                   12.2 | Measured   |
+|                                                                           | Beside other programs, with much RAM                 |          |         | 36 MoE layers   |                                         5.5 / 5 |                   15.5 | Calculated |
+| [Qwen4 35B A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) UD-IQ2_S       | Coding                                               |  25.5 GB |     64k | 10 MoE layers   |                                     13.7 / 12.7 |                    9.6 | Measured   |
+|                                                                           |                                                      |          |         | 17 MoE layers   |                                     11.7 / 10.7 |                   12.1 | Measured   |
+|                                                                           | Coding with other programs open                      |          |         | 36 MoE layers   |                                       6.4 / 5.4 |                   15.5 | Calculated |
+| Qwen4 35B A3B UD-IQ4_XS                                                   | Coding with less compression                         |  32.0 GB |     64k | llama.cpp picks |                                           9 / 7 | 21 (19 whole computer) | Estimate   |
+| [Qwen3.8 27B](https://huggingface.co/Qwen/Qwen3.8-27B) UD-IQ3_XXS         | Writing, questions and code on 12 or 16 GB cards     |  10.9 GB |     32k | llama.cpp picks |                                         10 / 10 |                     10 | Estimate   |
+| Qwen3.8 27B UD-Q5_K_XL                                                    | Longer documents, questions and code on a 24 GB card |  21.0 GB |     64k | llama.cpp picks |                                         20 / 20 |                     14 | Estimate   |
+
+- **Measured:** we ran the model with this setting and read its memory use.
+- **Calculated:** llama.cpp worked the numbers out. Nobody has run this setting yet.
+- **Estimate:** never loaded in our trials. Qwen4 UD-IQ4_XS is listed below the
+  measured 35B models for that reason, so it is not suggested ahead of them.
+
+The graphics column is what the model used plus a part of the card that stays
+free: 1.5 to 2 GB beside other programs, 0.5 to 1 GB with **Use all of this
+computer**. The 9B setting beside an editor uses its measured peak with nothing
+added. The RAM column is the most the model used plus 4 GB that stays free for
+you. More RAM cannot replace the graphics card.
 
 ### What we checked
 
-The links above show the publisher’s evidence for the tasks. We have yet to
-compare all seven choices in a single trial. All use the Apache 2.0 licence.
-The [model list](../../packages/provider-pi/src/server/fork/catalog.ts) pins
-the Unsloth releases, file sizes and SHA-256 checksums.
+The links above show the publisher’s evidence for the tasks. All choices use the
+Apache 2.0 licence. The [model list](../../packages/provider-pi/src/server/fork/catalog.ts)
+pins the Unsloth releases, file sizes and SHA-256 checksums.
 
-- In our November trial on a 16 GB RTX 5070 Ti, Qwen3.6 at 64k with 24 expert
-  layers on the CPU used 6.6–7 GB of graphics memory and 7.2 GB of RAM.
-  Setup lets llama.cpp decide the split, so even this row is an estimate.
-- Dense 7–9B models failed our coding trial. Check every edit. With about
-  4 GB of graphics memory and 10 GB of RAM free beside a large editor,
-  the 9B model is an estimated fit. We have no measurement for that workload.
+All runs used a 16 GB RTX 5070 Ti and a 64k context. Memory use should be close
+on other NVIDIA cards. Speed will not be.
+
+| Model and setting             |   Graphics memory used | RAM used                 | Writing (tokens per second) |
+| ----------------------------- | ---------------------: | ------------------------ | --------------------------: |
+| Qwen3.5 9B, whole card        |                 6.6 GB | 1.5 GB (November)        |                     114–123 |
+| Qwen3.5 9B, FFN on the CPU    | 3.9 GB, 4.2 GB at peak | 4.5 GB                   |                       18–19 |
+| Qwen3.6 35B, 10 layers        |                11.0 GB | 3.7–4.7 GB               |                     110–117 |
+| Qwen3.6 35B, 17 layers        |                 9.1 GB | 6.0 GB, one short prompt |                         104 |
+| Qwen3.6 35B, 24 layers        |                 7.0 GB | 7.2 GB (November)        |                       57–64 |
+| Qwen3.6 35B, 36 layers        |      4.0 GB calculated | 9.9–11.5 GB calculated   |                     not run |
+| Qwen4 35B UD-IQ2_S, 10 layers |                11.7 GB | 3.6–5.6 GB               |                       94–97 |
+| Qwen4 35B UD-IQ2_S, 17 layers |                 9.7 GB | 6.1 GB, one short prompt |                          83 |
+| Qwen4 35B UD-IQ2_S, 36 layers |      4.4 GB calculated | 10.0–11.6 GB calculated  |                     not run |
+
+- For 17 and 24 layers the RAM limit also counts the growth seen while the
+  10-layer run worked: 1 GB for Qwen3.6 and 2 GB for Qwen4.
+- The rows marked November come from an earlier trial with an older llama.cpp.
+- The 9B on both settings and both 35B models at 10 layers passed five of five
+  small Pi tasks. Dense 7–9B models failed our wider coding trial, so check every
+  edit.
+- Not tried yet: any model beside a real Unreal Editor.
+- On Windows, setup checks free RAM and free graphics memory, but not committed
+  memory. Without a mapped file, Windows counts the model’s RAM and graphics
+  memory together there, so a small page file can still stop a start.
+
+### How the model is started
+
+llama.cpp runs with one slot, flash attention, a q8_0 KV cache, at most 512 MB
+of prompt cache and 8 context checkpoints. Models that are partly in RAM load
+without a mapped file (`--load-mode none`), because Windows otherwise pulls the
+whole file into memory for a moment. Measured and calculated settings start with
+exactly the split in the table. For estimates, llama.cpp picks the split with
+`--fit`. On Windows it does not see what other programs hold on the card, so T3
+adds that to the part it must leave free.
+
+### Not available yet
+
 - Pictures are unavailable. Pi sends text only and setup does not fetch or
   load a picture adapter. Supporting pictures needs a verified adapter,
   its own disk and memory allowance and a working end-to-end test.

@@ -53,7 +53,7 @@ enforces a rule, the tool is the authority.
   _Why: each push restarts CI._
 - A test that fails the same way twice is known-failing: its fix goes first, no reruns. _Why: reruns waste CI._
 - A body has the exact line "Fixes #N" (if proven), "Part of #N: done S1" or "No issue: why";
-  [issue-state](../../fork-ci/actions/issue-state/README.md) checks; merging updates issues.
+  [issue-state](../../fork-ci/actions/issue-state/README.md) checks, also `## Machines`; merging updates issues.
   _Why: stale issues mislead._
 - A bug-fix body names **Cause:** (`file:line`) and **Regression test:** (red on the old code);
   [root-cause](../../fork-ci/actions/root-cause/README.md) checks. _Why: a one-case patch leaves the cause._

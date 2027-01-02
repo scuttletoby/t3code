@@ -17,6 +17,16 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as SlotGate from "../slots/SlotGate.ts";
 import { admitSend, leaveLine, reasonHere } from "./agentSlotRoutes.ts";
 
+/**
+ * Where a parent's finished results wait in the gate's line, by its thread: while one is there, a
+ * result is on its way and not lost (supervise/Supervisor.ts).
+ */
+const resultPlace = (threadId: ThreadId) => `continuation:result:${encodeURIComponent(threadId)}:`;
+
+/** Whether a result of `threadId`'s children waits for an agent slot to wake it. */
+export const resultWaitsForSlot = (line: ReadonlyArray<string>, threadId: ThreadId): boolean =>
+  line.some((key) => key.startsWith(resultPlace(threadId)));
+
 type Request = ProviderContinuationRequests.ProviderContinuationRequest;
 interface Requests {
   readonly offer: (request: Request) => Effect.Effect<void>;
@@ -173,7 +183,9 @@ export const layerOver = Layer.effectContext(
         )
           return threads.dispatch(command);
         return Effect.acquireUseRelease(
-          Effect.interruptible(untilSlot(command, { key: `continuation:${command.commandId}` })),
+          Effect.interruptible(
+            untilSlot(command, { key: `${resultPlace(command.threadId)}${command.commandId}` }),
+          ),
           () => threads.dispatch(command),
           (end) => (end === undefined ? Effect.void : end(command.threadId)),
         );

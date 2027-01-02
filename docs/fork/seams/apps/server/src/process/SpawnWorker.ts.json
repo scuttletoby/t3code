@@ -1,0 +1,7 @@
+{
+  "why": "On Windows a program started by bare name is looked up on PATH first, so one planted in the project folder never runs (#3229).",
+  "added": [
+    "import { windowsSpawnProgram } from \"@t3tools/shared/shell\";",
+    "if (this.platform === \"win32\") command = windowsSpawnProgram(command, options);"
+  ]
+}

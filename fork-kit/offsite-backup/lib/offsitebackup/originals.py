@@ -32,6 +32,19 @@ def require(ok):
         raise ValueError("invalid archive")
 
 
+class Refused(ValueError):
+    """An import that changed nothing. Carries counts only, never an ID or a path."""
+
+    def __init__(self, **counts):
+        super().__init__()
+        self.counts = {k: v for k, v in counts.items() if v}
+
+
+def item_name(identity):
+    # Provider, origin, owner, account and native ID, without the kind of file.
+    return (*identity[:4], identity[5])
+
+
 def initialize(folder):
     # Explicit initialization. Losing a mount or key must never start another history.
     private_path(folder)
@@ -62,6 +75,8 @@ class Inventory:
         self.expected = set()
         self.registered = set()
         self.provider_scopes = set()
+        self.unread = set()
+        self.note = None
 
     def digest(self, data):
         return hmac.digest(self.key, data, "sha256").hex()
@@ -89,6 +104,9 @@ class Inventory:
         self.state = json.loads(state) if state is not None else {}
         self.accepted = {
             tuple(k): v for k, v in self.state.get("acceptedPromptGaps", [])
+        }
+        self.accepted_losses = {
+            tuple(k): v for k, v in self.state.get("acceptedLosses", [])
         }
         require(bool(self.captured) == any(k[0] != "registry" for k in self.latest))
         registry = self.latest.get(("registry", "", "", "", "sources", ""))
@@ -201,6 +219,7 @@ class Inventory:
         for identity in self.failed:
             self.verified.pop(identity, None)
             self.retries.setdefault(identity, 0)
+        self.review_losses()
         finished = time.time()
         if finished < self.started:
             self.verified.clear()
@@ -212,8 +231,53 @@ class Inventory:
         )
         self.save_state()
 
+    def review_losses(self):
+        stored = {item_name(k) for k in self.latest}
+        # A session that comes back ends its decision. Losing it again is a new loss.
+        for name in (stored | {item_name(k) for k in self.present}) & self.accepted_losses.keys():
+            del self.accepted_losses[name]
+        # First seen by check, gone before any capture. Partly archived items do not qualify.
+        vanished = {
+            k
+            for k in self.retries.keys() - self.present - self.latest.keys()
+            if k[:4] in self.provider_scopes
+        }
+        for counter, names in (
+            ("missingNative", self.absent_native),
+            ("missingHistory", self.absent_history),
+            ("unverified", [item_name(k) for k in vanished & self.failed]),
+        ):
+            self.counts[ACCEPTED[counter]] = sum(n in self.accepted_losses for n in names)
+        # Only a complete read of the provider's folder can prove that an item is gone.
+        lost = self.absent_native | self.absent_history | {item_name(k) for k in vanished}
+        readable = self.provider_scopes - self.unread
+        present = {item_name(k) for k in self.present}
+        self.state.update(
+            losses=sorted(n for n in lost - stored - present if n[:4] in readable),
+            acceptedLosses=list(self.accepted_losses.items()),
+        )
+
     def accept_gaps(self, request):
-        require(self.captured and request["items"])
+        require(self.captured and (request.get("items") or request.get("sessions")))
+        if request.get("sessions"):
+            self.accept_losses(request["sessions"])
+        if request.get("items"):
+            self.accept_prompts(request)
+        self.save_state()
+
+    def accept_losses(self, entries):
+        lost = {tuple(name) for name in self.state.get("losses", [])}
+        for entry in entries:
+            name = tuple(entry[k] for k in ("provider", "origin", "owner", "account", "id"))
+            reason = entry["reason"]
+            require(isinstance(reason, str) and reason.strip())
+            require(name in lost)
+            decision = {"reason": reason}
+            require(self.accepted_losses.setdefault(name, decision) == decision)
+        self.state["acceptedLosses"] = list(self.accepted_losses.items())
+        self.counts["acceptedLosses"] = len(self.accepted_losses)
+
+    def accept_prompts(self, request):
         scope = ("t3", request["origin"], request["owner"], request["account"])
         messages_with_events = {
             self.read_row(item)[1]["id"]
@@ -236,8 +300,41 @@ class Inventory:
             decision = {"digest": prompt["digest"], "reason": reason}
             require(self.accepted.setdefault(name, decision) == decision)
         self.state["acceptedPromptGaps"] = list(self.accepted.items())
-        self.save_state()
         self.counts["acceptedPromptGaps"] = len(self.accepted)
+
+    def import_copy(self, request):
+        # Another copy, not the original. The sealed note keeps the two apart.
+        note, ids = request["note"], request["ids"]
+        require(isinstance(note, str) and note.strip())
+        require(isinstance(ids, list) and ids and all(isinstance(i, str) for i in ids))
+        scope = tuple(request[k] for k in ("provider", "origin", "owner", "account"))
+        # Only a scan may start a history. Its time decides whether the archive is stale.
+        if not self.captured:
+            raise Refused(neverCaptured=1)
+        listed = {(*scope, i) for i in ids}
+        stored = {item_name(k) for k in self.latest if k[0] != "registry"}
+        self.begin_scan(request)
+        self.note = note
+        sources.collect_copy(scope, request["root"], self)
+        found = {item_name(k) for k in self.observed}
+        unread = ("conflicts", "duplicates", "locked", "skipped", "torn", "unresolved", "unverified")
+        refused = Counter({k: self.counts[k] for k in unread})
+        refused.update(
+            alreadyArchived=len(listed & stored),
+            notFound=len(listed - found),
+            notListed=len(found - listed),
+            unverified=len(self.failed | self.busy | self.retries.keys() & self.observed.keys()),
+        )
+        if any(refused.values()):
+            raise Refused(**refused)
+        # These items are no longer lost, accepted as lost, or waiting for another read.
+        for key, name in (("losses", tuple), ("acceptedLosses", lambda e: tuple(e[0]))):
+            self.state[key] = [e for e in self.state.get(key, []) if name(e) not in found]
+        self.state["retries"] = [
+            e for e in self.state.get("retries", []) if item_name(e[0]) not in found
+        ]
+        self.counts["imported"] = len(found)
+        self.save_state()
 
     def save_state(self):
         state = encode(self.state)
@@ -309,6 +406,8 @@ class Inventory:
             "digest": digest.hexdigest(),
             "blocks": blocks,
         }
+        if self.note:
+            item["source"] = self.note
         duplicate = identity in self.observed
         if duplicate:
             self.verified.pop(identity, None)
@@ -356,12 +455,20 @@ class Inventory:
             k
             for k in absent
             if len(k) == 6
-            and k[:4] in self.provider_scopes
-            and k[4] in ("session", "sidecar")
+            and (
+                # An imported copy has no provider folder of its own to come back to.
+                "source" in self.latest[k]
+                or (k[:4] in self.provider_scopes and k[4] in ("session", "sidecar"))
+            )
             and k not in self.retries
             and k not in self.failed
         }
-        covered = self.native | {k[:4] + k[5:] for k in archived if k[4] == "session"}
+        # A Codex sidecar is a second rollout file, which agent history lists by its own name.
+        covered = self.native | {
+            k[:4] + k[5:]
+            for k in archived | self.observed.keys()
+            if k[4] == "session" or (k[0] == "codex" and k[4] == "sidecar")
+        }
         self.counts.update(
             archivedOnly=len(archived),
             sourceItems=sum(k[0] != "registry" for k in self.observed),
@@ -373,6 +480,10 @@ class Inventory:
             missingNative=len(self.bound - covered),
             missingHistory=len(self.expected - covered),
         )
+        self.absent_native = self.bound - covered
+        self.absent_history = self.expected - covered
+        # Unreadable and busy files still exist.
+        self.present = self.observed.keys() | self.busy | self.failed
         # Include the ordered chunk references, scope, lengths and restore paths.
         for name, item in self.observed.items():
             if self.latest.get(name) != item and self.write:
@@ -399,6 +510,12 @@ FAILURES = (
     "unknownVersion",
     "torn",
 )
+# These counters keep the raw total. Losses accepted by name are subtracted from it.
+ACCEPTED = {
+    "missingNative": "acceptedMissingNative",
+    "missingHistory": "acceptedMissingHistory",
+    "unverified": "acceptedUnverified",
+}
 
 
 def private_path(folder):
@@ -431,11 +548,11 @@ def run(action, folder, config=None, output=None, *, seen=None, retry=False):
     validate_store(folder)
     key = (folder / "inventory.key").read_bytes()
     require(len(key) == 32)
-    write = action == "capture"
+    write = action in ("capture", "import")
     if write and shutil.disk_usage(folder).free < config.get("reserveBytes", 8 * 2**30):
         raise OSError("space")
     scan = action in ("capture", "check")
-    modify = scan or action == "accept-gaps"
+    modify = scan or action in ("accept-gaps", "import")
     mode = "rw" if modify else "ro"
     uri = (folder / "originals.sqlite").absolute().as_uri() + "?mode=" + mode
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
@@ -446,6 +563,8 @@ def run(action, folder, config=None, output=None, *, seen=None, retry=False):
         after = db.execute("SELECT coalesce(max(n),0) FROM revisions").fetchone()[0] if retry else None
         if action == "accept-gaps":
             archive.accept_gaps(config)
+        if action == "import":
+            archive.import_copy(config)
         if scan:
             archive.begin_scan(config)
             sources.scan(config, archive)
@@ -468,8 +587,10 @@ def run(action, folder, config=None, output=None, *, seen=None, retry=False):
     return counts
 
 
-def incomplete(counts):
-    return any(counts.get(k) for k in FAILURES)
+def incomplete(counts, ignore=()):
+    return any(
+        counts.get(k, 0) > counts.get(ACCEPTED.get(k), 0) for k in FAILURES if k not in ignore
+    )
 
 
 def coverage_gap(receipt):
@@ -481,9 +602,7 @@ def coverage_gap(receipt):
             return True
         if check.get("busy", 0) != check.get("laterBusy", 0):
             return True
-    return any(capture.get(k) for k in FAILURES if k != "busy") or any(
-        check.get(k) for k in FAILURES if k not in ("busy", "pending")
-    )
+    return incomplete(capture, ("busy",)) or incomplete(check, ("busy", "pending"))
 
 
 def receipt_status(receipt, max_age):
@@ -594,6 +713,7 @@ def main():
         choices=(
             "init",
             "accept-gaps",
+            "import",
             "capture",
             "check",
             "verify",
@@ -612,7 +732,7 @@ def main():
         config = (
             json.loads(args.argument.read_bytes())
             if args.action
-            in ("accept-gaps", "capture", "check", "due", "after-drain", "status")
+            in ("accept-gaps", "import", "capture", "check", "due", "after-drain", "status")
             else None
         )
         if args.action in ("due", "after-drain", "status"):
@@ -624,6 +744,9 @@ def main():
         counts = run(args.action, args.target, config, output)
         print(json.dumps(dict(counts), sort_keys=True))
         return int(incomplete(counts))
+    except Refused as exc:
+        print(json.dumps({"failed": 1, "error": "Refused", **exc.counts}, sort_keys=True))
+        return 2
     except Exception as exc:  # noqa: BLE001 - all input failures must be redacted
         # Never pass SQLite errors, source paths, config, or malformed prompt fragments to the journal.
         print(json.dumps({"failed": 1, "error": type(exc).__name__}))

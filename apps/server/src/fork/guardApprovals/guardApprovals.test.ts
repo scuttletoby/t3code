@@ -9,6 +9,7 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, it } from "@effect/vitest";
+import { ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
@@ -16,6 +17,7 @@ import * as Layer from "effect/Layer";
 import type * as Path from "effect/Path";
 
 import * as ServerConfig from "../../config.ts";
+import * as McpToolAccessTestkit from "../../mcp/McpToolAccess.testkit.ts";
 import {
   cleanGuardRequests,
   consumeGuardOverride,
@@ -26,7 +28,11 @@ import {
   type GuardThread,
   listGuardApprovals,
   sweepGuardApprovals,
+  withdrawGuardRequest,
 } from "./guardApprovals.ts";
+import { cleanSteps, recordStep } from "../needsYou/needsYouSteps.ts";
+import { makeNeedsYouStore } from "../needsYou/needsYouStore.ts";
+import { requesterOf, stoppedToWait } from "./guardRequester.ts";
 import {
   approvalSha,
   DECISION_VALID_MS,
@@ -764,6 +770,251 @@ it.effect("requests are removed once decided or expired; cleaning again changes 
       assert.deepStrictEqual(files(), [`${open}.json`, `${command}.json`]);
       yield* cleanGuardRequests(store, NOW + DECISION_VALID_MS, overrides);
       assert.deepStrictEqual(files(), []);
+    }),
+  ),
+);
+
+/** A helper whose task ended, unless a case says otherwise; what it did after the refusal. */
+const helper = (fields: {
+  readonly archived?: boolean;
+  readonly top?: boolean;
+  readonly status?: string;
+  readonly waits?: number;
+  readonly after?: ReadonlyArray<string>;
+  readonly lastWords?: string;
+  readonly broken?: boolean;
+  readonly run?: string;
+  readonly freshSession?: boolean;
+}) => {
+  const { threads, waits } = helperWorld(fields);
+  return requesterOf(threads as never, waits as never);
+};
+
+const helperWorld = (fields: Parameters<typeof helper>[0]) => {
+  const id = ThreadId.make("helper");
+  const shell = {
+    ...McpToolAccessTestkit.liveThreadShell(id),
+    status: "completed",
+    archivedAt: fields.archived ? DateTime.makeUnsafe(NOW) : null,
+    lineage: fields.top
+      ? { parentThreadId: null, rootThreadId: id, relationshipToParent: null }
+      : { parentThreadId: "root", rootThreadId: "root", relationshipToParent: "subagent" },
+  };
+  const item = (type: string, ordinal: number, at: number, text = "") => ({
+    type,
+    ordinal,
+    startedAt: DateTime.makeUnsafe(at),
+    text,
+    toolName: "mcp__t3-code__needs_you_step",
+  });
+  const threads = {
+    getThreadShell: () => (fields.broken ? Effect.die("no database") : Effect.succeed(shell)),
+    getThreadRecords: (threadId: string) =>
+      fields.broken
+        ? Effect.die("no database")
+        : Effect.succeed({
+            runs: [
+              {
+                id: "run:1",
+                ordinal: 1,
+                status: fields.run ?? "completed",
+                startedAt: DateTime.makeUnsafe(NOW - 3000),
+                requestedAt: DateTime.makeUnsafe(NOW - (fields.freshSession ? 500 : 3000)),
+                ...(fields.freshSession ? { freshContext: true } : {}),
+              },
+            ],
+            subagents:
+              threadId === "root"
+                ? [{ origin: "app_owned", childThreadId: id, status: fields.status ?? "completed" }]
+                : [],
+            turnItems: [
+              item("reasoning", 1, NOW - 3000),
+              // The refused call and one of the same batch, started a moment after the refusal.
+              item("command_execution", 2, NOW - 1001),
+              item("command_execution", 3, NOW - 999),
+              ...(fields.after ?? []).map((type, at) => item(type, 4 + at, NOW - 900 + at)),
+              item("assistant_message", 90, NOW - 10, fields.lastWords ?? "Finished."),
+            ],
+          }),
+  };
+  const waits = {
+    list: () =>
+      Effect.succeed({
+        enabled: true,
+        checks: [],
+        waits: Array.from({ length: fields.waits ?? 0 }),
+      }),
+  };
+  return { threads, waits };
+};
+
+it.effect("a card leaves when nobody waits for it, and stays while that is not proven", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      const id = "abcdefabcdefabcd";
+      const worked = ["reasoning", "command_execution"];
+      const cases: ReadonlyArray<[string, Parameters<typeof helper>[0], boolean]> = [
+        ["its task ended and it worked on without the command", { after: worked }, false],
+        ["a cancelled task too", { status: "cancelled", after: worked }, false],
+        ["its thread is archived", { archived: true, status: "running" }, false],
+        ["it ended at the refusal: it waits for the wake", {}, true],
+        ["its last words name the request", { after: worked, lastWords: `NEED: ${id}` }, true],
+        ["its task still runs", { status: "running", after: worked }, true],
+        ["it has a wait open", { waits: 1, after: worked }, true],
+        ["a top thread between two turns", { top: true, after: worked }, true],
+        ["its thread cannot be read", { broken: true }, true],
+      ];
+      for (const kind of ["command", "override"] as const) {
+        for (const [name, fields, stays] of cases) {
+          const payload = JSON.stringify({ tool: "Agent", input: { prompt: "work" } });
+          writeRequest(
+            store.dir!,
+            `${id}.json`,
+            request(
+              id,
+              "helper",
+              kind === "command"
+                ? {}
+                : {
+                    kind,
+                    guard: "usage-guard",
+                    toolName: "Agent",
+                    title: "x",
+                    command: payload,
+                    commandSha256: overrideSha(payload),
+                  },
+            ),
+          );
+          const requester = helper(fields);
+          for (let again = 0; again < 2; again++) {
+            yield* cleanGuardRequests(store, NOW, undefined, requester);
+            assert.strictEqual(
+              (yield* store.request(id)).type,
+              stays ? "read" : "none",
+              `${kind}: ${name}`,
+            );
+          }
+        }
+      }
+    }),
+  ),
+);
+
+it.effect("a step closes when its own blocked work is over, and a sign-in others need stays", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const steps = yield* makeNeedsYouStore;
+      const worked = ["reasoning", "command_execution"];
+      const waited = ["reasoning", "dynamic_tool"];
+      type Case = readonly [string, Parameters<typeof helper>[0], boolean, ("more" | "old")?];
+      const cases: ReadonlyArray<Case> = [
+        ["delivered without it", { after: worked }, false],
+        ["cancelled", { status: "cancelled" }, false],
+        ["it only ended its turn to wait", {}, true],
+        ["it only looked at its card", { after: waited }, true],
+        ["its last words name the step", { after: worked, lastWords: "Sign  in first" }, true],
+        ["its run failed", { after: worked, run: "failed" }, true],
+        ["it went on in a fresh session", { after: worked, freshSession: true }, true],
+        ["it was compacted", { after: ["compaction", ...worked] }, true],
+        ["its thread cannot be read", { broken: true }, true],
+        ["other work needs it too", { after: worked }, true, "more"],
+        ["other work needs it too, cancelled", { status: "cancelled" }, true, "more"],
+        ["a card from before the update", { after: worked }, true, "old"],
+      ];
+      for (const [at, [name, fields, stays, kind]] of cases.entries()) {
+        const id = `step_${at}`;
+        yield* steps.update((records) => {
+          const result = recordStep(records, {
+            threadId: "helper",
+            step: "Sign in",
+            why: "",
+            ask: { blocks: kind === "more" ? "more" : "this_task", until: "signed in" },
+            now: NOW - 1000,
+            newId: id,
+          });
+          assert.strictEqual(result.type, "recorded", name);
+          if (result.type !== "recorded") return { records: null, answer: null };
+          const { blocks: _blocks, until: _until, ...old } = result.record;
+          return {
+            records: [...records, kind === "old" ? old : result.record],
+            answer: null,
+          };
+        });
+        // Twice: what the first look kept or closed, a later one and a restart leave so.
+        for (let again = 0; again < 2; again++) {
+          yield* cleanSteps(steps, NOW, helper(fields));
+          const loaded = yield* steps.read;
+          const state = loaded.ok ? loaded.records.find((each) => each.id === id)?.state : null;
+          assert.strictEqual(state, stays ? "open" : "withdrawn", name);
+        }
+        yield* steps.update(() => ({ records: [], answer: null }));
+      }
+    }),
+  ),
+);
+
+it.effect("a request an older guard kit filed by itself shows only once its thread waits", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      const id = "a".repeat(16);
+      writeRequest(store.dir!, `${id}.json`, request(id, "helper"));
+      const listedFor = (fields: Parameters<typeof helper>[0]) =>
+        listGuardApprovals(
+          store,
+          { ...fakeWorld({}), stoppedToWait: stoppedToWait(helperWorld(fields).threads as never) },
+          NOW,
+        ).pipe(Effect.map((list) => (list.state === "read" ? list.approvals.length : -1)));
+      assert.strictEqual(yield* listedFor({ run: "running" }), 0);
+      assert.strictEqual(yield* listedFor({ after: ["reasoning", "command_execution"] }), 0);
+      assert.strictEqual(yield* listedFor({}), 1);
+      assert.strictEqual(yield* listedFor({ broken: true }), 1);
+    }),
+  ),
+);
+
+it.effect("a tap and a take-back have one result, and a take-back never lets a command run", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      const world = fakeWorld(TREE);
+      const mine = (threadId: string | null) => Effect.succeed(threadId === "child");
+      const take = (id: string) => withdrawGuardRequest(store, id, mine, NOW);
+      const [first, second, both, other] = ["a", "b", "c", "d"].map((each) => each.repeat(16));
+      for (const id of [first!, second!, both!])
+        writeRequest(store.dir!, `${id}.json`, request(id, "child"));
+      writeRequest(store.dir!, `${other}.json`, request(other!, "grandchild"));
+
+      assert.strictEqual(yield* take(first!), "withdrawn");
+      assert.strictEqual(yield* take(first!), "unknown");
+      assert.deepStrictEqual(yield* decideGuardApproval(store, world, tap(first!), NOW), {
+        state: "unknown",
+      });
+      assert.strictEqual((yield* store.decision(first!)).type, "none");
+      assert.deepStrictEqual(world.sent, []);
+
+      yield* decideGuardApproval(store, world, tap(second!), NOW);
+      assert.strictEqual(yield* take(second!), "approved");
+      assert.strictEqual((yield* store.decision(second!)).type, "read");
+
+      const [answer, taken] = yield* Effect.all(
+        [decideGuardApproval(store, world, tap(both!, "decline"), NOW), take(both!)],
+        { concurrency: 2 },
+      );
+      assert.deepStrictEqual(
+        [answer.state, taken],
+        answer.state === "decided" ? ["decided", "declined"] : ["unknown", "withdrawn"],
+      );
+
+      // Another thread's card, and one with a decision file this server did not write, stay.
+      assert.strictEqual(yield* take(other!), "unknown");
+      writeIn(store.dir!, "decisions", `${other}.json`, { id: other });
+      assert.strictEqual(
+        yield* withdrawGuardRequest(store, other!, () => Effect.succeed(true), NOW),
+        "unreadable",
+      );
+      assert.strictEqual((yield* store.request(other!)).type, "read");
     }),
   ),
 );

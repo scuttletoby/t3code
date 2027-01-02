@@ -64,6 +64,10 @@
       "value": true,
       "locked": true
     },
+    "checkoutCleanupCommand": {
+      "value": [],
+      "locked": true
+    },
     "childPullRequestWatch": {
       "value": false,
       "locked": true
@@ -112,6 +116,10 @@
     },
     "limitResumeChildMaxAge": {
       "value": 86400000,
+      "locked": true
+    },
+    "limitResumesPerAccount": {
+      "value": 3,
       "locked": true
     },
     "mcpCarriedProfiles": {

@@ -82,6 +82,8 @@ if ($Action -eq 'Monitor') {
         $since = $now
         $resume = $now
     }
+    # Green keeps no state. The PC can be off between a retry receipt and the next monitor run.
+    if ($Notify -and !$previous) { $resume = $now }
     $limit = switch ($condition) {
         'Running' { 7200 }
         'Deferred' { 86400 }

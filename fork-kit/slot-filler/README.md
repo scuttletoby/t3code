@@ -9,8 +9,8 @@ check failed gets one fix-red writer ([Red PRs](#red-prs)). With a focus it star
 and one area's work is one unit: one pull request for its issues, one lens run for its ready lens items ([Focus and
 areas](#focus-and-areas)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
-Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or copy the matching
-[`common/`](../common/) directory alongside `bin/` so the filler and its hosted job counter stay in sync.
+Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or [install](#install) it: the
+installed copy has the matching [`common/`](../common/) beside it.
 Run its tests with `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
 ## How it starts a task
@@ -414,8 +414,9 @@ only find out later:
 Before queueing, `add` checks the brief as each listed machine would receive it, including its preamble and any
 lens format. With no `machines` list it checks every machine that takes the item's kind. If any machine would
 refuse the brief, `add` names the machine and the reason, including any file only this machine can read. Put the
-file's contents in the brief or narrow `machines`. To queue it anyway, use `--allow-brief-refusal`. The receipt
-includes a warning (`warning` with `--json`) and the timer still checks each start. Both `status` and
+file's contents in the brief or narrow `machines`. To queue it for the machines that take it, use
+`--allow-brief-refusal`. The receipt then names the refusing machines in a warning (`warning` with `--json`), and the
+timer checks each start and skips them. An item that no other machine can run is refused with that option too. Both `status` and
 `status --parent` check queued briefs again, so an edit can clear the warning without requeueing.
 
 It writes the item as given (not with the defaults filled in) to `<queueDir>/<id>.json`, or the backlog folder with
@@ -1414,7 +1415,8 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **Usage & pacing:** Claude, Codex, and Antigravity readings fail closed on missing, stale, future-dated,
   corrupt, all-expired, or `probeFailed` data (preserving Codex's explicit `unsupported` cooldown fallback).
   Antigravity reads T3's usage cache (`<cacheDir>/<meter>.json`) and/or history
-  (`<usageReadingsDir>/<meter>.jsonl`) and requires fresh matching bucket evidence for the requested model
+  (`<usageReadingsDir>/<meter>~.jsonl`, each capital as `~` plus its lowercase letter; also the
+  `<meter>.jsonl` of older T3 versions, newest reading wins) and requires fresh matching bucket evidence for the requested model
   (`gemini-*`, `gemini-argon-*`, `gemini-carbon-*`, or `3p-*`). Pace math matches T3's `UsagePacer` (no window
   duration inference, `burnFirstWindows: []` applies even pace to all windows). Repeat runs stay quiet while held
   even when usage or pace percentages tick under the same hold reason.
@@ -1862,11 +1864,32 @@ starts while they work.
 
 ## Install
 
+```sh
+fork-kit/slot-filler/bin/slot-filler-user-install [--config FILE]   # install, or update to this checkout
+fork-kit/slot-filler/bin/slot-filler-user-install --uninstall       # settings, queue, state and jobs stay
+```
+
+Or list `{ "dir": "slot-filler" }` in
+[fork-align's `userKits`](../gardener/README.md#fork-align-every-repository-and-machine-on-the-latest-release) so it
+follows each release. Linux and macOS, as the user whose T3 and queue it uses. Windows is refused: a Windows PC gets
+its work from a linked Linux or macOS machine.
+
+- **The copy:** both tools and the `common/` they import, in `~/.local/share/fork-kit/slot-filler`, switched as one
+  folder. The commands `~/.local/lib/slot-filler/slot-filler` and `.../catch-up-rebase` become links to it, so units and
+  other kits keep their paths. Their first line names the Python that ran the installer; run them as commands on
+  macOS, where `/usr/bin/python3` is too old for them. A copy an older installer left at those paths is replaced; its `~/.local/lib/common`
+  is no longer used.
+- **Your settings stay:** no install writes the config, also not to add a new key; a key that is missing has its
+  default ([Config](#config)). The new copy first reads the config: a key it does not know is ignored, and with a
+  value it refuses (or with no config) nothing is installed and the old copy keeps running.
+- **Your jobs stay:** the installer starts, stops and changes no unit.
+- **Run again or stopped half-way:** the same result; each command is the old or the new copy, and both are whole.
+
 Install this filler before a config without `maxAgents`: an older filler reads a missing `maxAgents` as 0 and
 starts nothing. A linked machine without `maxAgents` also waits until this machine's T3 has the memory route.
 
 The units belong to the machine's private config: a user service running
-`/usr/bin/python3 -I -B <path>/bin/slot-filler run --if-due --config <config>` (`Type=oneshot`), a path unit that starts it
+`%h/.local/lib/slot-filler/slot-filler run --if-due --config <config>` (`Type=oneshot`), a path unit that starts it
 when the queue or backlog folder changes (`PathChanged=`, so a queued item runs it at once) and when a delegated
 child ends (`PathChanged=<T3 home>/userdata/agent-ended.json`: T3 writes that file beside its
 `server-runtime.json` each time one ends, so the freed slot fills at once), and a timer with

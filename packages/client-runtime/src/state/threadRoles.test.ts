@@ -17,9 +17,6 @@ import {
   NO_THREAD_ROLES,
   type ResolvedThreadRoles,
   resolveThreadRoles,
-  roleCandidates,
-  type RoleListThread,
-  roleSlots,
   threadRole,
 } from "./threadRoles.ts";
 
@@ -192,7 +189,7 @@ describe("resolveThreadRoles", () => {
     );
     expect(resolved.assistant).toBe(assistant.id);
     expect([...resolved.orchestrators]).toEqual([[game, orchestrator.id]]);
-    // A sub-orchestrator only under a live orchestrator of its own project, never one itself.
+    // A sub-orchestrator only under a live orchestrator of any project, never one itself.
     const subs = resolveThreadRoles(
       roles(
         "assistant",
@@ -207,8 +204,11 @@ describe("resolveThreadRoles", () => {
       ),
       index(orchestrator, assistant, subOrchestrator, row("site-sub", site), row("orch-2", game)),
     );
-    expect([...(subs.subOrchestrators ?? [])]).toEqual([[subOrchestrator.id, orchestrator.id]]);
-    // A gardener the same way, one per orchestrator (the first by id), and never a sub-orchestrator.
+    expect([...(subs.subOrchestrators ?? [])]).toEqual([
+      [subOrchestrator.id, orchestrator.id],
+      ["site-sub", orchestrator.id],
+    ]);
+    // A gardener only in its orchestrator's project, one per orchestrator (the first by id), and never a sub-orchestrator.
     const gardeners = resolveThreadRoles(
       roles(
         null,
@@ -482,7 +482,7 @@ it("isWaitingOnPerson follows the sidebar's approval, input and guest pills", ()
 describe("createThreadRolesAtom", () => {
   type Settings = {
     readonly threadRoles?: ThreadRoles;
-    readonly assistant?: { readonly enabled?: boolean };
+    readonly assistant?: { readonly enabled?: boolean; readonly home?: string | null };
   } | null;
 
   const catalog = (entries: ReadonlyArray<[EnvironmentId, boolean]>): EnvironmentCatalogState => ({
@@ -546,6 +546,7 @@ describe("createThreadRolesAtom", () => {
   it("reads no threads while no server names a role", () => {
     const { registry, rolesAtom, settingsAtoms, threadReads } = setup();
     registry.set(settingsAtoms.get(local)!, { threadRoles: roles(null) });
+    registry.set(settingsAtoms.get(linked)!, {});
     registry.get(rolesAtom);
     expect(threadReads()).toBe(0);
     registry.dispose();
@@ -644,41 +645,43 @@ describe("createThreadRolesAtom", () => {
     expect(registry.get(rolesAtom).get(local)?.assistant).toBe(assistant.id);
     registry.dispose();
   });
+
+  it("reads the keeper's new thread as the assistant before the server has named it", () => {
+    const { registry, rolesAtom, settingsAtoms, threadAtoms } = setup();
+    const made = row("t3-assistant", site);
+    const second = row("t3-assistant-2", site);
+    const shown = (
+      threads: ReadonlyArray<Row>,
+      assistantSettings: NonNullable<NonNullable<Settings>["assistant"]> = { enabled: true },
+      pointer: string | null = null,
+    ) => {
+      registry.set(threadAtoms.get(local)!, index(...threads, plain));
+      registry.set(settingsAtoms.get(local)!, {
+        assistant: assistantSettings,
+        threadRoles: roles(pointer, { [game]: "orch" }),
+      });
+      return registry.get(rolesAtom).get(local)?.assistant ?? null;
+    };
+    // The saved thread list can come before the settings.
+    registry.set(threadAtoms.get(local)!, index(made, plain));
+    expect(registry.get(rolesAtom).get(local)?.assistant).toBe(made.id);
+    expect(shown([])).toBeNull();
+    expect(shown([made])).toBe(made.id);
+    // The role arrives: the same thread, so nothing is drawn again.
+    const before = registry.get(rolesAtom);
+    expect(shown([made], { enabled: true }, made.id)).toBe(made.id);
+    expect(registry.get(rolesAtom)).toBe(before);
+    // The first id was used up by a deleted thread; an archived one is the keeper's to bring back.
+    expect(shown([second])).toBe(second.id);
+    const at = "2026-11-20T10:00:00.000Z";
+    expect(shown([{ ...made, archivedAt: at }, second])).toBeNull();
+    // Off, kept elsewhere or another thread named: an ordinary thread, as the keeper leaves it.
+    expect(shown([made], { enabled: false })).toBeNull();
+    expect(shown([made], { enabled: true, home: linked })).toBeNull();
+    expect(shown([made], {})).toBeNull();
+    expect(shown([made, assistant], { enabled: true }, assistant.id)).toBe(assistant.id);
+    registry.dispose();
+  });
 });
 
 // The Settings list's other cases are in threadRoleList.test.ts.
-describe("roleSlots", () => {
-  it("a pointer the list does not offer (scratch, archived or unknown project) is a leftover: Remove only", () => {
-    const roles = {
-      assistant: null,
-      orchestrators: { "project-scratch": "helper", "project-old": "old-lead" },
-    } as unknown as ThreadRoles;
-    const lineage = { parentThreadId: null, relationshipToParent: null, rootThreadId: "t" };
-    const threads = [
-      ["helper", "project-scratch"],
-      ["scratch-two", "project-scratch"],
-      ["old-lead", "project-old"],
-      ["old-two", "project-old"],
-    ].map(
-      ([id, projectId]) =>
-        ({ id, projectId, title: id, lineage, delegatedFrom: null }) as unknown as RoleListThread,
-    );
-    const projects = [
-      { id: "project-game" },
-      { id: "project-old", archivedAt: "2026-11-01T00:00:00.000Z" },
-      { id: "project-scratch", isScratch: true },
-    ];
-    const slots = roleSlots(roles, threads, projects);
-    // A scratch project gets no orchestrator: its pointer trails the offered slots like any leftover.
-    expect(slots.map((slot) => [slot.key, slot.listed])).toEqual([
-      ["assistant", true],
-      ["orchestrator:project-game", true],
-      ["orchestrator:project-scratch", false],
-      ["orchestrator:project-old", false],
-    ]);
-    // A leftover offers no threads to pick, only Remove.
-    expect(
-      slots.filter((slot) => !slot.listed).map((slot) => roleCandidates(slot, threads)),
-    ).toEqual([[], []]);
-  });
-});

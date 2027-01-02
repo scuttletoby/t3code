@@ -1,7 +1,7 @@
 /**
  * Fork: handoff instead of compaction. A long thread moves to a fresh session in the same thread,
  * with a written handoff, so its children, watched PRs and waits keep working. The settings here
- * (person-only); the pure decision lives on the server (fork/handoff). Off by default.
+ * (person-only); the pure decision lives on the server (fork/handoff).
  */
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -9,13 +9,18 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { TrimmedNonEmptyString, TrimmedString } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
+import { subOrchestratorLead } from "./threadRoles.ts";
 
 /**
- * `off`: the fork does nothing; upstream's compaction settings apply as they are. `compact`: the
- * same, so one thread can opt out of its project's `handoff`. `handoff`: hand off instead.
+ * `off`: no early handoff, only one at a turn end just before the context is full.
+ * `handoff`: hand off early too, at the sizes below. `compact`: never, upstream's compaction only.
  */
 export const HandoffMode = Schema.Literals(["off", "compact", "handoff"]);
 export type HandoffMode = typeof HandoffMode.Type;
+
+/** When a thread in `mode` hands off unasked: at the settings' sizes, just before full, or never. */
+export const handoffWhen = (mode: HandoffMode): "early" | "full" | "never" =>
+  mode === "handoff" ? "early" : mode === "off" ? "full" : "never";
 
 /**
  * `none` (the default): parts 1, 3 and 4 only, as before the sources existed. `command`: a program
@@ -213,8 +218,8 @@ export function resolveHandoffSettings(
 
 /**
  * The role a thread holds in `threadRoles`: the assistant (only while `assistantEnabled` is on),
- * its own project's orchestrator, or a sub-orchestrator or gardener marked under that orchestrator
- * (a mark under any other thread is stale and gives none). The caller checks the thread is there
+ * its own project's orchestrator, a sub-orchestrator marked under any project's orchestrator, or a
+ * gardener marked under its own (a mark under any other thread is stale and gives none). The caller checks the thread is there
  * and not archived (the handoff's read does).
  */
 export function holdsThreadRole(
@@ -228,13 +233,18 @@ export function holdsThreadRole(
   assistantEnabled = true,
 ): HandoffThreadRole {
   if (assistantEnabled && roles.assistant === thread.id) return "assistant";
-  if (!Object.hasOwn(roles.orchestrators, thread.projectId)) return null;
-  const orchestrator = roles.orchestrators[thread.projectId];
+  const orchestrator = Object.hasOwn(roles.orchestrators, thread.projectId)
+    ? roles.orchestrators[thread.projectId]
+    : undefined;
   if (orchestrator === thread.id) return "orchestrator";
-  const markedIn = (marks: { readonly [threadId: string]: string } | undefined) =>
-    marks !== undefined && Object.hasOwn(marks, thread.id) && marks[thread.id] === orchestrator;
-  if (markedIn(roles.subOrchestrators)) return "subOrchestrator";
-  return markedIn(roles.gardeners) ? "gardener" : null;
+  if (subOrchestratorLead(roles, thread.id) !== null) return "subOrchestrator";
+  const gardeners = roles.gardeners;
+  return orchestrator !== undefined &&
+    gardeners !== undefined &&
+    Object.hasOwn(gardeners, thread.id) &&
+    gardeners[thread.id] === orchestrator
+    ? "gardener"
+    : null;
 }
 
 /** The web app's handoff routes (fork/handoff/handoffRoutes.ts on the server). */

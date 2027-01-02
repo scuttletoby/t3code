@@ -1,0 +1,5 @@
+- Change: The pre-commit hook lints staged files without type information, and `vp run check:changed` runs as one queued `heavy` job where the heavy kit works.
+- Why: Type-aware lint took 1 to 6 GB inside an agent's session, where nothing reserved it; CI's Lint job runs the same rules on every pull request.
+- Setting: none
+- Default: always; without heavy (Windows, Mac, most computers) `check:changed` runs as before
+- PR: [#2840](https://github.com/scuttletoby/t3code/issues/2840)

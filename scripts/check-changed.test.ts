@@ -149,6 +149,7 @@ function launcherFixture() {
   for (const file of [
     "scripts/check-changed.ts",
     "scripts/check-changed-command.ts",
+    "scripts/fork-heavy-run.ts",
     ".github/scripts/ci-changes.cjs",
     ".github/scripts/fork-owned-paths.cjs",
   ]) {

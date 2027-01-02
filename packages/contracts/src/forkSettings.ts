@@ -9,7 +9,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
-import { TrimmedString } from "./baseSchemas.ts";
+import { NonNegativeInt, TrimmedString } from "./baseSchemas.ts";
 import {
   DEFAULT_HANDOFF_SETTINGS,
   HandoffSettingsFromSettingsFile,
@@ -80,6 +80,10 @@ import { ThreadRolesFromSettingsFile, ThreadRolesPatch } from "./threadRoles.ts"
 import { AssistantSettingsFromSettingsFile, AssistantSettingsPatch } from "./assistant.ts";
 import { ArmedSweepSettingsFromSettingsFile, ArmedSweepSettingsPatch } from "./forkArmedSweep.ts";
 import {
+  CheckoutCleanupCommand,
+  CheckoutCleanupCommandFromSettingsFile,
+} from "./forkCheckoutCleanup.ts";
+import {
   DEFAULT_ORCHESTRATOR_STATE_SETTINGS,
   OrchestratorStateSettingsFromSettingsFile,
   OrchestratorStateSettingsPatch,
@@ -122,6 +126,7 @@ import {
 export * from "./assistant.ts";
 export * from "./forkAccountThreadRules.ts";
 export * from "./forkArmedSweep.ts";
+export * from "./forkCheckoutCleanup.ts";
 export * from "./forkEnvironmentFileLinks.ts";
 export * from "./forkFeatures.ts";
 export * from "./forkFleetUsage.ts";
@@ -156,6 +161,7 @@ export * from "./usagePacing.ts";
 /** How often usage limits refresh while no client watches; 0 turns it off. */
 const DEFAULT_HEADLESS_USAGE_REFRESH_INTERVAL = Duration.minutes(10);
 const DEFAULT_LIMIT_RESUME_CHILD_MAX_AGE = Duration.hours(24);
+const DEFAULT_LIMIT_RESUMES_PER_ACCOUNT = 3;
 
 /** `roleQuestionsWait` read leniently: anything but `false` waits (upstream's behaviour). */
 const RoleQuestionsWaitFromSettingsFile = Schema.Unknown.pipe(
@@ -268,6 +274,10 @@ export const ForkServerSettingsFields = {
   ),
   /** A pull request a delegated child links is watched for its parent (issue 851); on for fresh installs. */
   childPullRequestWatch: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** Told which threads and pull requests ended, to remove their checkouts. Empty: off. */
+  checkoutCleanupCommand: CheckoutCleanupCommandFromSettingsFile.pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
   /** Commands whose output state_now and the handoff add under their names (issue 851); none. A bad value reads as none. */
   orchestratorState: OrchestratorStateSettingsFromSettingsFile.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_ORCHESTRATOR_STATE_SETTINGS)),
@@ -279,6 +289,10 @@ export const ForkServerSettingsFields = {
     Schema.withDecodingDefault(
       Effect.succeed(Duration.toMillis(DEFAULT_LIMIT_RESUME_CHILD_MAX_AGE)),
     ),
+  ),
+  /** Threads stopped on a usage limit resume only while fewer agents than this are live on their account (issue 3169); 0 resumes all at once. */
+  limitResumesPerAccount: NonNegativeInt.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_LIMIT_RESUMES_PER_ACCOUNT)),
   ),
   /** Lanes under a project's orchestrator (issue 1156); off. A bad value reads as off, a bad lane drops alone. */
   lanes: LanesSettingsFromSettingsFile,
@@ -370,10 +384,12 @@ export const ForkServerSettingsPatchFields = {
   stopFinishedChildren: Schema.optionalKey(StopFinishedChildrenSettingsPatch),
   autoUnlinkFinishedPullRequests: Schema.optionalKey(Schema.Boolean),
   childPullRequestWatch: Schema.optionalKey(Schema.Boolean),
+  checkoutCleanupCommand: Schema.optionalKey(CheckoutCleanupCommand),
   /** Strict: a save refuses a bad source, a name listed twice or an unknown field. */
   orchestratorState: Schema.optionalKey(OrchestratorStateSettingsPatch),
   limitReportOnce: Schema.optionalKey(Schema.Boolean),
   limitResumeChildMaxAge: Schema.optionalKey(Schema.DurationFromMillis),
+  limitResumesPerAccount: Schema.optionalKey(NonNegativeInt),
   /** Strict: a save refuses a bad lane name or definition; `null` removes one lane. */
   lanes: Schema.optionalKey(LanesSettingsPatch),
   /** Strict: a save refuses a bad value, an unknown field or an interval below 60 seconds. */
@@ -467,10 +483,12 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   stopFinishedChildren: "merge-fields",
   autoUnlinkFinishedPullRequests: "replace",
   childPullRequestWatch: "replace",
+  checkoutCleanupCommand: "replace",
   // One list: a save replaces it whole, so the strict check sees the value that is saved.
   orchestratorState: "replace",
   limitReportOnce: "replace",
   limitResumeChildMaxAge: "replace",
+  limitResumesPerAccount: "replace",
   // One lane per entry, so two saves for different lanes keep both.
   lanes: { fields: { enabled: "replace", definitions: { replaceEntries: {} } } },
   armedSweep: "merge-fields",

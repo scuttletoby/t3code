@@ -17,11 +17,15 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import { TestClock } from "effect/testing";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { approvalSha } from "./guardApprovals/guardApprovalsStore.ts";
+import { makeNeedsYouStore } from "./needsYou/needsYouStore.ts";
+import { recordStep } from "./needsYou/needsYouSteps.ts";
 import {
   LIMIT_REPORTS_FILE,
   type LimitNoteInput,
@@ -337,6 +341,83 @@ describe("limitReportDelivery withLimitNote", () => {
       assert.equal(yield* resultOf(stopOf(world, "a")), message);
       assert.equal(yield* resultOf(stopOf(world, "b")), message);
     }).pipe(Effect.provide(layerOf(world)));
+  });
+});
+
+describe("the cards a finished helper left open", () => {
+  it.effect("its result names each and what becomes of it, once, also with the setting off", () => {
+    const world = makeWorld();
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const quiet = stopOf(world, "quiet", { status: "completed", result: "Done." });
+      assert.equal(yield* resultOf(quiet), "Done.");
+
+      const task = stopOf(world, "cards", { status: "completed", result: "Done." });
+      const childThreadId = task.childThreadId!;
+      const nowMs = DateTime.toEpochMillis(now);
+      yield* TestClock.setTime(nowMs);
+      const command = "a refused command";
+      const requests = path.join(stateDir, "guard-approvals", "requests");
+      yield* fs.makeDirectory(requests, { recursive: true, mode: 0o700 });
+      yield* fs.chmod(path.dirname(requests), 0o700);
+      for (const [id, createdAt] of [
+        ["aaaaaaaaaaaaaaaa", nowMs - 5000],
+        ["bbbbbbbbbbbbbbbb", nowMs - 1000],
+      ] as const) {
+        yield* fs.writeFileString(
+          path.join(requests, `${id}.json`),
+          JSON.stringify({
+            version: 1,
+            id,
+            guard: "actions-disable-guard",
+            threadId: childThreadId,
+            command,
+            commandSha256: approvalSha(command, []),
+            cwd: "/work",
+            reason: "refused",
+            createdAt,
+          }),
+          { mode: 0o600 },
+        );
+      }
+      yield* (yield* makeNeedsYouStore).update((records) => {
+        const step = {
+          threadId: childThreadId,
+          step: "Sign in",
+          why: "",
+          ask: { blocks: "more", until: "the login is renewed" } as const,
+          now: nowMs,
+          newId: "step_1",
+        };
+        const result = recordStep(records, step);
+        return { records: result.type === "recorded" ? result.records : null, answer: null };
+      });
+      world.errors.set(
+        childThreadId,
+        ["reasoning", "command_execution"].map((type, ordinal) => ({
+          type,
+          ordinal,
+          startedAt: DateTime.makeUnsafe(nowMs - 3000 + ordinal),
+        })),
+      );
+      const result = (yield* resultOf(task)) ?? "";
+      assert.match(result, /^Done\.\n\n\[open cards\]/);
+      // An older guard kit filed both by itself: the one the task went on without was never a card.
+      assert.notMatch(result, /a{16}/);
+      assert.match(result, /request b{16} \(actions-disable-guard\): shown to the owner/);
+      assert.match(
+        result,
+        /step step_1 "Sign in": shown to the owner until "the login is renewed"/,
+      );
+      // The command itself may hold anything: it never enters the result.
+      assert.notInclude(result, command);
+      assert.equal(yield* resultOf({ ...task, result }), result);
+      // A task still open, or a parent that is gone, gets no note.
+      assert.equal(yield* resultOf({ ...task, status: "running" }), "Done.");
+      assert.equal(yield* resultOf(task, { archived: true }), "Done.");
+    }).pipe(Effect.provide(layerOf(world, { on: false })));
   });
 });
 

@@ -70,6 +70,7 @@ describe("fork setting defaults", () => {
       "server.childPullRequestWatch",
       "server.limitReportOnce",
       "server.limitResumeChildMaxAge",
+      "server.limitResumesPerAccount",
       "client.calmSidebarEnabled",
       "client.ownerQuestionsPage",
     ]);
@@ -139,6 +140,7 @@ describe("settings saved by an older build", () => {
         "server.assistant",
         "server.stopFinishedChildren",
         "server.childPullRequestWatch",
+        "server.checkoutCleanupCommand",
         "server.limitReportOnce",
         "server.lanes",
         "server.hostTools",

@@ -46,6 +46,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
+import * as ForkThreadSend from "./forkThreadSend.ts";
 import * as ForkSession from "./forkThreadSession.ts";
 import * as ForkTimeline from "./forkThreadTimeline.ts"; // Fork (newest-first timeline)
 
@@ -63,6 +64,7 @@ const TERMINAL_RUN_STATUSES = new Set<OrchestratorMcpThreadRun["status"]>([
   "interrupted",
   "rolled_back",
 ]);
+const ThreadSendAnswer = ForkThreadSend.orHeld(OrchestratorMcpThreadSendResult); // Fork: held sends
 const READ_PAGE_LIMIT = 100;
 const READ_ITEM_MAX_CHARS = 20_000;
 const TITLE_MAX_CHARS = 80;
@@ -1328,11 +1330,13 @@ const threadSendCommand = Command.make("send", {
               ? printJson({ threadId, requestId, delivery: "answered" })
               : Console.log("Answered.");
           }
+          const OrchestratorMcpThreadSendResult = ThreadSendAnswer; // Fork: or held by the server
           const sent = yield* tools.call(
             "t3_thread_send",
             { threadId, message, mode: "queue", ...output },
             OrchestratorMcpThreadSendResult,
           );
+          if (sent.delivery === "held") return yield* ForkThreadSend.tellHeld(sent, flags); // Fork: no run yet
           if (flags.wait) {
             return yield* finishRun(tools, {
               threadId,

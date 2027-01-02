@@ -3,9 +3,11 @@
  * child and PR, through upstream's own watch service. The parent's own list wins; a person's link,
  * a stack link, a stale link, a provider's own subagent and a top-level thread start nothing.
  */
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  DEFAULT_SERVER_SETTINGS,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
@@ -13,10 +15,14 @@ import {
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
+import type { PlatformError } from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import type * as ChildProcess from "effect/process/ChildProcess";
@@ -368,6 +374,34 @@ describe("ChildPullRequestWatch.react", () => {
   );
 });
 
+/** The cleanup layer on `events`, with the setting read from `command` each time. */
+const checkoutCleanup = (
+  events: Queue.Dequeue<OrchestrationV2DomainEvent>,
+  command: () => ReadonlyArray<string>,
+) =>
+  CheckoutCleanup.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ServerSettingsService)({
+          getSettings: Effect.sync(() => ({
+            ...DEFAULT_SERVER_SETTINGS,
+            checkoutCleanupCommand: command(),
+          })),
+        }),
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: () =>
+            Effect.succeed({
+              delegatedFrom: { threadId: CHILD },
+            } as OrchestrationV2ThreadShell),
+          streamReactorEvents: (channel) => {
+            expect(channel).toBe("lifecycle");
+            return Stream.fromQueue(events);
+          },
+        }),
+      ),
+    ),
+  );
+
 it.effect("batches checkout events off the lifecycle stream and bounds a stuck command", () => {
   const calls: Array<ChildProcess.StandardCommand> = [];
   const warnings: Array<string> = [];
@@ -377,42 +411,26 @@ it.effect("batches checkout events off the lifecycle stream and bounds a stuck c
   return Effect.gen(function* () {
     const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
     const { stateDir } = yield* ServerConfig.ServerConfig;
-    let subscriptions = 0;
-    const start = (env: NodeJS.ProcessEnv) =>
-      Layer.build(
-        CheckoutCleanup.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              Path.layer,
-              Layer.mock(ThreadManagement.ThreadManagementService)({
-                getThreadShell: () =>
-                  Effect.succeed({
-                    delegatedFrom: { threadId: CHILD },
-                  } as OrchestrationV2ThreadShell),
-                streamReactorEvents: (channel) => {
-                  expect(channel).toBe("lifecycle");
-                  subscriptions++;
-                  return Stream.fromQueue(events);
-                },
-              }),
-              Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
-                exitCode: (command) =>
-                  Effect.gen(function* () {
-                    if (command._tag !== "StandardCommand")
-                      return yield* Effect.die("unexpected pipe");
-                    calls.push(command);
-                    if (calls.length === 1) return yield* Effect.never;
-                    return ChildProcessSpawner.ExitCode(1);
-                  }),
-              }),
-            ),
+    let command: ReadonlyArray<string> = [];
+    yield* Layer.build(
+      checkoutCleanup(events, () => command).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Path.layer,
+            Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+              exitCode: (command) =>
+                Effect.gen(function* () {
+                  if (command._tag !== "StandardCommand")
+                    return yield* Effect.die("unexpected pipe");
+                  calls.push(command);
+                  if (calls.length === 1) return yield* Effect.never;
+                  return ChildProcessSpawner.ExitCode(1);
+                }),
+            }),
           ),
         ),
-      ).pipe(Effect.provideService(HostProcess.Environment, env));
-
-    yield* start({});
-    expect(subscriptions).toBe(0);
-    yield* start({ T3_CHECKOUT_CLEANUP_COMMAND: '["/bin/fixture","--dry-run"]' });
+      ),
+    );
     const send = (type: OrchestrationV2DomainEvent["type"], payload: object) =>
       Queue.offer(events, { type, threadId: PARENT, payload } as OrchestrationV2DomainEvent);
     const pr = (state: "merged" | "closed" | "open") =>
@@ -428,6 +446,9 @@ it.effect("batches checkout events off the lifecycle stream and bounds a stuck c
         },
       });
     yield* send("thread.pull-request-link-updated", pr("open"));
+    yield* send("thread.archived", { worktreePath: "/trees/while-off" });
+    yield* TestClock.adjust("1 second");
+    command = ["/bin/fixture", "--dry-run"]; // set while the server runs
     yield* send("thread.settled", { worktreePath: "/trees/with spaces" });
     yield* send("thread.archived", { worktreePath: "/trees/with spaces" });
     yield* send("subagent.updated", delegatedTask());
@@ -467,8 +488,20 @@ it.effect("batches checkout events off the lifecycle stream and bounds a stuck c
     expect(calls[3]?.args).toEqual(["--dry-run", "event", `--thread=${PARENT}`]);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("checkout-cleanup");
+
+    command = []; // off again, then a program without its full path: nothing runs
+    yield* send("thread.archived", { worktreePath: "/trees/off-again" });
+    yield* TestClock.adjust("1 second");
+    command = ["fixture"];
+    yield* send("thread.archived", { worktreePath: "/trees/relative" });
+    yield* TestClock.adjust("1 second");
+    expect(calls).toHaveLength(4);
+    expect(warnings).toHaveLength(2);
+    expect(warnings[1]).toContain("full path");
   }).pipe(
     Effect.scoped,
+    // Windows looks the program up on disk, which the test clock does not wait for.
+    Effect.provideService(SpawnExecutableResolution, (command) => command),
     Effect.provide(
       Layer.merge(
         ServerConfig.layerTest(process.cwd(), { prefix: "checkout-events-" }).pipe(
@@ -479,3 +512,100 @@ it.effect("batches checkout events off the lifecycle stream and bounds a stuck c
     ),
   );
 });
+
+it.effect("refuses a cleanup command that Windows would run through a shell, and says so", () => {
+  const warnings: Array<string> = [];
+  const warned = Deferred.makeUnsafe<void>();
+  const logger = Logger.make(({ message }) => {
+    warnings.push(JSON.stringify(message));
+    Deferred.doneUnsafe(warned, Effect.void);
+  });
+  return Effect.gen(function* () {
+    const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+    yield* Layer.build(
+      checkoutCleanup(events, () => ["C:\\tools\\cleanup.cmd"]).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            NodePath.layerWin32,
+            Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+              exitCode: () => Effect.die("it ran"),
+            }),
+          ),
+        ),
+      ),
+    );
+    yield* Queue.offer(events, {
+      type: "thread.archived",
+      threadId: PARENT,
+      payload: {},
+    } as OrchestrationV2DomainEvent);
+    yield* TestClock.adjust("1 second");
+    // A .cmd launcher is read from disk first, which the test clock does not wait for.
+    yield* Deferred.await(warned);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("through a shell");
+  }).pipe(
+    Effect.scoped,
+    Effect.provideService(HostProcess.Platform, "win32"),
+    Effect.provideService(SpawnExecutableResolution, (command) => command),
+    Effect.provide(
+      Layer.merge(
+        ServerConfig.layerTest(process.cwd(), { prefix: "checkout-events-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
+        Logger.layer([logger], { mergeWithExisting: false }),
+      ),
+    ),
+  );
+});
+
+// Runs on each machine the suite runs on: Windows joins the arguments to one line and splits it again.
+it.live("starts the cleanup command as a real process with every argument whole", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = path.join(yield* fs.makeTempDirectoryScoped(), "a folder");
+    yield* fs.makeDirectory(dir);
+    const script = path.join(dir, "cleanup.cjs");
+    const seen = path.join(dir, "seen.json");
+    yield* fs.writeFileString(
+      script,
+      `const fs = require("node:fs"); const [out, ...rest] = process.argv.slice(2);
+fs.writeFileSync(out, JSON.stringify(rest));`,
+    );
+    const odd = ["two words", 'a "quoted" word', "C:\\trees here\\", "%PATH% & more", "é"];
+    const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const ended = yield* Deferred.make<number, PlatformError>();
+    yield* Layer.build(
+      checkoutCleanup(events, () => [process.execPath, script, seen, ...odd]).pipe(
+        Layer.provide(
+          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, {
+            ...spawner,
+            exitCode: (child) =>
+              spawner.exitCode(child).pipe(Effect.onExit((exit) => Deferred.done(ended, exit))),
+          }),
+        ),
+      ),
+    );
+    yield* Queue.offer(events, {
+      type: "thread.archived",
+      threadId: PARENT,
+      payload: { worktreePath: "C:\\work trees\\one" },
+    } as OrchestrationV2DomainEvent);
+    expect(yield* Deferred.await(ended)).toBe(0);
+    expect(JSON.parse(yield* fs.readFileString(seen))).toEqual([
+      ...odd,
+      "event",
+      `--thread=${PARENT}`,
+      "--path=C:\\work trees\\one",
+    ]);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "checkout-events-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  ),
+);

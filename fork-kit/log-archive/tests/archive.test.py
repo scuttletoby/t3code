@@ -3,7 +3,6 @@ import gzip
 import io
 import json
 import os
-import plistlib
 import shlex
 import sqlite3
 import subprocess
@@ -12,12 +11,16 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bin'))
 import archive
-import install
+loader = SourceFileLoader('installer', str(Path(archive.__file__).with_name('log-archive-user-install')))
+installer = module_from_spec(spec_from_loader('installer', loader))
+loader.exec_module(installer)
 
 
 class Archive(unittest.TestCase):
@@ -77,10 +80,15 @@ class Archive(unittest.TestCase):
         folder.mkdir(parents=True)
         service = folder / 't3-log-archive.service'
         service.write_text('[Service]\nType=oneshot\nExecStart=/bin/cp "%h/live" "%h/old copy"\n')
-        command = [sys.executable, '-IB', archive.__file__, 'collect', '--logs', str(self.home)]
-        with patch.object(subprocess, 'run'):
-            install.linux(self.home, command)
-            install.linux(self.home, command)
+
+        def run(argv, **kwargs):
+            if argv[0] == 'systemctl':
+                return subprocess.CompletedProcess(argv, 0, 'loaded\n', '')
+            return subprocess.run(argv, **kwargs)
+
+        for _ in range(2):
+            with redirect_stdout(io.StringIO()):
+                installer.install(self.home, self.home, 'linux', run)
         dropin = folder / 't3-log-archive.service.d/90-receipts.conf'
         line = dropin.read_text().split('ExecStart=')[-1]
         return shlex.split(line.replace('%h', str(self.home)))
@@ -131,42 +139,6 @@ class Archive(unittest.TestCase):
         result = self.scheduled(command, 1)
         self.assertEqual(result['streams'], dict.fromkeys(archive.KINDS, 'outage'))
         self.assertEqual((self.home / 'old copy').read_bytes(), b'rollback')
-
-    def test_launch_agent_retries_interrupted_switch_without_losing_old_command(self):
-        folder = self.home / 'Library/LaunchAgents'
-        folder.mkdir(parents=True)
-        label = 'local.t3-log-archive'
-        original = folder / (label + '.plist')
-        legacy = ['/bin/cp', str(self.home / 'live'), str(self.home / 'old copy')]
-        original.write_bytes(plistlib.dumps({'Label': label, 'ProgramArguments': legacy}))
-        kit = self.home / '.local/share/fork-kit/log-archive'
-        kit.mkdir(parents=True)
-        command = [sys.executable, '-IB', archive.__file__, 'collect', '--logs', str(self.home)]
-        loaded = {label}
-
-        def launchctl(args, **kwargs):
-            action, target = args[1:3]
-            name = target.split('/')[-1]
-            if action == 'print':
-                return subprocess.CompletedProcess(args, int(name not in loaded))
-            if action == 'bootstrap':
-                loaded.add(args[3].stem)
-                raise InterruptedErrorForTest
-            self.assertEqual(action, 'bootout')
-            loaded.remove(name)
-            self.assertTrue(loaded)
-
-        with patch.object(subprocess, 'run', side_effect=launchctl):
-            with self.assertRaises(InterruptedErrorForTest):
-                install.mac(self.home, command)
-            self.assertTrue(original.exists())
-            install.mac(self.home, command)
-            install.mac(self.home, command)
-        (agent,) = folder.glob('*.plist')
-        self.assertEqual(loaded, {agent.stem})
-        self.assertEqual(
-            plistlib.loads(agent.read_bytes())['ProgramArguments'], [*command, '--legacy', *legacy]
-        )
 
     def test_collector_provisions_once_and_recovers_interrupted_setup(self):
         source = self.queue / 'producer.sqlite'
@@ -314,6 +286,41 @@ class Archive(unittest.TestCase):
         self.assertFalse(health['ok'])
         self.assertEqual(health['bytes'], 8)
         self.assertIn(self.day, health['incomplete'])
+
+    def test_log_that_grows_without_a_seal_fails(self):
+        # Never sealed: no pins row, and every other fact looks healthy.
+        live = self.home / 'server.trace.ndjson'
+        live.touch()
+        st = live.stat()
+        os.link(live, self.queue / f'{st.st_dev}-{st.st_ino}-1.pin')
+        self.assertTrue(self.collect()['ok'])
+        os.truncate(live, archive.STUCK + 1)
+        result = self.collect()
+        self.assertEqual((result['ok'], result['stuck']), (False, 1))
+        self.assertEqual(result['streams']['trace'], 'no-rotations')
+        # Its last name goes without a receipt: never silent, and the pin stays.
+        os.truncate(live, 1)
+        self.assertEqual(self.collect()['errors'], 0)
+        live.unlink()
+        self.assertEqual(self.collect()['errors'], 1)
+        self.assertEqual(len(list(self.queue.glob('*.pin'))), 1)
+
+    def test_only_a_shrinking_backlog_passes(self):
+        def queue(count):
+            with self.db:
+                for _ in range(count):
+                    self.db.execute("""INSERT INTO receipts(stream,generation,kind,pin,lo,hi,reason,at,mtime)
+                        SELECT stream,max(generation)+1,kind,pin,0,8,'idle',at,mtime FROM receipts""")
+        self.add()
+        queue(3)
+        with patch.object(archive, 'BATCH', 1):
+            first, second = self.collect(), self.collect()
+            self.assertEqual([(r['ok'], r['draining'], r['pending']) for r in (first, second)],
+                             [(True, True, 3), (True, True, 2)])
+            queue(1)
+            stalled = self.collect()
+            self.assertEqual((stalled['ok'], stalled['pending']), (False, 2))
+        self.assertTrue(self.collect()['ok'])
 
     def test_interrupted_retirement_releases_only_acknowledged_pins(self):
         pin = self.add()

@@ -10,46 +10,59 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { AuthSettingsWriteScope, type ScopedThreadRef, type ThreadId } from "@t3tools/contracts";
-
-import { mSource } from "gt-react";
-import { appAtomRegistry } from "../../../rpc/atomRegistry";
-import { readThreadShell } from "../../../state/entities";
-import { serverEnvironment } from "../../../state/server";
-import { readEnvironmentScope } from "../../../state/session";
-import { stackedThreadToast, toastManager } from "../../ui/toast";
 import {
+  ROLES_CHANGED_TEXT,
   type ThreadRoleMenuId,
   type ThreadRoleMenuState,
   threadRoleMenuState,
   threadRolePatch,
-} from "./threadRoleMenu.logic";
+} from "@t3tools/client-runtime/state/thread-roles";
+import {
+  AuthSettingsWriteScope,
+  type ProjectId,
+  type ScopedThreadRef,
+  type ThreadId,
+} from "@t3tools/contracts";
+
+import { mSource } from "gt-react";
+import { appAtomRegistry } from "../../../rpc/atomRegistry";
+import { readProject, readThreadShell } from "../../../state/entities";
+import { serverEnvironment } from "../../../state/server";
+import { readEnvironmentScope } from "../../../state/session";
+import { stackedThreadToast, toastManager } from "../../ui/toast";
 import { installThreadRoleMenuRuntime } from "./threadRoleMenu";
 
 const readSettings = (threadRef: ScopedThreadRef) =>
   appAtomRegistry.get(serverEnvironment.settingsValueAtom(threadRef.environmentId));
 
+const threadOf = (threadRef: ScopedThreadRef) => (threadId: string) =>
+  readThreadShell({ environmentId: threadRef.environmentId, threadId: threadId as ThreadId });
+
 /** The "Role" entry's state for the thread menu, or none. */
 function readThreadRoleMenuState(threadRef: ScopedThreadRef): ThreadRoleMenuState | undefined {
-  const settings = readSettings(threadRef);
   return threadRoleMenuState({
     thread: readThreadShell(threadRef),
-    roles: settings?.threadRoles,
-    assistantEnabled: settings?.assistant?.enabled === true,
+    settings: readSettings(threadRef),
     canWriteSettings: readEnvironmentScope(threadRef.environmentId, AuthSettingsWriteScope),
-    titleOf: (threadId) =>
-      readThreadShell({ environmentId: threadRef.environmentId, threadId: threadId as ThreadId })
-        ?.title ?? null,
+    threadOf: threadOf(threadRef),
+    projectOf: (projectId) =>
+      readProject({ environmentId: threadRef.environmentId, projectId: projectId as ProjectId }),
   });
 }
+
+const roleNotSaved = (description: string) =>
+  toastManager.add(stackedThreadToast({ type: "error", title: "Role not saved", description }));
 
 /** Runs a "Role" pick (the caller has checked the id). */
 function runThreadRoleMenuAction(threadRef: ScopedThreadRef, id: ThreadRoleMenuId): void {
   const thread = readThreadShell(threadRef);
   const roles = readSettings(threadRef)?.threadRoles;
   if (thread === null || roles == null) return;
-  const patch = threadRolePatch(id, thread, roles);
-  if (patch === null) return;
+  const patch = threadRolePatch(id, thread, roles, threadOf(threadRef));
+  if (patch === null) {
+    roleNotSaved(ROLES_CHANGED_TEXT);
+    return;
+  }
   void runAtomCommand(
     appAtomRegistry,
     serverEnvironment.updateSettings,
@@ -57,13 +70,8 @@ function runThreadRoleMenuAction(threadRef: ScopedThreadRef, id: ThreadRoleMenuI
     { reportFailure: false },
   ).then((result) => {
     if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return;
-    toastManager.add(
-      stackedThreadToast({
-        type: "error",
-        title: "Role not saved",
-        description:
-          thrownErrorMessage(squashAtomCommandFailure(result), mSource) ?? "The server refused it.",
-      }),
+    roleNotSaved(
+      thrownErrorMessage(squashAtomCommandFailure(result), mSource) ?? "The server refused it.",
     );
   });
 }

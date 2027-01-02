@@ -364,7 +364,7 @@ check("preflight's schema step: the whole fork since its upstream release, no if
       and "continue-on-error" not in step and "continue-on-error" not in jobs["preflight"]
       and jobs["preflight"].get("if") in (None, "github.repository_id == '1455037189'")
       and {"build_bundle", "publish"} <= set(jobs)
-      and step.get("run") == 'node .github/scripts/fork-schema-check.cjs "refs/upstream-tags/$BASE_TAG^{commit}" HEAD'
+      and step.get("run") == 'node .github/scripts/fork-schema-check.cjs --config-ref HEAD "refs/upstream-tags/$BASE_TAG^{commit}" HEAD'
       and step.get("env") == {"BASE_TAG": "${{ steps.meta.outputs.base_tag }}"}
       and pre[0].get("env", {}).get("HISTORY") == "full"
       and all("preflight" in ([j.get("needs")] if isinstance(j.get("needs"), str) else j.get("needs") or [])

@@ -1,138 +1,137 @@
 /**
- * Fork (Inbox, fork issue 887 row 5): under a waiting owner question, its recommendation and an
- * answer box. Posting sends the "Owner decision: ..." comment through upstream's issue comment
- * call, then takes the waiting label off (the whole label set, as trackers write it), as the
- * owner allowed in issue 829. The question leaves the list once the rule reads the answer.
+ * Fork (Inbox, fork issue 887 row 5): an owner question's row: the question, its recommendation
+ * and an answer box. Posting sends the "Owner decision: ..." comment through upstream's issue
+ * comment call, then takes the waiting label off, as the owner allowed in issue 829. The question
+ * leaves the list once the rule reads the answer.
  */
-/* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentIssueEntry } from "@t3tools/client-runtime/issue-list";
-import { issueWriteAccess } from "@t3tools/client-runtime/issue-presentation";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import type { OwnerQuestionRule } from "@t3tools/contracts";
-import type * as Cause from "effect/Cause";
+import {
+  DEFAULT_OWNER_QUESTION_RULE,
+  type IssueDetail,
+  type OwnerQuestionEntry,
+  type QuestionCheck,
+} from "@t3tools/contracts";
+import { msg, T, useGT, useMessages } from "gt-react";
+import { MessageCircleQuestionIcon } from "lucide-react";
 import { useState } from "react";
 
-import { readableFailure } from "~/components/pullRequest/pullRequestDetail.logic";
+import { useOpenLink } from "~/browser/useOpenLink";
 import { Button } from "~/components/ui/button";
 import { Textarea } from "~/components/ui/textarea";
-import { toastManager } from "~/components/ui/toast";
-import { issueEnvironment, refreshIssueLists } from "~/state/issues";
-import { useEnvironmentQuery } from "~/state/query";
-import { useAtomCommand } from "~/state/use-atom-command";
+import type { MessageResolver } from "~/i18n/messages";
+import { refreshIssueLists } from "~/state/issues";
 
-import {
-  ownerAnswerWarning,
-  ownerDecisionBody,
-  postOwnerAnswer,
-  recommendationOf,
-  shouldHideAfterPost,
-} from "./ownerAnswer.logic";
+import { ownerAnswerWarning, ownerDecisionBody, shouldHideAfterPost } from "./ownerAnswer.logic";
+import { answerProblem, postAnswer, warnLabelLeft } from "./postAnswer";
+import type { WaitingPlace, WaitingQuestion } from "./waitingList.logic";
+import { RowLink, WaitingRow } from "./WaitingRow";
 
-/** A failed comment or label write, as upstream's toast reads it. */
-type CommandFailure = { readonly _tag: "Failure"; readonly cause: Cause.Cause<unknown> };
+const RULE = DEFAULT_OWNER_QUESTION_RULE;
 
-export function OwnerQuestionAnswer({
-  entry,
-  rule,
+function checkAgainText(check: QuestionCheck, m: MessageResolver): string {
+  const issue = `#${check.issue ?? ""}`;
+  switch (check.reason) {
+    case "issue-closed":
+      return m(msg`Check again: ${{ issue }} was closed after this was asked.`);
+    case "issue-decided":
+      return m(msg`Check again: ${{ issue }} was decided after this was asked.`);
+    case "file-changed":
+      return m(msg("Check again: a file it names changed after this was asked."));
+    case "too-many-references":
+      return m(msg("Check again: it names too many issues and files to check them all."));
+    default:
+      return m(msg("Check again: things may have changed since this was asked."));
+  }
+}
+
+export function QuestionRow({
+  place,
+  question,
+  problem: earlierProblem,
   onAnswered,
 }: {
-  readonly entry: EnvironmentIssueEntry;
-  readonly rule: OwnerQuestionRule;
-  readonly onAnswered: () => void;
+  readonly place: WaitingPlace;
+  readonly question: WaitingQuestion;
+  /** Why "Accept all" did not post its answer. */
+  readonly problem: string | undefined;
+  readonly onAnswered: (entry: OwnerQuestionEntry) => void;
 }) {
-  const { environmentId } = entry;
-  const reference = {
-    projectId: entry.projectId,
-    tracker: entry.tracker,
-    host: entry.host,
-    scope: entry.scope,
-    key: entry.key,
-  };
-  const detailQuery = useEnvironmentQuery(
-    issueEnvironment.detail({ environmentId, input: reference }),
-  );
-  const canWrite = useAtomValue(issueEnvironment.comment.permissionAtom(environmentId));
-  const comment = useAtomCommand(issueEnvironment.comment, { reportFailure: false });
-  const update = useAtomCommand(issueEnvironment.update, { reportFailure: false });
-  const [open, setOpen] = useState(false);
+  const gt = useGT();
+  const m = useMessages();
+  const openLink = useOpenLink(null);
+  const { entry, recommendation, until, shown } = question;
   const [answer, setAnswer] = useState("");
+  /** The issue as it read when the box opened: what the answer is for. */
+  const [asked, setAsked] = useState<IssueDetail | null>(null);
   const [posting, setPosting] = useState(false);
-
-  const detail = detailQuery.data;
-  if (detail === null) return null;
-  const recommendation = recommendationOf(detail.body);
-  const access = issueWriteAccess(detail, canWrite);
-  const body = ownerDecisionBody(answer, rule);
-  const warning = ownerAnswerWarning(body, rule);
+  const [ownProblem, setProblem] = useState<string | null>(null);
+  const problem = ownProblem ?? earlierProblem;
+  const body = ownerDecisionBody(answer, RULE);
+  const warning = ownerAnswerWarning(body, RULE);
+  const issue = entry.displayKey;
 
   const post = async () => {
-    if (body === null || posting || !access.comment) return;
+    if (body === null || asked === null || posting) return;
     setPosting(true);
-    const outcome = await postOwnerAnswer<CommandFailure>({
-      body,
-      labels: detail.labels,
-      rule,
-      mayChangeLabels: access.labels,
-      comment: async (text) => {
-        const result = await comment({ environmentId, input: { ...reference, body: text } });
-        if (shouldHideAfterPost(result._tag === "Success", warning)) onAnswered();
-        return result;
-      },
-      setLabels: (labels) => update({ environmentId, input: { ...reference, labels } }),
-    });
-    if (outcome.kind === "not-posted") {
-      setPosting(false);
-      toastManager.add({
-        type: "error",
-        title: "The answer could not be posted",
-        description: readableFailure(
-          squashAtomCommandFailure(outcome.failure),
-          "The tracker refused it.",
-        ),
-      });
+    setProblem(null);
+    const end = await postAnswer(entry, asked, body);
+    setPosting(false);
+    if (end.kind === "not-posted") {
+      setProblem(answerProblem(end, m));
+      // The row above reads the new text now. Opening the box again answers that.
+      if (end.why === "changed") setAsked(null);
       return;
     }
-    if (outcome.labelLeft !== null) {
-      toastManager.add({
-        type: "warning",
-        title: "Answer posted, but the issue is still marked as needing an answer",
-        description:
-          "reason" in outcome.labelLeft
-            ? "You don’t have permission to change labels on this issue."
-            : readableFailure(
-                squashAtomCommandFailure(outcome.labelLeft.failure),
-                "The tracker refused it.",
-              ),
-      });
-    }
-    setPosting(false);
+    warnLabelLeft(end, issue, m);
     setAnswer("");
-    setOpen(false);
-    // The write already refreshes the shared detail.
-    refreshIssueLists(environmentId);
+    setAsked(null);
+    if (shouldHideAfterPost(true, warning)) onAnswered(entry);
+    refreshIssueLists(entry.environmentId);
   };
 
   return (
-    <div className="flex flex-col gap-2 px-3 pb-2 text-xs" data-testid="owner-question-answer">
+    <WaitingRow
+      place={place}
+      icon={MessageCircleQuestionIcon}
+      title={question.text}
+      project={entry.projectTitle}
+      reference={
+        <RowLink
+          onClick={() => void openLink(entry.url).catch((error: unknown) => console.error(error))}
+        >
+          {issue}
+        </RowLink>
+      }
+      until={until === null ? null : gt`Until then ${{ until }}`}
+      button={
+        asked !== null ? null : (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={shown === null}
+            onClick={() => {
+              setAnswer(question.answer);
+              setAsked(shown);
+            }}
+          >
+            <T context="verb, opens the box for an answer">Answer</T>
+          </Button>
+        )
+      }
+    >
+      {question.again === null ? null : (
+        <p className="text-xs text-warning-foreground">{checkAgainText(question.again, m)}</p>
+      )}
       {recommendation === null ? null : (
-        <p className="text-muted-foreground">
-          <span className="font-medium text-foreground">Recommendation:</span> {recommendation}
+        <p className="text-xs text-muted-foreground wrap-anywhere">
+          <span className="font-medium text-foreground">
+            <T>Recommended:</T>
+          </span>{" "}
+          {recommendation}
         </p>
       )}
-      {access.blocked !== null ? (
-        <p className="text-muted-foreground">{access.blocked}</p>
-      ) : !access.comment ? (
-        <p className="text-muted-foreground">You may not comment on this issue from here.</p>
-      ) : !open ? (
-        <div>
-          <Button size="compact" variant="outline" onClick={() => setOpen(true)}>
-            Answer
-          </Button>
-        </div>
-      ) : (
+      {asked === null ? null : (
         <form
-          className="flex flex-col gap-2"
+          className="mt-1.5 flex flex-col gap-2 text-xs"
           onSubmit={(event) => {
             event.preventDefault();
             void post();
@@ -140,44 +139,53 @@ export function OwnerQuestionAnswer({
         >
           <Textarea
             size="sm"
-            aria-label={`Answer to ${entry.title}`}
-            placeholder={
-              recommendation === null
-                ? "Your decision"
-                : `Your decision (recommended: ${recommendation})`
-            }
+            aria-label={gt`Your answer`}
             value={answer}
             disabled={posting}
             onChange={(event) => setAnswer(event.target.value)}
           />
-          <p className="text-muted-foreground">
-            {body === null
-              ? `Posts a comment starting "${rule.decisionPrefix}:" as the account this server signs in with.`
-              : `Posts "${body.length > 120 ? `${body.slice(0, 120)}…` : body}" as the account this server signs in with.`}
+          <p className="text-muted-foreground wrap-anywhere">
+            {gt`Posts “${{ answer: body ?? `${RULE.decisionPrefix}: …` }}” on issue ${{ issue }}.`}
           </p>
-          {warning !== null && (
+          {warning === null ? null : (
             <p role="status">
-              {warning === "when"
-                ? "This will post, but the question stays on the list until you say when to ask again."
-                : "This will post, but the question stays on the list because it needs a clear decision."}
+              {warning === "when" ? (
+                <T>
+                  This will post, but the question stays on the list until you say when to ask
+                  again.
+                </T>
+              ) : (
+                <T>
+                  This will post, but the question stays on the list because it needs a clear
+                  decision.
+                </T>
+              )}
             </p>
           )}
           <div className="flex gap-2">
             <Button size="compact" type="submit" disabled={body === null || posting}>
-              {posting ? "Posting…" : "Post answer"}
+              {posting ? <T>Posting…</T> : <T>Post answer</T>}
             </Button>
             <Button
               size="compact"
               variant="ghost"
               type="button"
               disabled={posting}
-              onClick={() => setOpen(false)}
+              onClick={() => {
+                setAsked(null);
+                setProblem(null);
+              }}
             >
-              Cancel
+              <T>Cancel</T>
             </Button>
           </div>
         </form>
       )}
-    </div>
+      {problem ? (
+        <p role="alert" className="text-xs text-destructive">
+          {problem}
+        </p>
+      ) : null}
+    </WaitingRow>
   );
 }

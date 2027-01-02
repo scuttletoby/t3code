@@ -1,0 +1,7 @@
+{
+  "why": "Agents on Windows get the switch that takes the current folder out of the program search (#3229).",
+  "added": [
+    "import { withoutCurrentFolderSearch } from \"@t3tools/shared/shell\";",
+    "baseEnv = withoutCurrentFolderSearch(baseEnv, yield* HostProcess.Platform);"
+  ]
+}

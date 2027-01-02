@@ -15,6 +15,7 @@ import {
   RuntimeRequestId,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -25,13 +26,23 @@ import {
   readThread,
   unavailable,
 } from "../mcp/threadAccess.ts";
+import { makeCardWithdrawals, sameCard } from "./cardWithdrawals.ts";
 import * as ChildPromptAnswer from "./childPromptAnswer.ts";
+import { listOpenCards, withdrawOpenCard, WithdrawSuccess } from "./openCards.ts";
+import { OpenCard } from "./openCardsRead.ts";
+import { ambientReader } from "./remoteTaskPrompts.ts";
 
 export const parameterFields = {
   decision: Schema.optional(
     ProviderApprovalDecision.annotate({
       description:
         "respond: decline or cancel an approval (list's `approvals`) of a task this thread delegated, instead of `answers`. Accept and the rest are the owner's.",
+    }),
+  ),
+  withdraw: Schema.optional(
+    Schema.String.annotate({
+      description:
+        "respond: take back a card nobody waits for (list's `cards`: yours and your helpers') instead of answering. Value: the reason. Never approves.",
     }),
   ),
 };
@@ -50,11 +61,18 @@ const ListedApproval = Schema.Struct({
 });
 export type ListedApproval = typeof ListedApproval.Type;
 
-/** `list` with approvals; first in the result union, so the approvals are kept. */
-export const ListSuccess = Schema.Struct({
-  requestIds: Schema.Array(RuntimeRequestId),
-  approvals: Schema.Array(ListedApproval),
-});
+/** `list` with approvals and open cards, and a card taken back; first in the result union, so both are kept. */
+export const ForkSuccess = Schema.Union([
+  Schema.Struct({
+    requestIds: Schema.Array(RuntimeRequestId),
+    approvals: Schema.Array(ListedApproval),
+    /** Absent from a machine before issue 3364. */
+    cards: Schema.optional(Schema.Array(OpenCard)),
+    /** A card list could not be read: `cards` may miss some. */
+    cardsUnread: Schema.optional(Schema.Literal(true)),
+  }),
+  WithdrawSuccess,
+]);
 
 const isApprovalKind = Schema.is(ProviderRequestKind);
 /**
@@ -174,7 +192,10 @@ export const listApprovals = Effect.fn("fork.pendingRequestDecision.list")(funct
   const thread = yield* readThread(threadId, DECIDE_RECORDS, APPROVAL_ITEMS);
   // A task record that cannot be read offers nothing: the owner answers.
   const task = yield* callerTask(thread).pipe(Effect.orElseSucceed(() => undefined));
-  return { approvals: pendingApprovals(thread.projection, task?.inTaskRun ?? (() => false)) };
+  return {
+    approvals: pendingApprovals(thread.projection, task?.inTaskRun ?? (() => false)),
+    ...(yield* listOpenCards(threadId)),
+  };
 });
 
 const refusal = (plan: ChildPromptAnswer.ChildPromptAnswerRefused) =>
@@ -257,27 +278,93 @@ export const decide = Effect.fn("fork.pendingRequestDecision.decide")(function* 
   return { sequence: result.sequence };
 });
 
+export const isForkAnswer = (input: { readonly decision?: unknown; readonly withdraw?: unknown }) =>
+  input.decision !== undefined || input.withdraw !== undefined;
+
+/** `respond` with a fork field: a card taken back, or an approval's `decision`. */
+export const respond = (
+  input: Parameters<typeof decide>[0] & {
+    readonly withdraw?: string | undefined;
+  },
+) => {
+  const { withdraw, ...rest } = input;
+  if (withdraw === undefined) return decide(rest);
+  return rest.decision === undefined && rest.answers === undefined
+    ? withdrawOpenCard({ threadId: rest.threadId, requestId: rest.requestId, reason: withdraw })
+    : Effect.fail(
+        new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Give `withdraw` without `decision` or `answers`.",
+        }),
+      );
+};
+
 /**
- * Before a `respond` with a `decision` goes to a linked machine, which sees no calling thread:
- * the target must be a task this thread delegated there. A refusal sends nothing.
+ * Before a `respond` with a `decision` or `withdraw` goes to a linked machine, which sees no calling thread:
+ * the target must be a task this thread delegated there, for a decision one still open. A refusal
+ * sends nothing.
  */
 export const checkForwarded = Effect.fn("fork.pendingRequestDecision.checkForwarded")(function* (
-  params: { readonly action?: unknown; readonly decision?: unknown; readonly threadId?: unknown },
+  params: {
+    readonly action?: unknown;
+    readonly decision?: unknown;
+    readonly withdraw?: unknown;
+    readonly threadId?: unknown;
+    readonly requestId?: unknown;
+  },
   environmentId: EnvironmentId | undefined,
 ) {
-  if (params.action !== "respond" || params.decision === undefined) return;
+  const withdraws = params.withdraw !== undefined;
+  if (params.action !== "respond" || (params.decision === undefined && !withdraws)) return;
   const { caller, threads } = yield* loadCaller();
   const threadId = params.threadId as ThreadId | undefined;
+  const callerTasks =
+    caller === undefined
+      ? []
+      : (yield* threads
+          .getThreadRecords(caller.id, ["subagents"])
+          .pipe(Effect.mapError(unavailable))).subagents;
   const own =
     caller !== undefined &&
     environmentId !== undefined &&
     threadId !== undefined &&
-    ChildPromptAnswer.isOwnTask({
-      caller: { threadId: caller.id },
-      callerTasks: (yield* threads
-        .getThreadRecords(caller.id, ["subagents"])
-        .pipe(Effect.mapError(unavailable))).subagents,
-      target: { environmentId, threadId },
-    });
+    (withdraws
+      ? // A finished helper's card too: taking back gives no right.
+        callerTasks.some(
+          (task) =>
+            task.remoteChild?.environmentId === environmentId &&
+            task.remoteChild.threadId === threadId,
+        )
+      : ChildPromptAnswer.isOwnTask({
+          caller: { threadId: caller.id },
+          callerTasks,
+          target: { environmentId, threadId },
+        }));
   if (!own) return yield* refusal(ChildPromptAnswer.NOT_OWN_TASK);
+  if (!withdraws || typeof params.requestId !== "string" || typeof params.withdraw !== "string")
+    return;
+  const read = yield* ambientReader;
+  const answer = yield* read({ environmentId, threadId });
+  if (answer.type !== "unknown" || answer.reason !== "unreachable") return;
+  const withdrawal = {
+    environmentId,
+    threadId,
+    requestId: RuntimeRequestId.make(params.requestId),
+    reason: params.withdraw,
+    parentThreadId: caller.id,
+    providerInstanceId: caller.modelSelection.instanceId,
+    at: yield* Clock.currentTimeMillis,
+  };
+  const saved = yield* (yield* makeCardWithdrawals)
+    .update((waiting) =>
+      waiting.some((each) => sameCard(each, withdrawal)) ? waiting : [...waiting, withdrawal],
+    )
+    .pipe(Effect.as(null), Effect.catch(Effect.succeed));
+  return yield* new OrchestratorMcpFailure({
+    code: "orchestration_error",
+    message:
+      saved === null
+        ? "That machine cannot be reached now. Your take-back waits here and T3 sends it once the machine is back: do not send it again. Until then the card stays there."
+        : `That machine cannot be reached now, and the take-back could not be kept (${saved}). Try again later.`,
+  });
 });

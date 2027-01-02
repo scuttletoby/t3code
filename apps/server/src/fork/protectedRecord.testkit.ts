@@ -1,0 +1,45 @@
+/** Fork: a protected project's record for tests. Nothing but tests writes one yet. */
+import { ProjectId, ProviderInstanceId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
+import * as ServerSettings from "../serverSettings.ts";
+import type { ProtectedAccount, ProtectedRecord } from "./protectedRecord.ts";
+
+/** Each project id and the account picked for it. A project that is not named is refused. */
+export const recordOfPicks = (
+  picks: Readonly<Record<string, string | ProtectedAccount>>,
+): ProtectedRecord => {
+  const accounts = new Map(
+    Object.entries(picks).map(([projectId, pick]) => [
+      ProjectId.make(projectId),
+      typeof pick === "string" ? { instanceId: ProviderInstanceId.make(pick) } : pick,
+    ]),
+  );
+  return {
+    kind: "recorded",
+    accounts: [...new Map([...accounts.values()].map((one) => [one.instanceId, one])).values()],
+    protectionOf: (projectId) => {
+      const account = accounts.get(projectId);
+      return Effect.succeed(
+        account === undefined
+          ? { kind: "refused", reason: "This project is not protected, so nothing starts here." }
+          : { kind: "protected", account },
+      );
+    },
+  };
+};
+
+/** The settings service as it is with `record` in the loaded policy. */
+export const settingsWithRecord = <E, R>(
+  settings: Layer.Layer<ServerSettings.ServerSettingsService, E, R>,
+  record: ProtectedRecord,
+) =>
+  Layer.effect(
+    ServerSettings.ServerSettingsService,
+    Effect.map(
+      ServerSettings.ServerSettingsService,
+      (service): ServerSettings.ServerSettingsService["Service"] =>
+        Object.assign(Object.create(service), { protectedProjects: record }),
+    ),
+  ).pipe(Layer.provide(settings));

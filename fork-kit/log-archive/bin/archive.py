@@ -20,6 +20,9 @@ from pathlib import Path
 DAY = 86400000
 HEARTBEAT_TOLERANCE = 180000
 RESERVE = 8 * 2**30
+# Logs rotate at about 10 MiB. A tail this long means the writer no longer seals or rotates it.
+STUCK = 256 * 2**20
+BATCH = 256
 KINDS = ('provider', 'trace')
 WAITING = 'waiting-for-first-writer'
 FIELDS = 'seq,stream,generation,kind,pin,lo,hi,reason,at,mtime'
@@ -365,7 +368,7 @@ def collect(home, queue, root, audit, db, dst, fallback):
                     out.unlink(missing_ok=True)
                 elif row['hi'] != row['lo']:
                     if not known or not out.exists():
-                        if pressure or copied >= 256:
+                        if pressure or copied >= BATCH:
                             held.add(row['pin'])
                             pending += 1
                             gaps.add(date(row['mtime']))
@@ -424,20 +427,37 @@ def collect(home, queue, root, audit, db, dst, fallback):
             sync(queue)
         with db:
             db.execute('DELETE FROM pins WHERE id=?', (row['pin'],))
+    # A log that was never sealed has a pin but no row, and its stream still looks alive.
+    sealed = dict(db.execute('SELECT id,pos FROM pins').fetchall())
+    stuck = 0
+    for pin in queue.glob('*.pin'):
+        try:
+            info = pin.lstat()
+            stuck += info.st_size - sealed.get(pin.stem, 0) > STUCK
+            # No log name and no row: only the writer's next seal can still save these bytes.
+            errors += info.st_nlink == 1 and info.st_size > 0 and pin.stem not in sealed
+        except FileNotFoundError:
+            pass
     count, total = dst.execute('SELECT count(*),coalesce(sum(hi-lo),0) FROM inventory').fetchone()
     old = legacy(home)
     recent = db.execute("SELECT 1 FROM gaps WHERE since>? AND reason!='outage' LIMIT 1",
                         (now - 600000,)).fetchone()
-    ok = not (errors or pending or pressure or recent or old['legacyMissing']
-              or 'outage' in states.values())
+    # One pass copies a limited number of objects. A backlog that shrinks is catching up, not
+    # broken. One that does not shrink fails, and an audit needs all of it.
+    previous = dst.execute('SELECT state FROM history ORDER BY day DESC LIMIT 1').fetchone()
+    before = json.loads(previous[0]) if previous else {}
+    draining = bool(copied and not audit and pending
+                    and (not before.get('pending') or pending < before['pending']))
+    ok = not (errors or (pending and not draining) or pressure or recent or stuck
+              or old['legacyMissing'] or 'outage' in states.values())
     result = dict(ok=ok, at=now, streams=states, incomplete=sorted(gaps), receipts=count,
-                  bytes=total, errors=errors, pending=pending, pressure=pressure, **old)
+                  bytes=total, errors=errors, pending=pending, draining=draining, stuck=stuck,
+                  pressure=pressure, **old)
     if fallback:
         # Overlap the first healthy pass. An interrupted or failed handoff retries
         # both collectors, including after a downgrade and subsequent upgrade.
-        previous = dst.execute('SELECT state FROM history ORDER BY day DESC LIMIT 1').fetchone()
-        ready = ok and WAITING not in states.values()
-        if not ready or not previous or not json.loads(previous[0]).get('handoff'):
+        ready = ok and not pending and WAITING not in states.values()
+        if not ready or not before.get('handoff'):
             result['legacyOk'] = run_legacy(fallback)
             result['ok'] = ok and result['legacyOk']
         result['handoff'] = ready and result['ok']

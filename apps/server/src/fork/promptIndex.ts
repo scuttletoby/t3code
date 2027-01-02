@@ -43,8 +43,10 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LocalTaskPrompts from "./localTaskPrompts.ts";
 import { makeNeedsYouStore } from "./needsYou/needsYouStore.ts";
-import { inactiveThread, stepFields, type StepRecord, WHY_MAX } from "./needsYou/needsYouSteps.ts";
+import { inactiveThread, stepFields, type StepRecord } from "./needsYou/needsYouSteps.ts";
+import { WHY_MAX } from "./needsYou/ownerAsk.ts";
 import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
+import { makeProjectTitles, noProjectTitles, type ProjectTitles } from "./projectTitles.ts";
 import {
   type ChainThread,
   READING_CHAIN_MAX,
@@ -91,20 +93,41 @@ export interface IndexedPrompt {
   readonly why?: string;
   readonly link?: string;
   readonly code?: string;
+  /** When it was asked (ms). */
+  readonly since?: number;
+  /** A linked machine's project title; a prompt here gets its own from the thread. */
+  readonly project?: string;
 }
+
+const askedSince = (
+  records: Pick<LocalTaskPrompts.ChildRecords, "runtimeRequests" | "turnItems">,
+) =>
+  new Map<string, number>([
+    ...records.runtimeRequests.map(
+      (request) => [request.id, DateTime.toEpochMillis(request.createdAt)] as const,
+    ),
+    ...records.turnItems.flatMap((item) =>
+      item.startedAt == null ? [] : [[item.id, DateTime.toEpochMillis(item.startedAt)] as const],
+    ),
+  ]);
 
 /** A thread's open prompts, one per card. */
 const indexedPrompts = (
   thread: { readonly id: ThreadId; readonly title: string },
   prompts: LocalTaskPrompts.LocalTaskPrompts,
+  asked: ReadonlyMap<string, number>,
 ): ReadonlyArray<IndexedPrompt> => {
-  const of = (kind: MirrorKind, promptId: string, label: string | null): IndexedPrompt => ({
-    threadId: thread.id,
-    title: thread.title,
-    kind,
-    promptId,
-    label,
-  });
+  const of = (kind: MirrorKind, promptId: string, label: string | null): IndexedPrompt => {
+    const since = asked.get(promptId);
+    return {
+      threadId: thread.id,
+      title: thread.title,
+      kind,
+      promptId,
+      label,
+      ...(since === undefined ? {} : { since }),
+    };
+  };
   return [
     ...prompts.questions.map((question) => of("question", question.requestId, null)),
     ...prompts.approvals.map((approval) => of("approval", approval.requestId, approval.kind)),
@@ -245,14 +268,17 @@ const buildIndex = (input: {
   readonly local: ReadonlyArray<IndexedPrompt>;
   readonly peers: ReadonlyArray<PeerFound>;
   readonly world: ReadingWorld;
+  readonly projects?: ReadonlyMap<ProjectId, string>;
 }): ReadonlyArray<IndexEntry> => {
   const { world } = input;
   const card = (
     prompt: IndexedPrompt,
     machine: MirrorEntry["machine"],
     status: "open" | "offline",
+    projectTitle: string | undefined,
   ): MirrorEntry => {
     const why = fold(prompt.why, WHY_MAX);
+    const project = fold(projectTitle);
     return {
       taskId: null,
       task: fold(prompt.title),
@@ -263,6 +289,8 @@ const buildIndex = (input: {
       label: fold(prompt.label, labelMax(prompt.kind)),
       ...stepFields(prompt),
       ...(why === null ? {} : { why }),
+      ...(project === null ? {} : { project }),
+      ...(prompt.since === undefined ? {} : { since: prompt.since }),
       status,
       reason: null,
     };
@@ -271,13 +299,23 @@ const buildIndex = (input: {
     const asking = world.thread(prompt.threadId);
     return asking === null || asking.deleted || asking.archived
       ? []
-      : [{ entry: card(prompt, null, "open"), reading: cardReader(asking, world) }];
+      : [
+          {
+            entry: card(prompt, null, "open", input.projects?.get(asking.projectId)),
+            reading: cardReader(asking, world),
+          },
+        ];
   });
   const remote = input.peers.flatMap((peer) =>
     peer.prompts.map((prompt): IndexEntry => {
       const target = world.thread(prompt.readingThreadId);
       return {
-        entry: card(prompt, { environmentId: peer.environmentId, label: peer.label }, peer.status),
+        entry: card(
+          prompt,
+          { environmentId: peer.environmentId, label: peer.label },
+          peer.status,
+          prompt.project,
+        ),
         reading:
           prompt.direct && peer.status === "open" && target && !target.archived && !target.deleted
             ? {
@@ -356,23 +394,27 @@ const pageOf = (
   return { entries, ...(world.unavailable ? { unavailable: true } : {}) };
 };
 
-/** Threads here, not archived or deleted, with a pending request or waiting card. One extra detects truncation. */
+/**
+ * Threads here, not archived or deleted, with a pending request or waiting card. One extra detects
+ * truncation. Starts from the few open prompts: asking every thread for its own costs seconds on a
+ * large database.
+ */
 export const threadsWithOpenPrompts = Effect.fn("PromptIndex.threadsWithOpenPrompts")(function* () {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ readonly thread_id: string }>`
-    SELECT t.thread_id FROM orchestration_v2_projection_threads t
+    SELECT t.thread_id FROM (
+      SELECT request.thread_id FROM orchestration_v2_projection_runtime_requests request
+        INDEXED BY orchestration_v2_projection_requests_recovery_idx
+      WHERE request.status = 'pending'
+      UNION
+      SELECT item.thread_id FROM orchestration_v2_projection_turn_items item
+        INDEXED BY orchestration_v2_projection_turn_items_active_run_idx
+      -- The index's own condition, then the one this needs.
+      WHERE item.status IN ('pending', 'running', 'waiting') AND item.status = 'waiting'
+        AND item.type IN ('secret_request', 'link_request')
+    ) AS prompted
+    CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = prompted.thread_id
     WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-      AND (
-        EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_runtime_requests request
-          WHERE request.thread_id = t.thread_id AND request.status = 'pending'
-        )
-        OR EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_turn_items item
-          WHERE item.thread_id = t.thread_id
-            AND item.type IN ('secret_request', 'link_request') AND item.status = 'waiting'
-        )
-      )
     ORDER BY t.updated_at DESC
     LIMIT ${MAX_THREADS + 1}
   `;
@@ -457,6 +499,7 @@ const promptsOfThread = (
         : indexedPrompts(
             records.thread,
             LocalTaskPrompts.promptsInRuns(records, LocalTaskPrompts.openRuns(records)),
+            askedSince(records),
           ),
     ),
     // One thread that cannot be read leaves the others' cards.
@@ -496,6 +539,7 @@ const stepPrompts = (threads: Threads, record: StepRecord) => {
               label: record.step,
               ...stepFields(record),
               why: record.why,
+              since: record.createdAt,
             },
           ],
     ),
@@ -607,6 +651,8 @@ const PeerAnswer = Schema.Struct({
       link: Schema.optionalKey(Schema.String),
       code: Schema.optionalKey(Schema.String),
       why: Schema.optionalKey(Schema.String),
+      project: Schema.optionalKey(Schema.String),
+      since: Schema.optionalKey(Schema.Number),
       readingThreadId: ThreadId,
       direct: Schema.optionalKey(Schema.Boolean),
     }),
@@ -794,6 +840,8 @@ const peerPrompts = (
             promptId: entry.promptId,
             label: entry.label,
             ...(entry.why === undefined ? {} : { why: entry.why }),
+            ...(entry.project === undefined ? {} : { project: entry.project }),
+            ...(entry.since === undefined ? {} : { since: entry.since }),
             ...stepFields(entry),
             direct: isDirect,
             readingThreadId: reading.threadId,
@@ -819,6 +867,7 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
   /** The steps recorded here (every state); by default the server's `needs-you-steps.json`. */
   readonly steps?: Effect.Effect<ReadonlyArray<StepRecord>>;
   readonly readPeer?: ReadPeer;
+  readonly projectTitles?: ProjectTitles;
 }) {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const settings = yield* ServerSettingsService;
@@ -918,8 +967,11 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
       ),
       linked !== "any",
     );
+    const projects = yield* (options?.projectTitles ?? noProjectTitles)(
+      local.flatMap((prompt) => world.thread(prompt.threadId)?.projectId ?? []),
+    );
     return {
-      index: buildIndex({ local, peers, world }),
+      index: buildIndex({ local, peers, world, projects }),
       world: {
         ...world,
         unavailable:
@@ -1064,7 +1116,10 @@ export class PromptIndexService extends Context.Service<
  * The reader, built once per server (layers memoize by reference): the prompt mirror
  * (promptMirror.ts) and both routes read the same one, so linked machines are asked once.
  */
-export const layer = Layer.effect(PromptIndexService, makeReader());
+export const layer = Layer.effect(
+  PromptIndexService,
+  Effect.flatMap(makeProjectTitles, (projectTitles) => makeReader({ projectTitles })),
+);
 
 /** Both routes in the server's routes (fork/forkLayers.ts). */
 export const layerRoutes = Layer.unwrap(

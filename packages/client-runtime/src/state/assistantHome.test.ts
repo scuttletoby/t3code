@@ -67,6 +67,21 @@ describe("assistantHomeView", () => {
         },
       },
       {
+        name: "settings not loaded yet: its thread is shown as the assistant, nothing is named for it",
+        servers: [server("hub", { enabled: null }), server("mac", { home: "hub" })],
+        view: {
+          shown: "hub" as EnvironmentId,
+          home: "hub" as EnvironmentId,
+          toName: [],
+          conflict: false,
+        },
+      },
+      {
+        name: "settings not loaded yet beside a loaded server: the loaded one's, as after the load",
+        servers: [server("hub", { enabled: null, alwaysOn: true }), server("mac")],
+        view: { shown: "mac" as EnvironmentId, home: null, toName: [], conflict: false },
+      },
+      {
         name: "the home is down and its roles unknown: no device's own is shown",
         servers: [
           server("hub", { home: "hub", hasAssistant: false }),

@@ -66,11 +66,14 @@ def read_plan(lines):
     return would, kept
 
 
-def unread(lines):
+LATER = 'left for a later run: '         # the header of engine.py's list of what waits for a hidden process
+
+
+def unread(lines, header='exit 1: '):
     """The plan's own list of what made its exit code 1 (engine.py names each such path at its end, with the rule
-    and why): that block of lines, or [] when the plan printed none."""
+    and why), or the list under another `header` (LATER): that block of lines, or [] when the plan printed none."""
     for i, line in enumerate(lines):
-        if line.startswith('exit 1: '):
+        if line.startswith(header):
             block = [line]
             for more in lines[i + 1:]:
                 if not more.startswith('  '):

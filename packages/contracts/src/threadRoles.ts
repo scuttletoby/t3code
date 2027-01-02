@@ -73,6 +73,26 @@ function readThreadRoles(raw: unknown): {
   };
 }
 
+/**
+ * The orchestrator `threadId` works under as a sub-orchestrator, or `null`: its mark counts while the
+ * thread it names is some project's orchestrator (of any project, fork issue 3308) and the marked
+ * thread is not one itself. The one rule; the caller checks that the threads are there.
+ */
+export function subOrchestratorLead(
+  roles: {
+    readonly orchestrators: { readonly [projectId: string]: string };
+    readonly subOrchestrators?: { readonly [threadId: string]: string };
+  },
+  threadId: string,
+): string | null {
+  const marks = roles.subOrchestrators;
+  const lead = marks !== undefined && Object.hasOwn(marks, threadId) ? marks[threadId]! : null;
+  const orchestrators = Object.values(roles.orchestrators);
+  return lead !== null && orchestrators.includes(lead) && !orchestrators.includes(threadId)
+    ? lead
+    : null;
+}
+
 /** {@link ThreadRoles} as the settings file holds it: read by {@link readThreadRoles}. */
 export const ThreadRolesFromSettingsFile = Schema.Unknown.pipe(
   Schema.decodeTo(

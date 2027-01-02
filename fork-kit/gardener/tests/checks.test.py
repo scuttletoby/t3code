@@ -833,7 +833,27 @@ class WaitingList(Check):
                          [('#1', 'waiting-list.check-again'), ('#2', 'waiting-list.check-again'),
                           ('#3', 'waiting-list.orchestrator')])
         self.assertNotIn('src/limits', str(findings))
-        self.run_check('waiting-list', gh=self.script('offline', 'raise SystemExit(1)'), code=1)
+        offline = self.script('offline', 'raise SystemExit(1)')
+        self.run_check('waiting-list', gh=offline, code=1)
+
+        # On the server's own machine the page gets the same flags, and a failed read keeps them.
+        import sqlite3
+        sqlite3.connect(os.path.join(self.root, 'statev2.sqlite')).executescript("""
+            CREATE TABLE orchestration_v2_projection_threads (thread_id, project_id, deleted_at, archived_at);
+            CREATE TABLE orchestration_v2_projection_turn_items (thread_id, turn_item_id, type, status, payload_json);
+        """)
+        local = {'label': 'review', 'stateDir': self.root, 'projectId': 'one'}
+        self.run_check('waiting-list', local, gh=gh, dryRun=True)
+        folder = os.path.join(self.root, 'question-checks')
+        self.assertFalse(os.path.exists(folder))
+        self.run_check('waiting-list', local, gh=gh)
+        self.run_check('waiting-list', local, gh=offline, code=1)
+        self.assertEqual(os.listdir(folder), ['example-owner__app.json'])
+        with open(os.path.join(folder, 'example-owner__app.json'), encoding='utf-8') as source:
+            saved = json.load(source)
+        self.assertEqual((saved['version'], saved['repository']), (1, 'example-owner/app'))
+        self.assertEqual(saved['questions'], [{'number': 1, 'reason': 'issue-decided', 'issue': 7},
+                                              {'number': 2, 'reason': 'file-changed'}])
 
     def test_only_old_open_cards_without_a_recent_run_in_the_asking_chat(self):
         import sqlite3
@@ -1492,6 +1512,33 @@ class MachineTools(Check):
         self.assertIn('machine-tools.install-list', self.ids(self.run_check('machine-tools', opts)))
         missing = dict(opts, installList='gone')
         self.assertIn('machine-tools.install-list', self.ids(self.run_check('machine-tools', missing)))
+
+    def test_project_install_list_link_to_a_machine_path(self):
+        """#3150: `link:/...` and `link:~/...` name a path on the machine, not one in the list's repository."""
+        kit, tool = '/opt/kit/current/bin/tool', self.HOME + '/.local/bin/tool'
+        self.file('/opt/kit/versions/1/bin/tool')
+        self.link('/opt/kit/current', '/opt/kit/versions/1')
+        self.link(tool, kit)
+        self.link('/usr/local/bin/tool', tool)                                  # a link to a link: its own text counts
+        self.link('/usr/local/bin/elsewhere', '/opt/kit/versions/1/bin/tool')   # the same file, past `current`
+        self.link('/usr/local/bin/gone', '/opt/old/tool')
+        self.file('/usr/local/bin/plain')
+        opts = {'scan': ['/usr/local/bin'], 'installHost': 'example', 'installList': 'installed.tsv'}
+        good = f'example /usr/local/bin/tool link:~/.local/bin/tool\nexample ~/.local/bin/tool link:{kit}\n'
+        bad = (f'example /usr/local/bin/elsewhere link:{kit}\nexample /usr/local/bin/plain link:{kit}\n'
+               f'example /usr/local/bin/absent link:{kit}\nexample /usr/local/bin/gone link:/opt/old/tool\n'
+               f'other /usr/local/bin/other link:{kit}\n')
+        Check.write(self, 'installed.tsv', good + bad)
+        self.assertEqual(self.found(**opts), [('machine-tools.broken-link', '/usr/local/bin/gone'),
+                                              ('machine-tools.drift', '/usr/local/bin/elsewhere'),
+                                              ('machine-tools.drift', '/usr/local/bin/plain'),
+                                              ('machine-tools.missing', '/usr/local/bin/absent')])
+        for row in ('file:/opt/kit/tool', 'link:/opt/../tool', 'link:', 'copy:/opt/kit/tool'):
+            with self.subTest(row=row):
+                Check.write(self, 'installed.tsv', f'example /usr/local/bin/tool {row}\n')
+                found = self.run_check('machine-tools', dict(opts, scan=[]))
+                self.assertEqual([(f['id'], f['text']) for f in found],
+                                 [('machine-tools.install-list', 'invalid install list row 1')])
 
     def test_drift_matches_a_name_only_at_the_top_of_a_sources_folder(self):
         """#1283 code lens: a common name (install) deeper in a sources folder is an unrelated file, not the one a

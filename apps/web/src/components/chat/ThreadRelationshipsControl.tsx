@@ -381,6 +381,8 @@ function RemoteSubagentRow(props: {
               size="sm"
               variant="ghost"
               part="row"
+              // Fork: the title takes its room first; "on <computer>" keeps 2.25rem and grows into what is left.
+              className="[&>.flex-1]:flex-auto [&>.text-2xs]:contents [&>.text-2xs>*+*]:-ms-1.5 [&>.text-2xs>.truncate]:max-w-max [&>.text-2xs>.truncate]:flex-[999_0_2.25rem]"
               {...(opener ? trigger(opener.open, { panel: opener.mode === "linked" }) : {})}
             />
           }
@@ -494,6 +496,8 @@ function DelegatedFromRow(props: {
               size="sm"
               variant="ghost"
               part="row"
+              // Fork: title first, as above.
+              className="[&>.flex-1]:flex-auto [&>.text-2xs]:max-w-max [&>.text-2xs]:flex-[999_0_2.25rem]"
               aria-disabled={environmentLabel === null || undefined}
               onClick={() => {
                 if (environmentLabel === null) return;

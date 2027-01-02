@@ -36,12 +36,9 @@ import {
 } from "../components/settings/settingsSearch";
 
 function RestoreDeviceDefaultsButton({ onRestored }: { onRestored: () => void }) {
-  const focusRestore = subjects.useRestoreTarget();
   const { changedSettingLabels, restoreDefaults } = useSettingsRestore(onRestored);
   return (
     <Button
-      id="restore-defaults"
-      ref={focusRestore}
       size="xs"
       variant="ghost"
       disabled={changedSettingLabels.length === 0}

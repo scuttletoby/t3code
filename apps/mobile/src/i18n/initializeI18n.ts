@@ -1,5 +1,6 @@
 import { initializeGT } from "gt-react-native";
 
+import { addForkTexts } from "./forkTexts";
 import { DEFAULT_LOCALE, SUPPORTED_LOCALES } from "./locales";
 
 // Committed catalogs, so forks and offline installs never reach GT's CDN. English is the source.
@@ -17,6 +18,8 @@ const CATALOGS: Readonly<Record<string, () => unknown>> = {
   ru: () => require("./translations/ru.json"),
   sv: () => require("./translations/sv.json"),
 };
+
+addForkTexts(CATALOGS);
 
 initializeGT({
   defaultLocale: DEFAULT_LOCALE,

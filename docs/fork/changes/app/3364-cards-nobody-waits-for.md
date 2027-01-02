@@ -1,0 +1,5 @@
+- Change: A card for a command a guard refused leaves by itself when nobody waits for the answer: the chat is archived or deleted, or the helper's task has ended, it worked on without the command and its last message does not name the request. An agent sees the open cards of its own chat and its helpers with `t3_pending_request` and can take one back with a reason (`withdraw`). A finished helper's result names the cards it left open. Taking back never allows a command, and a card stays when it cannot be read whether somebody still waits.
+- Why: Cards of finished helpers stayed for up to 24 hours although allowing them did nothing.
+- Setting: none
+- Default: always
+- PR: [#3364](https://github.com/scuttletoby/t3code/issues/3364)

@@ -1,6 +1,0 @@
-{
-  "why": "Scheduled tasks (#3265) explain when supervised runs may pause.",
-  "added": [
-    "\"fef9e6c7e62340b5\": \"감독 모드의 작업은 질문에 답할 때까지 일시 중지될 수 있습니다.\","
-  ]
-}

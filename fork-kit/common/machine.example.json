@@ -170,6 +170,7 @@
       "issueCheckedRepos": [{ "repo": "example-owner/repo", "use": "example issue new" }],
       "wideSearchRoots": ["/", "/home", "/Users"],
       "sharedImages": ["postgres:16"],
+      "liveDatabases": [{ "file": "~/.app/live.sqlite", "use": "app copy-database NEW_FILE" }],
       "sharedUnits": [
         "ci.slice",
         "heavy.slice",
@@ -183,6 +184,7 @@
       ],
       "testJobs": true,
       "testCommands": [
+        { "words": ["playwright", "test"], "kind": "test.playwright", "mb": 2304 },
         { "words": ["vitest"] },
         { "words": ["vp", "test"] },
         { "words": ["python3", "*.test.py"] }
@@ -190,11 +192,20 @@
       "testKind": "test",
       "testMb": 768,
       "renderJobs": true,
-      "renderCommands": [{ "words": ["blender", "-b"] }, { "words": ["blender", "--background"] }],
+      "renderCommands": [
+        { "words": ["blender", "-b"] },
+        { "words": ["blender", "--background"] },
+        { "words": ["chrome", "--headless*"], "kind": "render.page", "mb": 640 },
+        { "words": ["chromium", "--headless*"], "kind": "render.page", "mb": 640 }
+      ],
       "renderKind": "render",
       "renderMb": 6144,
       "typecheckJobs": true,
       "typecheckCommands": [
+        { "words": ["vp", "lint", "*.ts*"], "kind": "typecheck.files", "mb": 1536 },
+        { "words": ["effect-tsgo", "vp", "lint", "*.ts*"], "kind": "typecheck.files", "mb": 1536 },
+        { "words": ["node", "*lint-staged.ts"], "kind": "typecheck.files", "mb": 1536 },
+        { "words": ["node", "*check-changed.ts"], "kind": "typecheck.changed", "mb": 5248 },
         { "words": ["tsc"] },
         { "words": ["tsgo"] },
         { "words": ["tsrs"] },
@@ -266,7 +277,8 @@
           "config": ".github/fork-issue-state.json",
           "branch": "main"
         }
-      ]
+      ],
+      "visualRepos": ["example-owner/repo"]
     },
     "budgetedFiles": {
       "stateDir": "~/.local/state/budgeted-files",

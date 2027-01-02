@@ -322,6 +322,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "checkoutCleanupCommand",
+    default: [],
+    off: true,
+    reason:
+      "T3 removes no checkout through another program. A machine with the checkout-cleanup kit names its command here.",
+    decidedIn: "#3016",
+  },
+  {
+    scope: "server",
     key: "limitReportOnce",
     default: true,
     off: false,
@@ -337,6 +346,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     reason:
       "On by default: a delegated child that stopped on a usage limit more than 24 hours before its reset asks its parent to resume or cancel it instead of resuming by itself; its work may have been done another way since. Threads a person started resume as upstream. 0 resumes every child as upstream.",
     decidedIn: "#2542",
+  },
+  {
+    scope: "server",
+    key: "limitResumesPerAccount",
+    default: 3,
+    off: false,
+    reason:
+      "On by default: after a usage reset, stopped threads resume only while fewer than 3 agents are live on their account, a person's threads first. If the account stays that busy, one still goes every 2 minutes, so none waits for ever. All at once they emptied the new window in minutes and stopped again. 0 resumes all at once, as upstream.",
+    decidedIn: "#3169",
   },
   {
     scope: "server",

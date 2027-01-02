@@ -13,6 +13,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
+import { AppAtomRegistryProvider } from "~/rpc/atomRegistry";
 import { render } from "../../../../test/render";
 import { ComposerBannerStack } from "../../chat/ComposerBannerStack";
 
@@ -125,8 +126,16 @@ function resetStubs() {
   state.guards = [];
 }
 
-function Banners({ threadRef }: { readonly threadRef: ScopedThreadRef | null }) {
+function BannerStack({ threadRef }: { readonly threadRef: ScopedThreadRef | null }) {
   return <ComposerBannerStack items={useForkPromptMirrorItems(threadRef)} />;
+}
+/** In the app's own atom registry: the taps on guard requests are kept there. */
+function Banners(props: { readonly threadRef: ScopedThreadRef | null }) {
+  return (
+    <AppAtomRegistryProvider>
+      <BannerStack {...props} />
+    </AppAtomRegistryProvider>
+  );
 }
 
 describe("prompt mirror banners", () => {

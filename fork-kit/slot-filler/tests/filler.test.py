@@ -661,6 +661,20 @@ class SlotCounting(Base):
         self.assertEqual(counts['north'], {'agents': 1, 'writers': 1})   # unknown kind counts as a writer
         self.assertEqual(counts[None], {'agents': 1, 'writers': 1})      # an environment no machine names
 
+    def test_a_child_woken_by_a_message_keeps_the_kind_of_its_newest_start(self):
+        """#2685: the message starts a new task in the same thread; no record of the thread: a writer, as before."""
+        f = sf.Filler(self.cfg, self.w)
+        os.makedirs(os.path.join(self.q, 'started'))
+        for name, rec in (('b', {'kind': 'lens', 'taskId': 't2', 'childThreadId': 'th', 'startedAt': '2026-12-02T00:00:00Z'}),
+                          ('a', {'kind': 'writer', 'taskId': 't1', 'childThreadId': 'th', 'startedAt': '2026-12-01T00:00:00Z'}),
+                          ('old', {'kind': 'lens', 'taskId': 't0', 'childThreadId': None})):
+            with open(os.path.join(self.q, 'started', name + '.json'), 'w') as fh:
+                json.dump(dict(rec, id=name), fh)
+        live = {'status': 'running', 'live': True, 'environmentId': None}
+        self.assertEqual(f.count([dict(live, taskId='sent', childThreadId='th')])['local'], {'agents': 1, 'writers': 0})
+        self.assertEqual(f.count([dict(live, taskId='x', childThreadId='other'), dict(live, taskId='y')])['local'],
+                         {'agents': 2, 'writers': 2})
+
     def test_children_already_running_take_their_slots(self):
         self.w.api.live = [{'taskId': f'x{i}', 'status': 'running', 'live': True, 'environmentId': None}
                            for i in range(3)]
@@ -4299,6 +4313,32 @@ class AddItem(Base):
         self.assertEqual((rc, err), (0, ''))
         self.assertIn('already in the queue', out)
         self.assertIn(self.rules, out)
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [], 'it waits for the machine that takes its brief')
+        self.cfg['machines']['local']['maxAgents'] = 3
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['here', 'w1'])
+        self.assertEqual([b['task']['target'].get('environmentId') for b in self.w.api.starts], [None, None])
+
+    def test_an_allowed_brief_refusal_still_needs_one_machine_that_can_run_the_item(self):
+        self.cfg['serverOnlyPaths'] = [self.tmp]
+        self.cfg['machines']['east'] = {'environmentId': 'env-east'}
+        self.write('briefs/w1.md', 'x')
+        it = self.spec('w1', machines=['north', 'east'])
+        self.write('briefs/w1.md', f'Read {self.rules}.\n')
+        cases = ((it, {}),                                                      # every listed machine refuses it
+                 (dict(it, machines=['local', 'north']), {'kinds': ['lens']}),  # the one that reads it takes no writer
+                 (dict(it, machines=['local', 'north']), {'accounts': {'claudeAgent': None}}))     # or has no account
+        local = self.cfg['machines']['local']
+        for item, change in cases:
+            with self.subTest(change=change), patch.dict(local, change):
+                rc, out, _ = self.add(item, allow_brief_refusal=True, as_json=True)
+                no = json.loads(out)
+                self.assertEqual((rc, no['id'], no['state']), (3, 'w1', 'refused'))
+                self.assertIn('north refuses the brief', no['why'])
+                self.assertNotIn('--allow-brief-refusal', no['why'])
+                self.assertEqual(self.queue_names(), [])
 
     def test_the_item_fields_the_timer_takes_are_known_to_add(self):
         it = self.spec('w2', parentThreadId='thread-sub', excludeFamilies=['openai'], soleReviewer=True,
@@ -10674,6 +10714,25 @@ class ModelTiers(Base):
                 self.run_filler()
                 self.assertEqual(self.started_ids(), [])
                 self.assertEqual(self.w.api.starts, [])
+
+        # T3's present history name and the older one both count, the newest reading wins; a meter that differs
+        # only by case, or a file T3 set aside, is never read for this one.
+        full = {'checkedAt': fresh, 'windows': self.ag_windows(95)}
+        newer = (NOW - datetime.timedelta(minutes=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        room = {'checkedAt': newer, 'windows': self.ag_windows(20, 15)}
+        for name, old, new, held in (('antigravity_a', None, room, False), ('antigravity_a', room, full, False),
+                                     ('antigravity_a', dict(full, checkedAt=newer), dict(room, checkedAt=fresh), True),
+                                     ('Antigravity_A', room, room, True), ('antigravity_a.shared', room, None, True)):
+            with self.subTest(name=name, old=old, new=new):
+                clear_ag()
+                paths = [self.ag_jsonl(n, json.dumps(r)) for n, r in (
+                    (name, old), (re.sub('[A-Z]', lambda m: '~' + m.group().lower(), name) + '~', new)) if r]
+                f, u = sf.Filler(self.cfg, self.w), dict(self.cfg['usage'])
+                why = f._antigravity_usage_uncached(u, 'local', 'antigravity_a', 'gemini-4-neon')
+                self.assertEqual(why is not None, held, why)
+                self.assertEqual(f._has_antigravity_meter(u, 'local', 'antigravity_a'), name == 'antigravity_a')
+                for p in paths:
+                    os.remove(p)
 
         # Generic Gemini buckets alone must NOT satisfy Argon or 3P models; Neon starts on generic Gemini buckets
         clear_ag()

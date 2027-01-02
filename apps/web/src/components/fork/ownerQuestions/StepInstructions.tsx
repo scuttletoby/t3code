@@ -1,5 +1,5 @@
-/* oxlint-disable t3code/no-untranslated-copy -- Fork-only UI. */
 import { useState } from "react";
+import { T, useGT } from "gt-react";
 import { ExternalLinkIcon } from "lucide-react";
 import { useOpenLink } from "~/browser/useOpenLink";
 import { MessageCopyButton } from "../../chat/MessageCopyButton";
@@ -12,6 +12,7 @@ export function StepInstructions({
   readonly link?: string | undefined;
   readonly code?: string | undefined;
 }) {
+  const gt = useGT();
   const open = useOpenLink(null);
   const [failed, setFailed] = useState(false);
   const url = link && URL.canParse(link) ? new URL(link) : null;
@@ -30,11 +31,11 @@ export function StepInstructions({
             }}
           >
             <ExternalLinkIcon />
-            <span className="truncate">Open {url.host}</span>
+            <span className="truncate">{gt`Open ${{ host: url.host }}`}</span>
           </Button>
           {failed ? (
             <p role="alert" className="text-destructive">
-              Could not open the link.
+              <T>Could not open the link.</T>
             </p>
           ) : null}
         </div>
@@ -46,7 +47,7 @@ export function StepInstructions({
           </code>
           <MessageCopyButton
             text={code}
-            label="Copy"
+            label={gt`Copy`}
             className="after:content-[attr(aria-label)]"
           />
         </div>

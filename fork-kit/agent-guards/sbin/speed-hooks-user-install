@@ -9,8 +9,9 @@ Copies poll-loop-guard, read-size-guard, batch-nudge and rule-guard with the mod
 ~/.local/share/fork-kit/agent-guards, so a moved or switched checkout changes nothing for them, then puts their
 entries in the user's Claude Code settings (--file once per settings folder; default: claude-settings' own) through
 the claude-settings kit (backup first, whole file or old file). Other hooks in the file stay. Run again: updates the
-files, and writes the settings only when an entry is missing or different.
+files, replaces entries an older version wrote, and writes the settings only when an entry is missing or different.
 --uninstall takes the entries out and leaves the files: a session that is already running still calls them.
+A job rule that is on in the machine file where heavy runs no jobs (#3444) is refused before anything is written.
 Linux has the managed install (agent-guards-install). Exit 0 done, 2 an error.
 """
 import os, sys, tempfile
@@ -20,7 +21,7 @@ from importlib.util import module_from_spec, spec_from_loader
 sys.dont_write_bytecode = True   # nothing written into the checkout
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(KIT, 'lib'))
-from agent_guards import wiring  # noqa: E402
+from agent_guards import config, jobrules, wiring  # noqa: E402
 
 HOOKS = ('poll-loop-guard', 'read-size-guard', 'batch-nudge')
 DOCKER = ('rule-guard', '--only', 'sharedDocker')   # macOS: the hook and its arguments
@@ -38,6 +39,7 @@ RUN = ("import os, sys; p = sys.argv[1]; os.path.isfile(p) or sys.exit(p + ' is 
 # rule-guard is big and only a command that says docker concerns it: the others stop here, before it is compiled
 RUN_DOCKER = RUN.replace('sys.argv = ', "import io; d = sys.stdin.read(); 'docker' in d.lower() or sys.exit(); "
                          'sys.stdin = io.StringIO(d); sys.argv = ', 1)
+PYTHON_ARGS = ['-IB', '-X', 'utf8', '-c']   # before the code in every entry; `ours` knows an entry by them
 
 
 def claude_settings():
@@ -78,13 +80,21 @@ def handler(hook, dest, timeout, run=RUN, args=()):
     python = getattr(sys, '_base_executable', None) or sys.executable   # not a virtual environment's: that may go
     return {'type': 'command', 'command': python, 'timeout': timeout,
             # utf8: Claude Code sends UTF-8, Windows' Python reads the ANSI code page
-            'args': ['-IB', '-X', 'utf8', '-c', run, os.path.join(dest, 'bin', hook), *args]}
+            'args': [*PYTHON_ARGS, run, os.path.join(dest, 'bin', hook), *args]}
 
 
 def ours(h):
+    """Whether this installer wrote the entry, now or in an older version: its fixed Python arguments, then a hook file
+    in its folder. The code between them changes with the versions."""
     args = h.get('args') if isinstance(h, dict) else None
-    return isinstance(args, list) and any(isinstance(a, str) and a.replace('\\', '/').endswith(
-        tuple('/'.join(('', *HOME_DIR, 'bin', h)) for h in (*HOOKS, DOCKER[0]))) for a in args)
+    return (isinstance(args, list) and len(args) > 5 and args[:4] == PYTHON_ARGS and isinstance(args[5], str)
+            and args[5].replace('\\', '/').endswith(
+                tuple('/'.join(('', *HOME_DIR, 'bin', h)) for h in (*HOOKS, DOCKER[0]))))
+
+
+def has_ours(entry):
+    hooks = entry.get('hooks') if isinstance(entry, dict) else None
+    return isinstance(hooks, list) and any(map(ours, hooks))
 
 
 def wanted(current, dest, install=True, platform=sys.platform):
@@ -96,9 +106,8 @@ def wanted(current, dest, install=True, platform=sys.platform):
     for event, entries in hooks.items():
         kept = []
         for e in entries:
-            hs = e.get('hooks') if isinstance(e, dict) else None
-            if isinstance(hs, list) and any(map(ours, hs)):
-                e = dict(e, hooks=[h for h in hs if not ours(h)])
+            if has_ours(e):
+                e = dict(e, hooks=[h for h in e['hooks'] if not ours(h)])
                 if not e['hooks']:
                     continue
             kept.append(e)
@@ -127,6 +136,7 @@ def run(files, home, install=True, out=sys.stdout, err=sys.stderr, platform=sys.
             return 2
     for path in files:
         try:
+            cs.forget_owned(path, has_ours)
             cs.apply_file(path, lambda current: wanted(current, dest, install, platform), out)
         except (cs.Refused, OSError) as e:
             print(f'speed-hooks-user-install: {path}: {e}', file=err)
@@ -154,6 +164,11 @@ def main(argv):
     if sys.platform == 'darwin' and os.geteuid() == 0:
         print('speed-hooks-user-install: run it as the user whose sessions get the hooks, without sudo',
               file=sys.stderr)
+        return 2
+    rules = jobrules.turned_on(config.load('ruleGuard')[0]) if install else []
+    refused = jobrules.refusal(rules, jobrules.runs_jobs()) if rules else None
+    if refused:
+        print(f'speed-hooks-user-install: {refused}', file=sys.stderr)
         return 2
     return run(files or [cs.default_file()], os.path.expanduser('~'), install)
 

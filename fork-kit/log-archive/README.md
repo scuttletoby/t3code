@@ -15,8 +15,8 @@ must be its `provider` child. A different trace parent needs its own deployment.
 Do not point two collectors at the same archive.
 
 ```sh
-python3 -IB fork-kit/log-archive/bin/install.py
-python3 -IB fork-kit/log-archive/bin/install.py --apply
+python3 fork-kit/log-archive/bin/log-archive-user-install --dry-run
+python3 fork-kit/log-archive/bin/log-archive-user-install
 ```
 
 The first command only inventories. For a read-only fleet pass, run
@@ -26,11 +26,30 @@ Record logs present, enabled marker, writer database, collector inventory, legac
 index count and missing prefixes. An empty old index proves nothing about workload.
 An unreachable account is unknown. No credentials, names or log records belong in reports.
 
-Apply during the normal server update, before starting the new writer. The installer
-copies the collector by content hash and provisions the private marker directory
-and version-1 `producer.sqlite` before changing the schedule. Reapply after an
-interruption or a kit update. Provisioning preserves existing version-1 receipts.
-The installer leaves the server running.
+List the kit in fork-align's
+[`userKits`](../gardener/README.md#fork-align-every-repository-and-machine-on-the-latest-release)
+(`{ "dir": "log-archive" }`, with `"args": ["--logs", "~/logs"]` for a nondefault
+directory). The collector then follows each release. A server release brings only the
+writer, so a host that is not listed needs the second command by hand, before the new
+writer starts (#3406).
+
+The installer leaves the server running. In this order it:
+
+1. asks everything that can refuse: the platform, the log directory, systemd, the
+   existing job. Nothing is changed yet.
+2. copies the collector into a folder named for its content hash. Older copies stay.
+3. has the new copy provision the private marker directory and the version-1
+   `producer.sqlite`. Existing receipts are kept. A newer schema refuses the install.
+4. moves the job to the new copy.
+
+An error puts the job back as it was. After a stop half-way, run it again. An update
+leaves a job that is off as it is. A first install that fails in step 4 leaves the
+empty queue in place. A server started after that seals into it, loses nothing and
+raises the alarm below until the install works.
+
+On macOS, when the previous job cannot be stopped after the new one is loaded, the
+install fails and both stay. They share one lock. Run it again. Windows is refused
+(#3279).
 
 The existing polling command keeps running on the timer until **both** trace and
 provider have reported. Each stream without a heartbeat row reports
@@ -93,9 +112,27 @@ Both audit and collect take the collector lock and can publish and expire object
   counts, all provider objects and old archives. Legacy zstd index checks only
   establish matching filename prefixes. They cannot establish full content or
   coverage. No backup or snapshot settings change.
-- The queue admits at most 4,096 outstanding receipts and 2 GiB of sealed bytes.
-  Up to 256 copies run per pass. Under 8 GiB free, or at the queue limit, record
-  pressure and refuse eviction. Never clear a queue to fix pressure.
+- The queue has no size limit. Refusing a receipt frees nothing, because the log
+  already holds the bytes. It only stops rotation (#3404). Up to 256 copies run per
+  pass. Under 8 GiB free the collector stops copying, reports pressure and fails.
+  Waiting pins still use disk space, so repair the collector or free space. Never
+  clear a queue to fix pressure.
+
+## Alarms
+
+- **No collector**: when the oldest receipt of a stream has waited through 30 minute
+  checks, the writer creates `trace.uncollected` or `provider.uncollected` in the
+  private directory and logs a warning. It removes the file when that receipt is
+  collected. Nothing is lost while it is there.
+- **Writer outage**: a `.outage` marker at least 30 minutes old.
+- With `waitFor` enabled the supervisor puts both in `supervisor-alerts.json`, which
+  the heartbeat kit sends to the owner. This needs no collector.
+- **Stuck log**: the collector fails with `stuck` above 0 when a pinned log has more
+  than 256 MiB that was never sealed. Logs rotate at about 10 MiB. Keep
+  `T3CODE_TRACE_MAX_BYTES` well below 256 MiB.
+- **Backlog**: `draining: true` means a pass copied objects without errors and fewer
+  wait than before. That passes health. A backlog that does not shrink fails, and an
+  audit needs all of it collected.
 
 ## When the archive is unavailable
 
@@ -107,14 +144,19 @@ Both audit and collect take the collector lock and can publish and expire object
   protect the server disk. Files removed during that outage
   may have no archive copy. A private per-stream outage marker overrides even a
   recent heartbeat. An unsafe directory fails health without writing into it.
+- A log that loses its last name before any receipt gets an empty `.late` file beside
+  its pin. It names the stream, so the next start can still seal it. The collector
+  fails on a pin that has neither a log name nor a row, and never deletes it.
 - Update the kit first. Both writer versions can use the same provisioned file.
   An older collector can process existing receipts, but cannot prepare a missing
   or empty file for the new writer. If the private directory was absent at server
   startup, restart the server after provisioning.
 - Once open, the writer requires a durable handoff before deleting any provider
-  base, parked backup or overflow file. If sealing fails, appends continue while
-  the log disk allows. Rotation and removal can fall behind and files can exceed
-  their usual limits. Restore space promptly. Failed startup seals retry every
+  base, parked backup or overflow file. If sealing fails, rotation and removal wait
+  up to 10 minutes for that file. After that they continue without the receipt. The
+  pin keeps the bytes, the outage marker is set, and the seal is tried again every
+  minute and after a restart. Only a file that cannot be pinned is lost to the
+  archive. It records an `unpinned` gap. Failed startup seals retry every
   minute. A delayed seal does not count as lost data. The next seal starts
   at the last committed offset. A gap that cannot be recorded is retried
   before the next heartbeat.
@@ -155,5 +197,6 @@ Both audit and collect take the collector lock and can publish and expire object
 
 ```sh
 python3 -IB fork-kit/log-archive/tests/archive.test.py
+python3 -IB fork-kit/log-archive/tests/install.test.py
 vp test run apps/server/src/provider/forkLogArchive.test.ts
 ```

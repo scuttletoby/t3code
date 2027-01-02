@@ -27,7 +27,7 @@ Options:
            file of that name deeper in the folder is another file. A folder git cannot read is a note and gives
            no source (fails closed)
 """
-import fnmatch, glob, hashlib, json, os, re, shlex, subprocess, sys
+import errno, fnmatch, glob, hashlib, json, os, re, shlex, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
 from gardener.contract import emit, read_context  # noqa: E402
 
@@ -227,8 +227,12 @@ def in_git(target):
     return folder, 'tracked' if os.path.relpath(target, folder) in files else 'untracked'
 
 
+links = {}     # installed path -> the machine path the project's install list says it links to
+
+
 def project_copies():
-    """Installed path -> (repository path, committed blob id). Generated files only declare their source."""
+    """Installed path -> (repository path, committed blob id). Generated files only declare their source. A "link:"
+    row whose target is a machine path ("/..." or "~/...") goes to `links` instead: that target is in no commit."""
     root = ctx['project'].get('root')
     name = opt.get('installList', 'installed.tsv')
     host = opt.get('installHost', os.uname().nodename.split('.')[0])
@@ -239,7 +243,7 @@ def project_copies():
             raise SystemExit('machine-tools: a relative "installList" needs a project root')
         return {}
     path = os.path.join(root or '', os.path.expanduser(name))
-    files, generated = {}, set()
+    files, generated, linked = {}, set(), {}
     try:
         with open(path, encoding='utf-8') as f:
             for n, line in enumerate(f, 1):
@@ -247,15 +251,18 @@ def project_copies():
                 if not row or row[0].startswith('#') or (row[0] == 'ignore' and len(row) >= 4):
                     continue
                 kind, _, source = row[-1].partition(':')
+                machine = kind == 'link' and a_path(source)
                 if (len(row) != 3 or not a_path(row[1]) or not source or '\0' in line
                         or kind not in ('file', 'link', 'tree', 'heredoc', 'heredoc-sh', 'printf', 'setprop',
                                         'routes', 'none')
-                        or source.startswith('/') or '..' in source.split('/')):
+                        or (source.startswith('/') and not machine) or '..' in source.split('/')):
                     emit('machine-tools.install-list', 'warn', f'invalid install list row {n}', path)
                     continue
                 if row[0] == host and kind != 'none':
                     dest = logical(row[1])
-                    if kind in ('file', 'link'):
+                    if machine:
+                        linked[dest] = logical(source)
+                    elif kind in ('file', 'link'):
                         files[dest] = source
                     else:
                         generated.add(dest)
@@ -264,6 +271,7 @@ def project_copies():
             emit('machine-tools.install-list', 'warn', f'cannot read the install list ({e})', path)
         return {}
     declared.update(generated)
+    links.update(linked)
     if not files:
         return {}
     try:
@@ -362,6 +370,33 @@ def check_installed(path, target):
              'install it again from the committed file')
 
 
+def check_link(path, want):
+    """A listed link to a machine path: the link's own text is compared (not where a chain of links ends), so a link
+    that skips a kit's `current` is found before the kit's next update leaves it behind."""
+    try:
+        have = os.readlink(prefix + path)
+    except (FileNotFoundError, NotADirectoryError):
+        emit('machine-tools.missing', 'warn', f'{path} is missing (the install list says it links to {want})', path,
+             'install it again, or remove its row from the install list')
+        return
+    except OSError as e:
+        if e.errno != errno.EINVAL:
+            emit('machine-tools.unreadable', 'warn', f'cannot read {path} ({e.strerror})', path)
+            return
+        have = None         # there, but no link
+    if prefix and have and have.startswith(prefix + '/'):
+        have = have[len(prefix):]
+    if have is None or os.path.normpath(have) != want:
+        emit('machine-tools.drift', 'warn', f'{path} ' + ('is not a link' if have is None else f'links to {have}')
+             + f', the install list says it links to {want}', path, 'install the link again')
+    elif not os.path.exists(prefix + path):
+        emit('machine-tools.broken-link', 'warn', f'{path} is a link to {want}, which is not there', path,
+             'install what it points to, or remove the link and its row')
+
+
+for path, want in links.items():
+    check_link(path, want)
+
 for folder in dict.fromkeys(logical(x) for x in scan):
     try:
         names = sorted(os.listdir(prefix + folder))
@@ -386,7 +421,7 @@ for folder in dict.fromkeys(logical(x) for x in scan):
         if path in installed:
             check_installed(path, target)
             continue
-        if path in declared:
+        if path in declared or path in links:
             continue
         if from_a_kit(path, target):
             continue

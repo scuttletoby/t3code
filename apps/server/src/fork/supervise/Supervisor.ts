@@ -4,7 +4,7 @@
  * it, then the machine alert channel. A source that cannot be read is named in `unread`; nothing is guessed for it.
  * From its own files it takes the measured gaps and the ledger of told keys, once, at its first tick.
  */
-import { type ForkSupervisorRow, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import { type ForkSupervisorRow, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -36,7 +36,8 @@ import { WAIT_STORE_FILE } from "../../waits/WaitStore.ts";
 import * as WaitStore from "../../waits/WaitStore.ts";
 import * as WorkAdmission from "../../workAdmission.ts";
 import * as HeadLedger from "../budgets/headLedger.ts";
-import { REMINDER_MAX_AGE_MS, supervisorReportIds } from "../delegatedResults/delegatedResults.ts";
+import { resultWaitsForSlot } from "../continuationSlot.ts";
+import { REMINDER_MAX_AGE_MS } from "../delegatedResults/delegatedResults.ts";
 import * as DelegatedResultsStore from "../delegatedResults/DelegatedResultsStore.ts";
 import { makeNeedsYouStore } from "../needsYou/needsYouStore.ts";
 import { settleStep } from "../needsYou/needsYouSteps.ts";
@@ -44,6 +45,7 @@ import * as PromptIndex from "../promptIndex.ts";
 import {
   DRY_RUN_FILE,
   encodeDryRun,
+  HELD_WHILE_RUNNING,
   makeDryLedger,
   readMeasuredSilence,
   TICK_INTERVAL_MS,
@@ -55,8 +57,10 @@ import {
   afterSend,
   LadderLedgerFile,
   type LedgerEntry,
+  groupIds,
   messageIds,
   messageText,
+  planSends,
   type SendOutcome,
   stepLadder,
   stepText,
@@ -64,6 +68,9 @@ import {
   overdue,
   type ThreadNow,
 } from "./ladder.ts";
+import { makeAlarmOver } from "./alarmOver.ts";
+import { readLogArchiveAlarms } from "./logArchiveAlarms.ts";
+import * as QueuedAlarm from "./queuedAlarm.ts";
 import { type CommentFacts, parseReport, type PullRequestFacts } from "./reportCheck.ts";
 import { awakeTick, makeProgressBook, type ProgressReading, readScopeCounters } from "./sampler.ts";
 import {
@@ -71,6 +78,7 @@ import {
   type CurrentPullRequest,
   currentPullRequest,
   loopGoOnAfter,
+  newestRuns,
   reportRuns,
   runStatus,
   type SourceInput,
@@ -94,7 +102,7 @@ export const LEDGER_FILE = "supervisor-ledger.json";
 /** The owner's events (level 3), for the machine's alert channel (fork-kit/heartbeat). */
 export const ALERTS_FILE = "supervisor-alerts.json";
 /** Written each tick, also while off: fork-kit/heartbeat tells the owner when it stops. */
-const HEARTBEAT_FILE = "supervisor-heartbeat.json";
+export const HEARTBEAT_FILE = "supervisor-heartbeat.json";
 /**
  * Since when reports are checked (fork issue 810): written at the first tick that checks, so runs
  * that ended before the check existed are never judged by it.
@@ -215,7 +223,8 @@ export const make = Effect.fn("Supervisor.make")(function* (
   const runner = yield* ProcessRunner.ProcessRunner;
   const promptIndex = yield* Effect.serviceOption(PromptIndex.PromptIndexService);
   // The server's one gate (`SlotGate.layer` memoizes): a wake of an idle thread takes a slot.
-  const delivery = yield* WaitDelivery.make(yield* Effect.serviceOption(SlotGate.SlotGate));
+  const slots = yield* Effect.serviceOption(SlotGate.SlotGate);
+  const delivery = yield* WaitDelivery.make(slots);
   const steps = yield* makeNeedsYouStore;
   // Its own reader of the wait service's file: read only, never repaired or written here.
   const waitStore = yield* WaitStore.make({
@@ -252,11 +261,26 @@ export const make = Effect.fn("Supervisor.make")(function* (
 
   const quiet = <A>(fallback: A) => Effect.orElseSucceed(() => fallback);
 
-  const writeFile = (target: string, contents: string) =>
-    writeFileStringAtomically({ filePath: target, contents }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fs),
-      Effect.provideService(Path.Path, path),
-    );
+  /** What this process last wrote to each file. */
+  const written = new Map<string, string>();
+  /**
+   * Each write syncs the disk twice and most ticks change nothing, so a file that still holds what
+   * this process wrote is left alone. Gone or changed by someone else: written again. No reader
+   * takes a file's age as a sign of life: the heartbeat and the rows carry their own time.
+   */
+  const writeFile = Effect.fnUntraced(
+    function* (target: string, contents: string) {
+      if (written.get(target) === contents) {
+        const onDisk = yield* fs.readFileString(target).pipe(quiet(undefined));
+        if (onDisk === contents) return;
+      }
+      written.delete(target);
+      yield* writeFileStringAtomically({ filePath: target, contents });
+      written.set(target, contents);
+    },
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(Path.Path, path),
+  );
 
   /** None without a file; one that is there but unreadable fails, so it is never written over. */
   const readLedger = Effect.gen(function* () {
@@ -267,7 +291,12 @@ export const make = Effect.fn("Supervisor.make")(function* (
       ),
     );
     if (text === undefined) return [];
-    return (yield* decodeLedger(text)).entries;
+    // One waiting since before alarms shared a message may have gone out under its own ids.
+    return (yield* decodeLedger(text)).entries.map((entry): LedgerEntry =>
+      entry.state === "sending" && entry.message === undefined
+        ? { ...entry, message: groupIds([entry]).messageId }
+        : entry,
+    );
   });
 
   const saveLedger = (entries: ReadonlyArray<LedgerEntry>) =>
@@ -290,32 +319,74 @@ export const make = Effect.fn("Supervisor.make")(function* (
           quiet(null),
         );
 
-  const send = Effect.fn("Supervisor.send")(function* (entry: LedgerEntry, now: ThreadNow) {
-    const to = entry.told.at(-1)!;
-    if (now.kind === "unread") return sendLater;
-    const result = yield* delivery.deliver({
-      threadId: ThreadId.make(to),
-      ...(entry.level === 1 && entry.task !== undefined
-        ? supervisorReportIds(ThreadId.make(to), NodeId.make(entry.task), entry.key)
-        : messageIds(entry.key, entry.level)),
-      text: messageText(entry),
+  /** Parents with a finished result whose own message waits for an agent slot: it is not lost. */
+  const resultWaits = (threadId: string) =>
+    Option.isNone(slots)
+      ? Effect.succeed(false)
+      : slots.value.line.pipe(
+          Effect.map((line) => resultWaitsForSlot(line, ThreadId.make(threadId))),
+        );
+
+  /** The parent takes its results by itself now: its turn runs, or their message is in line. */
+  const takesResults = Effect.fnUntraced(function* (threadId: string) {
+    if (yield* resultWaits(threadId)) return true;
+    const { runs } = yield* threads.getThreadRecords(ThreadId.make(threadId), ["runs"], {
+      latestRunLimit: RUNS_PER_THREAD,
     });
+    return runs.some((run) => runStatus(run.status) === "running");
+  }, quiet(true));
+
+  /**
+   * One message with these alarms. A tick takes seconds, so each is read again first: one whose
+   * reason is gone, or that the parent's own turn takes, is left out and judged again next tick.
+   */
+  const send = Effect.fn("Supervisor.send")(function* (
+    group: ReadonlyArray<LedgerEntry>,
+    now: ThreadNow,
+    /** Keys an earlier tick already tried to send: their message may be in the thread. */
+    tried: ReadonlySet<string>,
+  ) {
+    const outcomes = new Map<string, SendOutcome>();
+    const settle = (entries: ReadonlyArray<LedgerEntry>, outcome: SendOutcome) => {
+      for (const entry of entries) outcomes.set(entry.key, outcome);
+      return outcomes;
+    };
+    if (now.kind === "unread") return settle(group, sendLater);
+    const to = group[0]!.told.at(-1)!;
+    const messageId = group[0]!.message ?? groupIds(group).messageId;
+    const message = { threadId: ThreadId.make(to), messageId, commandId: `${messageId}:0` };
+    const held =
+      now.kind === "live" &&
+      group.some((entry) => entry.level === 1 && HELD_WHILE_RUNNING.has(entry.kind)) &&
+      (yield* takesResults(to));
+    const due: LedgerEntry[] = [];
+    for (const entry of group) {
+      if (held && entry.level === 1 && HELD_WHILE_RUNNING.has(entry.kind)) continue;
+      if (!(yield* alarmOver.over(entry))) due.push(entry);
+    }
+    for (const entry of group) {
+      outcomes.set(entry.key, tried.has(entry.key) ? sendLater : { type: "unsent" });
+    }
+    if (due.length === 0) return outcomes;
+    const result = yield* delivery.deliver({ ...message, text: messageText(due) });
     switch (result.type) {
       case "delivered":
-        return {
+        return settle(due, {
           type: "delivered",
           seenRun: now.kind === "live" ? (now.run?.id ?? null) : null,
-        } satisfies SendOutcome;
+        });
       case "retry":
+        return settle(due, sendLater);
       case "waitsForSlot":
-        return sendLater;
+        // Looked for under these ids and not there.
+        return settle(due, { type: "unsent" });
       default:
         yield* Effect.logWarning("supervisor: a thread could not be told", {
-          key: entry.key,
+          keys: due.map((entry) => entry.key),
           threadId: to,
           result: result.type,
         });
-        return { type: "refused" } satisfies SendOutcome;
+        return settle(due, { type: "refused" });
     }
   });
 
@@ -408,6 +479,23 @@ export const make = Effect.fn("Supervisor.make")(function* (
     },
     quiet([] as ReadonlyArray<SourceRead>),
   );
+
+  const alarmOver = makeAlarmOver({ threads, projections, waits: waitStore, resultReads });
+
+  /** For the queue (queuedAlarm.ts): whether every alarm of the message `messageId` is over. */
+  const queuedOver = Effect.fn("Supervisor.queuedOver")(function* (
+    threadId: ThreadId,
+    messageId: string,
+  ) {
+    const entries = (ledger ?? (yield* readLedger)).filter(
+      (entry) =>
+        entry.told.at(-1) === threadId &&
+        (entry.message ?? (entry.level === 3 ? null : groupIds([entry]).messageId)) === messageId,
+    );
+    if (entries.length === 0) return yield* alarmOver.reminderOver(threadId, messageId);
+    for (const entry of entries) if (!(yield* alarmOver.over(entry))) return false;
+    return true;
+  });
 
   /** The pull request as the forge shows it now; null: it could not be read. */
   const readCurrent = (ref: {
@@ -880,8 +968,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
     }
     // Runs in start order per thread (forEach may finish threads out of order; each thread's own
     // runs stay in order).
-    const newest = new Map<string, Omit<SourceRun, "finalMessage">>();
-    for (const run of runs) newest.set(run.thread, run);
+    const newest = newestRuns(runs);
     const running = [...newest.values()].filter((run) => runStatus(run.status) === "running");
 
     const finalsDue = new Set(reportRuns(tasks, runs).map((entry) => entry.run));
@@ -1086,14 +1173,17 @@ export const make = Effect.fn("Supervisor.make")(function* (
     // way to take it, so they count as a receipt.
     const owedTasks = judged.events.flatMap((event) =>
       event.kind === "report_undelivered" || event.kind === "ended_no_report"
-        ? tasks.filter((task) => task.id === event.task && task.child !== null)
+        ? tasks.filter((task) => task.id === event.task)
         : [],
     );
     const reads: SourceRead[] = [];
     for (const task of owedTasks) {
-      const ends = runs
-        .filter((run) => run.thread === task.child)
-        .flatMap((run) => (run.endedAt == null ? [] : [run.endedAt]));
+      const ends =
+        task.child === null
+          ? [task.endedAt ?? []].flat()
+          : runs
+              .filter((run) => run.thread === task.child)
+              .flatMap((run) => (run.endedAt == null ? [] : [run.endedAt]));
       if (ends.length === 0) continue;
       const since = Math.min(...ends);
       const parentRuns = runs
@@ -1172,12 +1262,18 @@ export const make = Effect.fn("Supervisor.make")(function* (
       ...snapshot.waits.map((wait) => [`wait:${wait.id}`, wait.waiter] as const),
       ...snapshot.prWatches.map((watch) => [`watch:${watch.id}`, watch.watcher] as const),
     ]);
+    const resultWaiting = new Set<string>();
+    for (const { kind, notify } of judged.events) {
+      if (notify === undefined || !HELD_WHILE_RUNNING.has(kind)) continue;
+      if (yield* resultWaits(notify)) resultWaiting.add(notify);
+    }
     const dry = rowLedger.update(judged.events, {
       tick,
       tickedAt: wall,
       running: new Set(
         snapshot.runs.filter((run) => run.status === "running").map((run) => run.thread),
       ),
+      resultWaits: resultWaiting,
       unreadThreads,
       waiterOf,
       projectOf,
@@ -1228,15 +1324,22 @@ export const make = Effect.fn("Supervisor.make")(function* (
       above: (id) => aboveOf.get(id) ?? null,
       unconfirmed,
     });
+    const tried = new Set(
+      stepped.flatMap((entry) => (entry.message === undefined ? [] : [entry.key])),
+    );
+    const planned = planSends(stepped, dry.rows);
     // The sends are in the file before they go: a restart sends them again with the same ids.
-    yield* saveLedger(stepped);
-    ledger = stepped;
-    const acted = yield* Effect.forEach(stepped, (entry) =>
+    yield* saveLedger(planned.entries);
+    ledger = planned.entries;
+    const outcomes = new Map<string, SendOutcome>();
+    for (const group of planned.messages) {
+      const sent = yield* send(group, threadNow(group[0]!.told.at(-1)!), tried);
+      for (const [key, outcome] of sent) outcomes.set(key, outcome);
+    }
+    const acted = yield* Effect.forEach(planned.entries, (entry) =>
       Effect.gen(function* () {
-        if (entry.state === "sending") {
-          const to = entry.told.at(-1)!;
-          return afterSend(entry, yield* send(entry, threadNow(to)), wall);
-        }
+        const outcome = outcomes.get(entry.key);
+        if (outcome !== undefined) return afterSend(entry, outcome, wall);
         if (entry.state === "listing") {
           yield* Effect.logWarning("supervisor: alert", { kind: entry.kind, key: entry.key });
           return { ...entry, state: "listed" } satisfies LedgerEntry;
@@ -1251,7 +1354,19 @@ export const make = Effect.fn("Supervisor.make")(function* (
       .filter((entry) => entry.state === "listing" || entry.state === "listed")
       .toSorted((a, b) => a.at - b.at)
       .slice(0, MAX_ALERTS);
-    const alerts = owed.map((entry) => {
+    // No thread can act on these, so they go to the owner at once. The log archive's own
+    // collector reports them too, but it may be the part that is missing.
+    const archiveAlerts = readLogArchiveAlarms(path.dirname(config.serverTracePath), wall).map(
+      ({ kind, problem, since }) => ({
+        key: `log_archive:${kind}:${problem}:${Math.floor(since)}`,
+        text:
+          problem === "outage"
+            ? `Supervisor: the ${kind} log archive has not worked for 30 minutes. New ${kind} logs may not be archived. See the server log and fork-kit/log-archive/README.md.`
+            : `Supervisor: nothing collects the sealed ${kind} logs. They are safe but use more disk space every day. Install or repair the collector: fork-kit/log-archive/README.md.`,
+        since: DateTime.formatIso(DateTime.makeUnsafe(since)),
+      }),
+    );
+    const ladderAlerts = owed.map((entry) => {
       const text = stepText(entry);
       return {
         key: entry.key,
@@ -1259,6 +1374,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
         since: DateTime.formatIso(DateTime.makeUnsafe(entry.at)),
       };
     });
+    const alerts = [...archiveAlerts, ...ladderAlerts].slice(0, MAX_ALERTS);
     yield* writeFile(alertsPath, `${yield* encodeAlerts({ version: 1, alerts })}\n`);
 
     const toldOf = new Map(acted.map((entry) => [entry.key, entry]));
@@ -1281,7 +1397,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
       { disableYield: false } as never,
     );
 
-  return { tick: tickOnce, run };
+  return { tick: tickOnce, run, queuedOver };
 });
 
 /**
@@ -1292,6 +1408,9 @@ export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     if ((yield* WorkAdmission.WorkAdmission).heldFromBoot) return;
     const supervisor = yield* make();
+    yield* (yield* QueuedAlarm.QueuedAlarm).setJudge((threadId, messageId) =>
+      supervisor.queuedOver(threadId, messageId).pipe(Effect.orDie),
+    );
     yield* forkParked(supervisor.run());
   }),
 ).pipe(
@@ -1304,6 +1423,8 @@ export const layer = Layer.effectDiscard(
       SlotGate.layer,
       CommandReceiptStore.layerFromApplicationReceipts,
       PromptIndex.layer,
+      // The queue's own: the orchestrator asks it (orchestration-v2/runtimeLayer.ts).
+      QueuedAlarm.layer,
     ),
   ),
 );

@@ -25,6 +25,8 @@ export const NeedsYouStep = Schema.Struct({
   threadId: ThreadId,
   /** That thread's title now; `null` when it is gone or cannot be read. */
   threadTitle: Schema.NullOr(Schema.String),
+  /** Its project's title; absent when it cannot be read, and from older builds. */
+  project: Schema.optionalKey(Schema.String),
   /** When it was recorded (ms since the epoch). */
   createdAt: Schema.Number,
 });

@@ -13,7 +13,7 @@ export const FORK_INPUT_FIELDS: Readonly<Record<string, ReadonlyArray<string>>> 
   create_threads: ["threads[].outsideInput"],
   delegate_task: ["narrowMcpProfile"],
   t3_environment_link: ["withdraw"],
-  t3_pending_request: ["decision"],
+  t3_pending_request: ["decision", "withdraw"],
   t3_thread_launch: ["outsideInput"],
   t3_thread_send_attachments: ["environmentId"],
 };

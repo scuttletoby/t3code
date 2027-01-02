@@ -27,12 +27,14 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as UnreadableThreads from "../fork/unreadableThreads.ts";
 import {
   restartContinuationBlocked,
   restartContinuationRun,
   restartStopRequested,
 } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification, isUnreadSteer } from "./NotificationMailbox.ts";
+import { isUnreadResultItem } from "../fork/resultsJoinTurn.ts";
 import {
   takeRunsHeldForUpdate,
   WorkAdmission,
@@ -40,6 +42,7 @@ import {
   type HeldPreparation,
 } from "../workAdmission.ts";
 import { closeRequestsForUpdate, runGoesOnAfterUpdate } from "../fork/updateBarrierRequests.ts";
+import { waitsForUsage } from "../fork/usageHoldRun.ts"; // Fork: issue 3116
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import {
   endOrphanedNativeSubagent,
@@ -638,6 +641,8 @@ export const make = Effect.gen(function* () {
           continue;
         }
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
+        // Fork: nothing was cut; it waits on for its account's usage and goes by itself (issue 3116).
+        if (waitsForUsage(run) && runs.length === 0 && retryableRuns.length === 0) continue;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -831,6 +836,8 @@ export const make = Effect.gen(function* () {
             candidate.type !== "handoff_request" &&
             // The orchestrator queues a steer the provider never reported reading.
             !isUnreadSteer(candidate) &&
+            // Fork: nor is a child result lost when the server stops before it is read.
+            !isUnreadResultItem(candidate) &&
             (candidate.status === "pending" ||
               candidate.status === "running" ||
               candidate.status === "waiting"),
@@ -1324,6 +1331,7 @@ export const make = Effect.gen(function* () {
         }
       });
       yield* (grouped ? eventSink.withProviderBatch(reconcileGroup) : reconcileGroup).pipe(
+        UnreadableThreads.skipUnreadable(grouped ? undefined : threadIds[offset]),
         Effect.mapError((cause) =>
           isProviderRuntimeRecoveryError(cause)
             ? cause

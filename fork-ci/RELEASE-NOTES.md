@@ -13,6 +13,23 @@ nothing.
 
 ## After ci/v14
 
+### issue-state: a pull request says how it behaves on each kind of machine (#3374)
+
+With a new `machines` section beside `state` ([its keys](actions/issue-state/README.md#kinds-of-machines)), `check` wants
+a `## Machines` section in the body of a pull request that changes more than documentation, tests and CI: per kind
+`works:` and the proof, or `refuses:` and the sentence the person sees. Without that section nothing changes. Set `from`
+above the newest open pull request.
+
+### gradle-cache: two publishes at once, or a moved release, never lock two contents of one version (#2918, #2919)
+
+`publish` lists the releases again after its uploads and refuses before it writes the lock when another publish has
+uploaded other bytes for the same file. For a new version it now looks in every release a lock row names, not only the
+lock's current one. A publish that stopped half-way with two artifacts of one filename can be run again.
+
+**Upgrade**: a new version is refused while a release that lock rows name is gone. Restore the release or drop its rows
+with `prune-lock`. You can drop a rule of your own that publishes to one release, each with its own lock file, run one at
+a time.
+
 ### ci-demand: a job GitHub never finishes no longer keeps the scorecard incomplete (#3305)
 
 A job with a conclusion and an end time is finished whatever its `status` says. A job without them 24 hours after its

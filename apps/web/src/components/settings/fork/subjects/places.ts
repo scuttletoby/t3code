@@ -1,5 +1,5 @@
 import assignedRows from "./rows.json";
-import type { SettingsPath } from "../../settingsSearch";
+import type { SettingsPath, SettingsSearchItem } from "../../settingsSearch";
 
 // URLs are also understood by older clients. A hash identifies the entry row when
 // the same legacy page supplies more than one subject.
@@ -137,6 +137,11 @@ export function subjectFor(path: string, hash: string): Subject | null {
   return id && Object.hasOwn(rows, source)
     ? (assigned(source as Source, id) ?? fallback[source as Source])
     : pages[path as keyof typeof pages];
+}
+
+/** The subject a search result opens: the same lookup the menu makes for the address it goes to. */
+export function resultSubject(item: Pick<SettingsSearchItem, "id" | "targetId" | "to">) {
+  return subjectFor(item.to, item.targetId ?? item.id);
 }
 
 export type Selection = { subject: Subject; source: Source; block?: string | undefined };

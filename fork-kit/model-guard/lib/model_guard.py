@@ -19,6 +19,9 @@ The policy is a JSON file {"mode": "off" | "advise" | "enforce", "allow": [rows]
 - a T3 pick of a Claude model whose row does not allow ultracode, that leaves the option out, gets
   "ultracode": false filled in (PreToolUse updatedInput, in the call's own option shape) instead of a refusal; an
   explicit ultracode is checked as given (#1630);
+- a row with "roles" allows its model only for a call that starts a child agent and whose description (Agent), label
+  (a Workflow agent() call) or title (delegate_task) starts with "role:<word> " for a word of the row; never for a
+  call that starts or changes a thread or sets a project's default (#3342);
 - a call that would run a model the hook cannot see (a thread fork, a Workflow script it cannot read, a model
   field on a tool that has none) is refused in enforce;
 - the policy file or the machine file missing, unreadable or invalid: refused, naming the file (fail closed);
@@ -195,6 +198,25 @@ def _option_ids(value):
     return problem
 
 
+# "roles" limits a row to child agents doing one of the named jobs (#3342). The words are the policy author's, but
+# never one for reviewing or leading work: a part of a word that starts with one of these is refused.
+ROLE_WORD = r'[a-z][a-z0-9]*(?:-[a-z0-9]+)*'
+ROLE_PREFIX = re.compile(f'role:({ROLE_WORD}) ')
+NEVER_ROLES = ('review', 'lens', 'lead')
+
+
+def _roles(value):
+    problem = _words(value)
+    if problem:
+        return problem
+    for word in value:
+        if not re.fullmatch(ROLE_WORD, word):
+            return f'{word!r} is not a role word (small letters and digits, with single - between parts)'
+        if any(part.startswith(NEVER_ROLES) for part in word.split('-')):
+            return f'{word!r} is never a role: a row with roles is not for {", ".join(NEVER_ROLES)} work'
+    return None
+
+
 # "ultracodeOption": false says T3 offers this Claude model no ultracode option (its effort list has no ultracode,
 # ClaudeModelCatalog.ts withUltracodeToggle), so a T3 pick of it need not name ultracode, and T3 refuses one that does.
 # "effortOptionIds" and "otherOptionIds" (rows of other drivers only): the option ids of the driver's own the guard
@@ -204,7 +226,8 @@ def _option_ids(value):
 ROW = {'driver': (str, machine_file.REQUIRED, _text), 'model': (str, machine_file.REQUIRED, _text),
        'efforts': (list, None, _words), 'defaultEffort': (str, None, _text), 'aliases': (list, None, _words),
        'useFor': (str, None, None), 'ultracodeOption': (bool, True, None),
-       'effortOptionIds': (list, None, _option_ids), 'otherOptionIds': (list, None, _option_ids)}
+       'effortOptionIds': (list, None, _option_ids), 'otherOptionIds': (list, None, _option_ids),
+       'roles': (list, None, _roles)}
 # the guard's own /etc folder: an uninstall removes everything in it, so the policy may not live there
 ETC_DIR = os.path.dirname(INSTALLED)
 
@@ -344,6 +367,8 @@ def describe(row):
         extra.append('effort option ids ' + '|'.join(row['effortOptionIds']))
     if row['otherOptionIds']:
         extra.append('other option ids ' + '|'.join(row['otherOptionIds']))
+    if row['roles'] is not None:
+        extra.append('only child agents with role:' + ' or role:'.join(row['roles']))
     text = f'{row["driver"]} {row["model"]} ({efforts}' + ''.join(f'; {e}' for e in extra) + ')'
     return text + (f': use for {row["useFor"]}' if row['useFor'] else '')
 
@@ -417,12 +442,35 @@ class Missing(str):
     outside the policy is a plain text problem and still asks."""
 
 
-def check_pick(where, model, efforts, driver, rows, agent, problems, matched, pairs=None):
+def role_in(text):
+    """The role word a child agent's description, label or title starts with ("role:<word> "), or '' for none."""
+    found = ROLE_PREFIX.match(text) if isinstance(text, str) else None
+    return found.group(1) if found else ''
+
+
+def check_role(where, model, row, role, field, problems):
+    """Whether a row's roles allow the pick; adds the problem when not. role None: the call starts no child agent."""
+    if row['roles'] is None or role in row['roles']:
+        return True
+    allowed = '|'.join(row['roles'])
+    if role is None:
+        problems.append(f'{where}: {model!r} is allowed only for a child agent with a role ({allowed}), never to '
+                        f'start or change a thread or as a default')
+    elif not role:
+        problems.append(Missing(f'{where} names no role for {model!r}: only when the job is one of {allowed}, start '
+                                f'its {field} (a plain text) with "role:<word> "; else pick another model'))
+    else:
+        problems.append(f'{where}: role {role!r} is not allowed for {model!r} (allowed: {allowed})')
+    return False
+
+
+def check_pick(where, model, efforts, driver, rows, agent, problems, matched, pairs=None, role=None, field=None):
     """One model pick against the rows; adds problems, or the rows it matched. Without a driver every row naming
     the model must accept the pick. A row without "efforts" accepts only a pick that names no effort. A T3 pick
     gives its option pairs instead of efforts: each row reads them with its own effort option ids, refuses an option
     id it cannot read (#601), and wants the effort under each id its driver reads it from (row_effort_ids; with none
-    known, a row with efforts refuses the pick, #629)."""
+    known, a row with efforts refuses the pick, #629). role is the word role_in read from the child agent's `field`,
+    None for a call that starts no child agent: a row with roles then refuses the pick (#3342)."""
     if not isinstance(model, str) or not js_trim(model) or js_trim(model) == 'inherit':
         problems.append(Missing(f'{where} names no model (every call must name one; the guard cannot see the '
                                 f'parent\'s)'))
@@ -437,6 +485,8 @@ def check_pick(where, model, efforts, driver, rows, agent, problems, matched, pa
         problems.append(f'{where}: model {model!r}' + (f' of driver {driver}' if driver else '') + ' is not allowed')
         return
     for row in found:
+        if not check_role(where, model, row, role, field, problems):
+            return
         if pairs is not None:
             if row['driver'] == CLAUDE_DRIVER:
                 own, effort_ids = (CLAUDE_EFFORT_ID,), EFFORT_OPTION_IDS
@@ -679,8 +729,9 @@ def _split(toks, start, close):
 
 
 def _agent_options(toks, k, where):
-    """(model, effort) of the agent( call whose ( is at toks[k]; raises ScriptError when the call is not of the
-    one form the guard reads: agent(prompt, {key: value, ...}) with model and effort plain texts, given once."""
+    """(model, effort, label) of the agent( call whose ( is at toks[k]; raises ScriptError when the call is not of
+    the one form the guard reads: agent(prompt, {key: value, ...}) with model and effort plain texts, given once. A
+    label that is not one plain text given once is '' (it names no role; only a row with roles needs one)."""
     args, _ = _split(toks, k, ')')
     if args and not args[-1]:
         args.pop()  # a trailing comma
@@ -710,7 +761,11 @@ def _agent_options(toks, k, where):
             if len(value) != 1 or value[0][0] != 'str' or value[0][3]:
                 raise ScriptError(f'{where}: its {key[1]} must be one plain text literal')
             found[key[1]] = value[0][1]
-    return found.get('model'), found.get('effort')
+        elif key[1] == 'label':
+            value = prop[2:]
+            plain = 'label' not in found and len(value) == 1 and value[0][0] == 'str' and not value[0][3]
+            found['label'] = value[0][1] if plain else ''
+    return found.get('model'), found.get('effort'), found.get('label')
 
 
 def workflow_problems(args, rows, problems, matched):
@@ -755,9 +810,9 @@ def workflow_problems(args, rows, problems, matched):
                                       f'{{model, effort, ...}})')
                 calls += 1
                 where = f'Workflow agent() call {calls} (line {line})'
-                model, effort = _agent_options(toks, k + 1, where)
+                model, effort, label = _agent_options(toks, k + 1, where)
                 check_pick(where, model, [] if effort is None else [effort], CLAUDE_DRIVER, rows, True, problems,
-                           matched)
+                           matched, role=role_in(label), field='label')
             if kind != 'punct':
                 continue
             if text == '[':
@@ -799,7 +854,7 @@ def check_call(kind, args, rows):
     if kind == 'agent':
         effort = args.get('effort')
         check_pick('the Agent call', args.get('model'), [] if effort is None else [effort], CLAUDE_DRIVER, rows,
-                   True, problems, matched)
+                   True, problems, matched, role=role_in(args.get('description')), field='description')
         return problems, matched, filled
     if kind == 'workflow':
         workflow_problems(args, rows, problems, matched)
@@ -811,7 +866,7 @@ def check_call(kind, args, rows):
                             f'model the guard cannot see (only {", ".join(REMOTE_READ_ACTIONS)} pass)')
         return problems, matched, filled
 
-    def target(where, value, selection=False):
+    def target(where, value, selection=False, role=None):
         if not isinstance(value, dict):
             problems.append(Missing(f'{where} is missing: name its model and options.effort (nothing is inherited)'))
             return
@@ -830,7 +885,7 @@ def check_call(kind, args, rows):
         # only a delegate_task or create_threads target has a real driverKind: T3 refuses an instance of another
         # driver there (OrchestratorMcpService.ts resolveTarget). On a model selection it is refused above.
         model, driver = value.get('model'), value.get('driverKind')
-        check_pick(where, model, None, driver, rows, False, problems, matched, pairs)
+        check_pick(where, model, None, driver, rows, False, problems, matched, pairs, role=role, field='title')
         # A Claude pick that leaves ultracode out can still run it: delegate_task with the parent's model and instance
         # starts from the parent's options and lays the given ones over them (OrchestratorMcpService.ts resolveTarget,
         # "Given values override inherited"), so under a parent running ultracode the child runs it too; and T3 takes
@@ -864,7 +919,9 @@ def check_call(kind, args, rows):
         problems.append('t3_thread_transfer fork starts a thread on the source thread\'s model, which the guard '
                         'cannot see: start it with t3_thread_launch and a modelSelection instead')
     elif kind == 'delegate_task':
-        target('target', args.get('target'))
+        # T3's own "role" field of the task: a review stays a review, whatever word the title starts with
+        review = args.get('role') == 'review'
+        target('target', args.get('target'), role='review' if review else role_in(args.get('title')))
     elif kind == 'create_threads':
         threads = args.get('threads')
         if not isinstance(threads, list) or not threads:
@@ -927,8 +984,9 @@ def t3_policy_path(platform=None):
 def _covers(h, r):
     """Whether the guard's row h allows at least every pick T3's locked row r allows. A row without efforts allows
     only a pick that names no effort, on both sides; a row with efforts refuses such a pick, so r without efforts is
-    covered only by h without efforts, and r with efforts only by h listing each of them."""
-    if h['driver'] != r.get('driver') or h['model'] != r.get('model'):
+    covered only by h without efforts, and r with efforts only by h listing each of them. T3's rows know no roles, so
+    a guard row with roles covers none (#3342)."""
+    if h.get('roles') is not None or h['driver'] != r.get('driver') or h['model'] != r.get('model'):
         return False
     efforts = r.get('efforts')
     if efforts is None:
@@ -1148,12 +1206,13 @@ def _left_to_t3(tool, kind, cfg, policy, lock):
         return False
 
 
-def decide(payload, load, record=None, lock=None, override=None):
+def decide(payload, load, record=None, lock=None, override=None, passed=None):
     """The hook's answer (a dict to print) or None (no output: the call goes on as without the hook).
     `load()` returns (machine section, policy) or raises PolicyError. Never returns 'allow': a passing call still
     goes through the session's own permission rules. `record(line)` gets every refusal and every advise note.
     `lock(cfg, policy)` is server_lock: None leaves a tool the T3 server checks to the server (_left_to_t3).
-    `override(tool, tool_input, why, payload)` checks T3's server-memory one-time owner override (issue #2382)."""
+    `override(tool, tool_input, why, payload)` checks T3's server-memory one-time owner override (issue #2382).
+    `passed(tool_input)` hears of a call within the policy: the card of a refused one for the same work goes (#3364)."""
     tool = payload.get('tool_name') if isinstance(payload, dict) else None
     kind = tool_kind(tool)
     if kind is None:
@@ -1180,6 +1239,8 @@ def decide(payload, load, record=None, lock=None, override=None):
                 f'ultracode, which a pick that leaves the option out can run (inherited from the parent thread, or '
                 f'the model\'s default)')
     if not problems:
+        if passed is not None:
+            passed(raw_input)
         if fill:
             _record(record, payload, f'{policy["mode"]}: {fill}')
         context = '. '.join(t for t in (fill, notes and f'model-guard: {notes}') if t)
@@ -1234,7 +1295,9 @@ def run_hook(stdin, stdout, machine_path=None, owner_uid=0, record=syslog_record
                   KIT, tool, inp, why, ev, machine_path=machine_path, owner_uid=owner_uid))
         out = decide(payload, lambda: load_policy(machine_path, owner_uid), record,
                      lambda cfg, policy: server_lock(policy, t3_policy, owner_uid, cfg.get('t3ServerStates')),
-                     override=ov)
+                     override=ov,
+                     passed=None if guard_override is None else
+                     lambda inp: guard_override.withdraw_same_work(KIT, inp))
     if out:
         stdout.write(json.dumps(out) + '\n')
     return 0

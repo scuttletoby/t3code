@@ -137,7 +137,9 @@ export const rolePassCall = Effect.fn("rolePass.call")(function* (input: RolePas
       const thread = shell === null || shell.deletedAt !== null ? null : asRolePassThread(shell);
       if (
         thread === null ||
-        thread.projectId !== decision.projectId ||
+        // A gardener stays in its orchestrator's project; a sub-orchestrator may be of another.
+        (Object.hasOwn(roles.gardeners ?? {}, threadId) &&
+          thread.projectId !== decision.projectId) ||
         !thread.listed ||
         thread.delegated ||
         thread.fenced ||

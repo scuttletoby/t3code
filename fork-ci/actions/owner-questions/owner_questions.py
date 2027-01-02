@@ -26,16 +26,20 @@ REPOSITORY = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 MODES = ('list', 'label')
 TEMPLATE_MODES = ('report', 'off')
 # The owner-question template's parts, in the order a report names the missing ones (docs/fork/owner-questions.md).
-TEMPLATE_PARTS = ('recommendation', 'recommendation first', 'options', 'option costs', 'if no answer', 'not checked')
+TEMPLATE_PARTS = ('recommendation', 'recommendation first', 'options', 'option costs', 'if no answer', 'not checked',
+                  'quick yes')
 # A part starts at a line that is its label and a colon (bold and a heading allowed: `**Options:**`, `## If no answer:
 # x`), or a heading that is only the label (`## Options`). The web page reads the Recommendation line the same way.
-_PART = re.compile(r'^ {0,3}(?P<head>#{1,6}[ \t]+)?(?:\*\*|__)?(?P<name>Recommendation|Options|If no answer|Not checked)'
+_PART = re.compile(r'^ {0,3}(?P<head>#{1,6}[ \t]+)?(?:\*\*|__)?(?P<name>Question|Recommendation|Options|If no answer|'
+                   r'Not checked|Quick yes)'
                    r'(?:\*\*|__)?[ \t]*(?P<colon>:)?(?:\*\*|__)?[ \t]*(?P<rest>.*)$', re.IGNORECASE)
 _HEADING = re.compile(r'^ {0,3}#{1,6}(?:[ \t]|$)')
 _FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
 _ITEM = re.compile(r'^( *)(?:[-*+]|[0-9]{1,3}[.)])[ \t]+\S')
 _ITEM_TEXT = re.compile(r'^( *(?:[-*+]|[0-9]{1,3}[.)]))( +)\S')
 _COST = re.compile(r'\bcosts?\b', re.IGNORECASE)
+# `Quick yes: yes` puts the question in the page's "Quick yes" group; a copied `yes or no` says nothing.
+_YES = re.compile(r'yes\b(?!\s*(?:/|or\b))', re.IGNORECASE)
 # Who may decide: GitHub's author_association of the repository's owner, its organisation's members and its
 # collaborators. Anyone else can comment on a public repository; their "Owner decision:" answers nothing.
 DECIDERS = ('OWNER', 'MEMBER', 'COLLABORATOR')
@@ -287,6 +291,16 @@ def _options(lines):
     return items
 
 
+def _first_text(lines):
+    return next((re.sub(r'^[-*+][ \t]+', '', line.strip()) for line in lines if line.strip()), '')
+
+
+def quick_yes(body):
+    """True when the question says `Quick yes: yes` and has a recommendation to say yes to (the page's rule too)."""
+    sections, _ = _template_sections(body)
+    return bool(_first_text(sections.get('recommendation', [])) and _YES.match(_first_text(sections.get('quick yes', []))))
+
+
 def template_gaps(body):
     """The owner-question template's parts this body lacks, in TEMPLATE_PARTS order ([] when it follows it): a
     Recommendation before the Options, at least two options as a list each naming its cost, what happens If no
@@ -302,6 +316,10 @@ def template_gaps(body):
     elif not all(_COST.search(o) for o in options):
         gaps.append('option costs')
     gaps += [name for name in ('if no answer', 'not checked') if not has(name)]
+    # Optional: left out, the question needs the owner's thought. Written, it must say yes or no.
+    quick = _first_text(sections.get('quick yes', []))
+    if 'quick yes' in sections and not (_YES.match(quick) or re.match(r'no\b', quick, re.I)):
+        gaps.append('quick yes')
     return gaps
 
 

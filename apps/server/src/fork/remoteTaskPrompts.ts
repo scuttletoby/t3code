@@ -14,6 +14,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import type * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -32,6 +33,9 @@ import {
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import { REQUESTER_ITEMS } from "./guardApprovals/wentOnWithout.ts";
+import { readOpenCards } from "./openCardsRead.ts";
+import { TaskCard, taskCards } from "./taskCards.ts";
 
 export const TASK_PROMPTS_PATH = "/api/fork/task-prompts";
 
@@ -59,6 +63,8 @@ export const TaskPrompts = Schema.Struct({
       reason: Schema.String,
     }),
   ).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+  /** Its cards for the owner and optional steps; absent from a machine before issue 3377. */
+  cards: Schema.optionalKey(Schema.Array(TaskCard)),
 });
 export type TaskPrompts = typeof TaskPrompts.Type;
 const decodeTaskPrompts = Schema.decodeUnknownOption(TaskPrompts);
@@ -139,6 +145,7 @@ const handleTaskPrompts = Effect.fn("fork.taskPrompts.handle")(function* (
     ThreadManagement.ThreadManagementService["Service"],
     "getThreadShell" | "getThreadRecords"
   >,
+  readCards: ReturnType<typeof readOpenCards>,
 ) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   if (request.headers.origin !== undefined) return notFound();
@@ -158,7 +165,17 @@ const handleTaskPrompts = Effect.fn("fork.taskPrompts.handle")(function* (
       ["runs", "nodes", "runtimeRequests", "turnItems"],
       { turnItemTypes: ["secret_request", "link_request"] },
     );
-    return promptsOf(records);
+    const cards = yield* taskCards(
+      {
+        threadId: threadId.value,
+        runs: Effect.succeed(records.runs),
+        items: threads
+          .getThreadRecords(threadId.value, ["turnItems"], { turnItemTypes: REQUESTER_ITEMS })
+          .pipe(Effect.map(({ turnItems }) => turnItems)),
+      },
+      yield* readCards,
+    );
+    return { ...promptsOf(records), cards };
   }).pipe(
     Effect.asSome,
     // A defect too: a 500 would read there as a version without the route.
@@ -174,7 +191,11 @@ export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const threads = yield* ThreadManagement.ThreadManagementService;
-    return HttpRouter.add("GET", TASK_PROMPTS_PATH, handleTaskPrompts(auth, threads));
+    const services = yield* Effect.context<never>();
+    const readCards = readOpenCards().pipe(
+      Effect.provideContext(services as Context.Context<never>),
+    );
+    return HttpRouter.add("GET", TASK_PROMPTS_PATH, handleTaskPrompts(auth, threads, readCards));
   }),
 );
 
@@ -187,6 +208,7 @@ export const PROMPT_ID = /^[A-Za-z0-9._~:%-]{1,256}$/;
 export const MAX_PROMPTS = 50;
 const LABEL_MAX = 80;
 const REASON_MAX = 300;
+const CARD_MAX = 200;
 
 /** Text from the other machine as one plain line of at most `max` characters. */
 export const foldText = (text: string, max: number): string => {
@@ -235,6 +257,19 @@ const checkedPrompts = (prompts: TaskPrompts): TaskPrompts | null => {
       label: pairing.label === null ? null : foldText(pairing.label, LABEL_MAX),
       reason: foldText(pairing.reason, REASON_MAX),
     })),
+    // A card is only told, never waited on: one with a strange id is left out, the rest stand.
+    ...(prompts.cards === undefined
+      ? {}
+      : {
+          cards: prompts.cards
+            .filter((card) => PROMPT_ID.test(card.id))
+            .slice(0, MAX_PROMPTS)
+            .map((card) => ({
+              ...card,
+              text: foldText(card.text, CARD_MAX),
+              until: foldText(card.until, REASON_MAX),
+            })),
+        }),
   };
 };
 
@@ -396,16 +431,22 @@ export const reportOf = (
 };
 
 /**
- * The status read's seat (fork/delegateChecks.ts): the link and HTTP client are taken only if the
+ * The reader for a caller that may run without them: the link and HTTP client are taken only if the
  * server has them, so a server wired without either reports unknown, never "not waiting".
  */
-export const makeStatusReport = Effect.fnUntraced(function* () {
+export const ambientReader = Effect.gen(function* () {
   const links = yield* Effect.serviceOption(PeerLinks.PeerLinks);
   const http = yield* Effect.serviceOption(HttpClient.HttpClient);
   const read: ReadRemotePrompts =
     Option.isSome(links) && Option.isSome(http)
       ? makeReader(links.value, http.value)
       : () => Effect.succeed({ type: "unknown", reason: "unlinked" });
+  return read;
+});
+
+/** The status read's seat (fork/delegateChecks.ts). */
+export const makeStatusReport = Effect.fnUntraced(function* () {
+  const read = yield* ambientReader;
   return (task: OrchestrationV2Subagent, terminal: boolean): Effect.Effect<StatusReport> =>
     terminal || task.remoteChild === undefined
       ? Effect.succeed(reportOf(task, null))

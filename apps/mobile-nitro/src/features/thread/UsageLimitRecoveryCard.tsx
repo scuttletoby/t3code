@@ -16,6 +16,7 @@ import { msg } from "gt-i18n";
 import { useState } from "react";
 import { Text, View } from "nitro-ui-renderer";
 
+import { ForkLimitTurnNote } from "../../fork/limitTurn/ForkLimitTurnNote.tsx"; // Fork (limit turn)
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { copyText, t3Platform } from "../../platform/native.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
@@ -214,6 +215,7 @@ function UsageLimitRecoveryCardContent(props: {
             {resetText}
           </Text>
         ) : null}
+        <ForkLimitTurnNote thread={thread} />
         {chatGptLimit || canSchedule ? (
           // The margins cancel the 44 pt touch height so the links sit 8 pt under the text.
           <View
