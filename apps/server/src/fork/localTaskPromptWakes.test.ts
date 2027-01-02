@@ -84,6 +84,8 @@ const makeWorld = (options: { readonly blockingWait?: boolean } = {}) => {
     cancelFails: false,
     /** A cancel fails without a receipt (as a failed read does): its id is free to use again. */
     cancelBlips: false,
+    /** The running run's turn has ended, and the run does not say so yet. */
+    turnEnded: false,
     /** The queued runs cannot be listed. */
     queuedFails: false,
     /** A send of a wake whose message id has this in it fails (as a rejected send does, for good). */
@@ -186,6 +188,7 @@ const makeWorld = (options: { readonly blockingWait?: boolean } = {}) => {
                 },
                 subagents: [{ ...world.task }],
                 runs: world.runs.map((run) => ({ ...run })),
+                providerTurns: [{ status: world.turnEnded ? "completed" : "running" }],
               }) as never,
           );
   const layer = Layer.mergeAll(
@@ -296,6 +299,10 @@ describe("a parent whose helper here opens a card", () => {
       yield* watcher.tick;
       assert.deepStrictEqual(world.sent, []);
       world.steers = true;
+      world.turnEnded = true;
+      yield* watcher.tick;
+      assert.deepStrictEqual(world.sent, []);
+      world.turnEnded = false;
       yield* watcher.tick;
       assert.deepStrictEqual(
         of("message.dispatch").map(({ dispatchMode }) => dispatchMode),

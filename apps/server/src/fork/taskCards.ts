@@ -159,7 +159,12 @@ export const makeTeller = (input: {
       runStatuses: ["running"],
     });
     const run = runs.findLast((each) => each.status === "running");
-    if (run === undefined || !(yield* steers(run))) return;
+    if (run === undefined) return;
+    // A steer into a run whose turn just ended would start a new turn, and so wake the parent.
+    const { providerTurns } = yield* threads.getThreadRecords(task.threadId, ["providerTurns"], {
+      providerTurnAttemptId: run.activeAttemptId,
+    });
+    if (!providerTurns.some((turn) => turn.status === "running") || !(yield* steers(run))) return;
     const label = reportLabel(task.title?.trim() || task.prompt);
     const where = `thread ${place.threadId}${place.remote === undefined ? "" : ` on ${place.remote.label}`}`;
     for (const card of fresh) {

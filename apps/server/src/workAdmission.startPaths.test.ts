@@ -147,6 +147,9 @@ describe("agent turn start paths stay behind the work gate", () => {
         // Fork: only reads the target run's turn capabilities; it moves parked steers into a run
         // that is already starting or running by `queued-message.promote-to-steer` commands.
         "fork/steerIn.ts",
+        // Fork: only reads whether the parent's provider takes a steer between two steps; the line
+        // about a helper's card is a `message.dispatch` command (an outbox effect).
+        "fork/taskCards.ts",
         // Lists provider instances.
         "mcp/OrchestratorMcpService.ts",
         // Reads capabilities; turns are outbox effects.

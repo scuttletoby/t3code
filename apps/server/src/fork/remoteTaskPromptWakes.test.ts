@@ -178,6 +178,7 @@ const makeWorld = (
                   : []),
               ],
               runs: world.runs.map((run) => ({ ...run })),
+              providerTurns: [{ status: "running" }],
             }) as never,
         ),
       dispatch: dispatch as never,
