@@ -1311,7 +1311,7 @@ def seen(main):
 def looked_at(main):
     with alone():  # a test that runs beside this one has a program of the account outside the unit for a moment
         record = read_record()
-        assert_running(record, main)
+        assert_unit(record); assert_running(record, main)  # a unit that lost its test before the start ends here
         sys.stderr.write("localhost: %s\n" % (put_wall(record) or "closed"))
     remove(RUN + "/refused")
     return {"closed": True}
