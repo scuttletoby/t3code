@@ -1,0 +1,13 @@
+{
+  "why": "buildEntry is the one place an account starts. While a protected project is recorded, an account nobody picked for one is listed as unavailable, with the reason (fork/protectedAccount.ts).",
+  "added": [
+    "import { blockedInstance } from \"../fork/protectedAccount.ts\"; // Fork",
+    "// Fork: with a protected project recorded, only an account picked for one starts.",
+    "const notPicked = yield* blockedInstance(instanceId);",
+    "if (notPicked !== undefined) {",
+    "const { driver: driverKind, displayName, accentColor } = entry;",
+    "const shown = { driverKind, instanceId, displayName, accentColor, reason: notPicked };",
+    "return { kind: \"unavailable\", snapshot: yield* buildUnavailableProviderSnapshot(shown) };",
+    "}"
+  ]
+}

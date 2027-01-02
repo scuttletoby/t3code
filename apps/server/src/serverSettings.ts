@@ -73,6 +73,7 @@ import { applyServerSettingsPatchKeepingForkProjectKeys as applyServerSettingsPa
 import * as ForkSettingsWrite from "./fork/serverSettingsWriteCheck.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
+import type { ProtectedRecord } from "./fork/protectedRecord.ts"; // Fork
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
 import { watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
 import {
@@ -412,6 +413,8 @@ export class ServerSettingsService extends Context.Service<
 
     /** The administrator's policy as clients see it; absent when unmanaged. */
     readonly managedPolicy?: ManagedPolicySummary | undefined;
+    /** Fork: the protected projects of the loaded policy (fork/protectedRecord.ts). */
+    readonly protectedProjects?: ProtectedRecord | undefined;
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
@@ -1061,6 +1064,7 @@ const make = Effect.gen(function* () {
     settings: managed,
     providers: managedProviders,
     summary: managedPolicy,
+    protectedProjects, // Fork
   } = yield* ManagedPolicy.ManagedPolicy;
   // Locks are laid over every settings value that leaves this service, never persisted.
   const toEffective = (settings: ServerSettings) =>
@@ -1871,6 +1875,7 @@ const make = Effect.gen(function* () {
 
   return {
     managedPolicy,
+    protectedProjects, // Fork
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,

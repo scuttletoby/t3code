@@ -29,6 +29,7 @@ import * as Stream from "effect/Stream";
 
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 
+import { blockedInstance } from "../fork/protectedAccount.ts"; // Fork
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -309,6 +310,13 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     deferSecrets,
     carriedSecrets,
   } = input;
+  // Fork: with a protected project recorded, only an account picked for one starts.
+  const notPicked = yield* blockedInstance(instanceId);
+  if (notPicked !== undefined) {
+    const { driver: driverKind, displayName, accentColor } = entry;
+    const shown = { driverKind, instanceId, displayName, accentColor, reason: notPicked };
+    return { kind: "unavailable", snapshot: yield* buildUnavailableProviderSnapshot(shown) };
+  }
   const blocked = input.blockedReason(entry.driver);
   if (blocked !== undefined) {
     return {
