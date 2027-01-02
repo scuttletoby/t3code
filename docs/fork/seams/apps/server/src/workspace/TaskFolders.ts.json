@@ -1,0 +1,9 @@
+{
+  "why": "#3229: With a protected project recorded, a project's layout command runs only for one (fork/protectedGate.ts).",
+  "added": [
+    "import { startRefusal } from \"../fork/protectedGate.ts\"; // Fork",
+    "const blocked = yield* startRefusal(managedPolicy, taskFolder.projectRoot); // Fork",
+    "if (blocked !== undefined)",
+    "return yield* new TaskFolderError({ operation, detail: blocked }); // Fork"
+  ]
+}

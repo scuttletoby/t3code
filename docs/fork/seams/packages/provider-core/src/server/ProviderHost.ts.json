@@ -1,0 +1,8 @@
+{
+  "why": "Optional reader of the folder limit for a launch in a folder without a thread. (#3229)",
+  "added": [
+    "PiFolderPolicy,",
+    "/** Fork: the Pi folder limit of the project around `cwd`, for a Pi that belongs to no thread. */",
+    "readonly piFolderPolicyAt?: (cwd: string) => Effect.Effect<PiFolderPolicy | undefined>;"
+  ]
+}

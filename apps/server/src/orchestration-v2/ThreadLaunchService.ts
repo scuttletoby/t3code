@@ -65,6 +65,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { assertProjectStarts } from "../fork/protectedGate.ts"; // Fork
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
@@ -1619,6 +1620,7 @@ const make = Effect.gen(function* () {
       ? yield* setupTracker.holdWorkspace(threadId)
       : Effect.void;
     const preparation = Effect.gen(function* () {
+      yield* assertProjectStarts(serverSettings, input.projectId); // Fork
       const prepare = prepareInBackground(input, threadId, runId, releaseWorkspace);
       if (
         runId === null ||

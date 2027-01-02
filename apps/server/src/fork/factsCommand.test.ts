@@ -21,6 +21,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProcessRunner from "../processRunner.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as FactsCommands from "./factsCommand.ts";
 import { FACTS_COMMAND_TIMEOUT, runFactsCommand } from "./factsCommand.ts";
 
@@ -402,7 +403,7 @@ describe("factsCommand: one run serves the facts reads of a short window", () =>
   };
   const service = (layer: Layer.Layer<ProcessRunner.ProcessRunner>) =>
     FactsCommands.make.pipe(
-      Effect.provide(layer),
+      Effect.provide(Layer.merge(layer, ServerSettingsService.layerTest())),
       Effect.provideService(HostProcess.Platform, "linux"),
     );
 

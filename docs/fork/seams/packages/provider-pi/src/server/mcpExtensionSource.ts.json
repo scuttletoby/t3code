@@ -1,11 +1,14 @@
 {
-  "why": "Give Pi the same agent efficiency guidance as the other T3-managed agents: since upstream moved the extension into mcpExtension.ts (fed by piMcpConfig), the fork adds the guidance to piMcpConfig here and mcpExtension.ts puts it in the system prompt. Hands-on defaults (#3231): carry the ordinary thread’s delegation preference into provider instructions.",
+  "why": "Give Pi the same agent efficiency guidance as the other T3-managed agents: since upstream moved the extension into mcpExtension.ts (fed by piMcpConfig), the fork adds the guidance to piMcpConfig here and mcpExtension.ts puts it in the system prompt. Hands-on defaults (#3231): carry the ordinary thread’s delegation preference into provider instructions. Share the private policy request and refusal messages with the Pi adapter. (#3229)",
   "added": [
     "import * as RuntimeInstructions from \"@t3tools/provider-core/server/runtimeInstructions\";",
     "AGENT_WORKFLOW_INSTRUCTIONS: RuntimeInstructions.AGENT_WORKFLOW_INSTRUCTIONS,",
     "HANDS_ON_INSTRUCTIONS,",
     "HANDS_ON_INSTRUCTIONS: [HANDS_ON_INSTRUCTIONS, ...t3CodeOrchestrationSections().slice(1)].join(",
     "\"\\n\\n\",",
-    "),"
+    "),",
+    "import \"./forkExtensionText.ts\";",
+    "import { piFolderWords } from \"./forkFolderWords.ts\";",
+    "...piFolderWords,"
   ]
 }

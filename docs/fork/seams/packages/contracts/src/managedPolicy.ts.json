@@ -1,0 +1,10 @@
+{
+  "why": "#3229: The policy file also holds the record of protected projects, and the shared type comes from the fork's own file (forkProtectedProjects.ts).",
+  "added": [
+    "import { ProtectedProjectsKey } from \"./forkProtectedProjects.ts\"; // Fork",
+    "/** Fork: the protected projects of this computer. */",
+    "protectedProjects: Schema.optionalKey(ProtectedProjectsKey),",
+    "export * from \"./forkProtectedProjects.ts\"; // Fork",
+    "export * from \"./forkProtectedScreens.ts\"; // Fork"
+  ]
+}

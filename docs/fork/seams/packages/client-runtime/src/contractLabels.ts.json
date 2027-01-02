@@ -1,0 +1,4 @@
+{
+  "why": "Share Pi folder limit descriptions across settings clients. (#3229)",
+  "added": ["export { PI_FOLDER_CHOICES, PI_FOLDER_NOTICE } from \"./forkPiFolderLabels.ts\";"]
+}

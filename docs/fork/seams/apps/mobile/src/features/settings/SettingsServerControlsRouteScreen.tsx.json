@@ -1,0 +1,14 @@
+{
+  "why": "Show the Pi folder limit for the selected scope on mobile. (#3229)",
+  "added": [
+    "import { PiFolderLimitSection } from \"./forkPiFolderLimit\";",
+    "\"piFolderLimit\",",
+    "const piFolders = {",
+    "selected: uniform(\"piFolderLimit\"),",
+    "managed: managed(\"piFolderLimit\"),",
+    "disabled: disabledFor(\"piFolderLimit\"),",
+    "write, // Pi folder permissions",
+    "} as const;",
+    "<PiFolderLimitSection {...piFolders} />"
+  ]
+}

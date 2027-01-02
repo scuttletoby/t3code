@@ -1,6 +1,13 @@
+// oxlint-disable effecttsgo/node-builtin-import -- A path join in a test.
+import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { DEFAULT_SERVER_SETTINGS, MODEL_POLICY_FAIL_CLOSED, ThreadId } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  MODEL_POLICY_FAIL_CLOSED,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
 import {
   FORK_SETTING_DEFAULTS,
   forkSettingAsSaved,
@@ -13,6 +20,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   t3CodeOrchestrationInstructions,
@@ -29,6 +37,7 @@ import {
   skipWelcomeThread,
   supervisedMarker,
 } from "./fork/installDefaults.ts";
+import { piLimitRecord } from "./fork/piLimitRecord.ts";
 import {
   SETTINGS_FILE_UNPARSEABLE,
   SETTINGS_FILE_UNPARSEABLE_WARNING,
@@ -142,6 +151,248 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
     Effect.gen(function* () {
       assert.deepStrictEqual(yield* loadedForkSettings(contents), expected ?? PINNED);
     }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  // "Did anyone choose a Pi folder limit?" is recorded beside the settings file, so a lost file
+  // stops Pi only for a person who chose one.
+  const piLimit = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const { settingsPath } = yield* ServerConfig.ServerConfig;
+    const service = yield* ServerSettingsModule.ServerSettingsService;
+    const record = piLimitRecord(settingsPath);
+    return {
+      fs,
+      settingsPath,
+      service,
+      record,
+      recorded: fs.exists(record),
+      write: (contents: string) => fs.writeFileString(settingsPath, contents),
+      /** The limit Pi runs with, or the text that stops it. */
+      read: Effect.map(service.permissionSettings!, (read) =>
+        "stopped" in read ? read.stopped : read.settings.piFolderLimit,
+      ),
+    };
+  });
+
+  it.effect("keeps Pi unrestricted without a chosen limit, whatever happens to the file", () =>
+    Effect.gen(function* () {
+      const { fs, settingsPath, service, recorded, write, read } = yield* piLimit;
+      // An install that wrote only the setup marker, before and after its first start.
+      yield* fs.writeFileString(defaultsMarker(settingsPath), "new\n");
+      assert.equal(yield* read, "anywhere");
+      yield* service.getSettings;
+      assert.isFalse(yield* fs.exists(settingsPath));
+      assert.equal(yield* read, "anywhere");
+      for (const contents of [
+        "",
+        '{ "automaticUpdates": tr',
+        "null",
+        '{"defaultRuntimeMode":"someday"}',
+        '{"automaticUpdates":"yes"}',
+        '{"projectSettingsOverrides":{"p":{"piFolderLimit":"anywhere","handoff":7}}}',
+      ]) {
+        yield* write(contents);
+        assert.equal(yield* read, "anywhere", contents);
+      }
+      yield* fs.remove(settingsPath);
+      assert.equal(yield* read, "anywhere");
+      assert.isFalse(yield* recorded);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("stops Pi with the repair step when a chosen limit was lost or is wrong", () =>
+    Effect.gen(function* () {
+      const { fs, settingsPath, service, record, recorded, write, read } = yield* piLimit;
+      yield* service.updateSettings({ piFolderLimit: "ask" });
+      assert.equal(yield* read, "ask");
+      for (const lose of [fs.remove(settingsPath), write(""), write('{ "piFolderLimit": "as')]) {
+        yield* lose;
+        const stopped = yield* read;
+        assert.include(stopped, settingsPath);
+        assert.include(stopped, "Settings");
+        assert.isTrue(yield* recorded);
+      }
+      // A value elsewhere never matters; a permission value always does, recorded or not.
+      yield* write('{"piFolderLimit":"ask","automaticUpdates":"yes"}');
+      assert.equal(yield* read, "ask");
+      // The list of projects damaged as a whole, and each project in it.
+      for (const overrides of ["null", '"bad"', '{"p1":null}']) {
+        yield* write(`{"piFolderLimit":"ask","projectSettingsOverrides":${overrides}}`);
+        assert.include(yield* read, "damaged", overrides);
+        assert.isTrue(yield* recorded);
+      }
+      yield* fs.remove(record);
+      yield* write('{"piFolderLimit":"sometimes"}');
+      assert.include(yield* read, "piFolderLimit");
+      yield* write('{"projectSettingsOverrides":{"p1":{"piFolderLimit":false}}}');
+      assert.include(yield* read, "projectSettingsOverrides.p1.piFolderLimit");
+      // A hand edit is a choice too, also for one project.
+      yield* write('{"projectSettingsOverrides":{"p1":{"piFolderLimit":"ask"}}}');
+      assert.equal(yield* read, "anywhere");
+      assert.isTrue(yield* recorded);
+      // A good file without the key says nothing. An older T3 drops the keys it does not know.
+      yield* write(
+        '{"piFolderLimit":"ask","projectSettingsOverrides":{"p1":{"piFolderLimit":"ask"}}}',
+      );
+      assert.equal(yield* read, "ask");
+      for (const [contents, key] of [
+        ["{}", "piFolderLimit"],
+        ['{"projectSettingsOverrides":{"p1":{"piFolderLimit":"ask"}}}', '"piFolderLimit"'],
+      ] as const) {
+        yield* write(contents);
+        const stopped = yield* read;
+        assert.include(stopped, key);
+        assert.include(stopped, "Settings → Threads");
+        assert.equal(yield* read, stopped);
+        assert.isTrue(yield* recorded);
+      }
+      // The answer in Settings is asked for once.
+      yield* service.updateSettings({
+        piFolderLimit: "anywhere",
+        projectSettingsOverrides: { [ProjectId.make("p1")]: { piFolderLimit: null } },
+      });
+      assert.equal(yield* read, "anywhere");
+      assert.isFalse(yield* recorded);
+      // Anywhere written in the file is an answer too.
+      yield* write('{"piFolderLimit":"ask"}');
+      assert.equal(yield* read, "ask");
+      yield* write('{"piFolderLimit":"anywhere"}');
+      assert.equal(yield* read, "anywhere");
+      assert.isFalse(yield* recorded);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("records a limit before its save and forgets it only after Anywhere is saved", () =>
+    Effect.gen(function* () {
+      const { fs, settingsPath, service, record, recorded, read } = yield* piLimit;
+      // The record cannot be written, so the limit is not saved either.
+      yield* fs.makeDirectory(NodePath.join(record, "in-the-way"), { recursive: true });
+      // Windows tries a locked file again for a moment.
+      const save = TestClock.withLive(service.updateSettings({ piFolderLimit: "ask" }));
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(save)));
+      assert.notInclude(
+        yield* fs.readFileString(settingsPath).pipe(Effect.orElseSucceed(() => "")),
+        "piFolderLimit",
+      );
+      yield* fs.remove(record, { recursive: true });
+      // Stopped after the record, before the file: the old file has no limit. Pi asks, and the
+      // answer in Settings ends it.
+      yield* service.updateSettings({ enableAgentBrowserAccess: false });
+      yield* fs.writeFileString(record, "");
+      assert.include(yield* read, "Settings → Threads");
+      assert.isTrue(yield* recorded);
+      yield* service.updateSettings({ piFolderLimit: "anywhere" });
+      assert.equal(yield* read, "anywhere");
+      assert.isFalse(yield* recorded);
+      const project = ProjectId.make("p");
+      yield* service.updateSettings({
+        projectSettingsOverrides: { [project]: { piFolderLimit: "ask" } },
+      });
+      assert.isTrue(yield* recorded);
+      yield* service.updateSettings({
+        projectSettingsOverrides: { [project]: { piFolderLimit: null } },
+      });
+      assert.isFalse(yield* recorded);
+      // Stopped after the file said Anywhere, before the record went: the same file as read before.
+      assert.equal(yield* read, "anywhere");
+      yield* fs.writeFileString(record, "");
+      assert.include(yield* read, "Settings → Threads");
+      assert.isTrue(yield* recorded);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "shows a project's limit beside an unrelated bad value, and every name of the file",
+    () =>
+      Effect.gen(function* () {
+        const { fs, settingsPath, service, write } = yield* piLimit;
+        const dotfiles = yield* fs.makeTempDirectoryScoped();
+        const target = NodePath.join(yield* fs.realPath(dotfiles), "t3-settings.json");
+        yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
+        yield* fs.symlink(target, settingsPath);
+        const project = ProjectId.make("p1");
+        const files = Effect.map(service.permissionSettings!, (read) =>
+          "stopped" in read ? [] : read.t3Files,
+        );
+        // Also while the link leads nowhere yet.
+        assert.deepEqual(yield* files, [settingsPath, target]);
+        yield* write(
+          '{"automaticUpdates":"yes","projectSettingsOverrides":{"p1":{"piFolderLimit":"ask"}}}',
+        );
+        assert.deepEqual((yield* service.getSettings).projectSettingsOverrides[project], {
+          piFolderLimit: "ask",
+        });
+        assert.deepEqual(yield* files, [settingsPath, target]);
+      }).pipe(Effect.scoped, Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("shows a lost limit as Only the project and keeps it on an unrelated save", () =>
+    Effect.gen(function* () {
+      const { fs, settingsPath, service, recorded, read } = yield* piLimit;
+      yield* fs.writeFileString(piLimitRecord(settingsPath), "");
+      assert.equal((yield* service.getSettings).piFolderLimit, "only");
+      yield* service.updateSettings({ enableAgentBrowserAccess: false });
+      assert.equal(yield* read, "only");
+      yield* service.updateSettings({ piFolderLimit: "anywhere" });
+      assert.equal(yield* read, "anywhere");
+      assert.isFalse(yield* recorded);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect.each([
+    ["the file", undefined],
+    ["the keys", "{}"],
+    ["the file's contents", "{"],
+    ["the project's key", '{"piFolderLimit":"ask"}'],
+    [
+      "the project's value",
+      '{"piFolderLimit":"ask","projectSettingsOverrides":{"p1":{"piFolderLimit":null}}}',
+    ],
+  ] as const)(
+    "never loosens a project's own limit with an answer for the default after %s was lost",
+    ([, contents]) =>
+      Effect.gen(function* () {
+        const { fs, settingsPath, record, write } = yield* piLimit;
+        const p1 = ProjectId.make("p1");
+        yield* write(
+          '{"piFolderLimit":"ask","projectSettingsOverrides":{"p1":{"piFolderLimit":"ask"},"p2":{"piFolderLimit":"anywhere"}}}',
+        );
+        const limits = Effect.map(
+          (yield* ServerSettingsModule.ServerSettingsService).permissionSettings!,
+          (read) =>
+            "stopped" in read
+              ? read.stopped
+              : [
+                  read.settings.piFolderLimit,
+                  read.settings.projectSettingsOverrides[p1]?.piFolderLimit,
+                ],
+        );
+        assert.deepEqual(yield* limits, ["ask", "ask"]);
+        yield* contents === undefined ? fs.remove(settingsPath) : write(contents);
+        // Twice: the first read must not forget what was lost. Other projects go on.
+        const lost = contents === '{"piFolderLimit":"ask"}';
+        for (const _ of [1, 2])
+          if (lost) assert.deepEqual(yield* limits, ["ask", "only"]);
+          else assert.isString(yield* limits);
+        // A damaged file is repaired by hand, so a start after that reads the file again.
+        if (contents === "{") yield* write("{}");
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        assert.equal(
+          (yield* service.getSettings).projectSettingsOverrides[p1]?.piFolderLimit,
+          "only",
+        );
+        yield* service.updateSettings({ piFolderLimit: "anywhere" });
+        assert.deepEqual(yield* limits, ["anywhere", "only"]);
+        assert.include(
+          yield* fs.readFileString(record),
+          "projectSettingsOverrides.p1.piFolderLimit",
+        );
+        yield* service.updateSettings({
+          projectSettingsOverrides: { [p1]: { piFolderLimit: "anywhere" } },
+        });
+        assert.deepEqual(yield* limits, ["anywhere", "anywhere"]);
+        assert.isFalse(yield* fs.exists(record));
+      }).pipe(Effect.provide(layerServerSettings())),
   );
 
   it.effect.each([true, false])(

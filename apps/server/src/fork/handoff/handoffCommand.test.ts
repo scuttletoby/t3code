@@ -15,6 +15,7 @@ import * as Path from "effect/Path";
 
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ProcessRunner from "../../processRunner.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
 import {
   HANDOFF_COMMAND_ENV_KEYS,
   HANDOFF_COMMAND_MAX_BYTES,
@@ -54,7 +55,9 @@ const projectAt = (root: string | null) =>
 const TEST_TRACER_ENV_KEYS: ReadonlyArray<string> =
   process.env.FSPY_PAYLOAD === undefined ? [] : ["LD_PRELOAD", "FSPY_PAYLOAD"];
 
-const services = ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer));
+const services = Layer.merge(ProcessRunner.layer, ServerSettingsService.layerTest()).pipe(
+  Layer.provideMerge(NodeServices.layer),
+);
 
 /** Runs `command` in a fresh temporary project folder; the source times out at `timeoutSeconds`. */
 const runIn = (
