@@ -770,6 +770,15 @@ while True:
     print('', flush=True)
 '''
 
+# Runs each line of SQL it reads, without checkpoints of its own, and answers each; `close` is T3's clean stop.
+TOLD = '''import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute('PRAGMA wal_autocheckpoint=0')
+for line in sys.stdin:
+    c.close() if line == 'close\\n' else c.execute(line).fetchall()
+    print('', flush=True)
+'''
+
 
 class CopyDatabase(CopyBase):
     """t3-golive copy-database (#3459): the live database copied while T3 writes it."""
@@ -815,6 +824,56 @@ class CopyDatabase(CopyBase):
             self.assertGreater(n, last)
             last = n
         self.assertEqual(sorted(os.listdir(self.folder)), [f'copy.sqlite{i}' for i in range(3)])
+
+    def told(self):
+        """T3 doing only what it is told, in place of the one that commits all the time: a function that tells it."""
+        self.t3.kill()
+        self.t3.wait()
+        t3 = subprocess.Popen([sys.executable, '-I', '-c', TOLD, self.db], text=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE)
+        for clean in (t3.stdout.close, t3.stdin.close, t3.wait, t3.kill):
+            self.addCleanup(clean)
+
+        def tell(*lines):
+            for line in lines:
+                t3.stdin.write(line + '\n')
+                t3.stdin.flush()
+                self.assertEqual(t3.stdout.readline(), '\n')
+        tell('PRAGMA wal_checkpoint(TRUNCATE)', 'UPDATE t SET n = 0')
+        return tell
+
+    def test_t3_stopping_before_the_wal_is_copied_does_not_take_the_wal_away(self):
+        # the last connection folds the WAL into the database and deletes it, unless this process still has its lock
+        tell, real, copies = self.told(), dbcopy._copy, []
+        tell('PRAGMA wal_checkpoint(TRUNCATE)', 'UPDATE t SET n = 1')  # n = 1 is in the WAL alone
+
+        def copy(*args):
+            done = real(*args)
+            copies.append(done)
+            if len(copies) == 1:  # the database file is copied, its WAL is not
+                tell('close')
+            return done
+        with mock.patch.object(dbcopy, '_copy', copy):
+            dbcopy.copy_database(config.load(), self.target)
+        self.assertEqual(self.n_of_every_row(self.target), 1)
+
+    def test_a_wal_that_starts_over_while_it_is_copied_is_copied_again(self):
+        # all of it is in the database at the start, so T3 may write it again from its first frame during the copy
+        tell, real, calls = self.told(), coldcopy._clone_live_fd, []
+        tell('PRAGMA wal_checkpoint(TRUNCATE)', 'UPDATE t SET n = 1 WHERE id <= 200', 'UPDATE t SET n = 2',
+             'PRAGMA wal_checkpoint(PASSIVE)')
+
+        def clone(src, dst):
+            calls.append(src)
+            if len(calls) != 2:
+                return real(src, dst)
+            half = os.fstat(src).st_size // 8192 * 4096  # the first UPDATE and a part of the second
+            os.pwrite(dst, os.pread(src, half, 0), 0)
+            tell('UPDATE t SET n = 3')
+            return half, 0.0
+        with mock.patch.object(coldcopy, '_clone_live_fd', clone):
+            dbcopy.copy_database(config.load(), self.target)
+        self.assertIn(self.n_of_every_row(self.target), (2, 3))
 
     def test_what_it_refuses_leaves_nothing_and_a_killed_copy_is_no_obstacle(self):
         cfg = config.load()

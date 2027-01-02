@@ -27,10 +27,10 @@ def _room(cfg, folder, need, what):
                               f'{need // MB} MB, {why}); nothing was copied')
 
 
-def _copy(cfg, src, dst):
-    """One live file into the new file dst, cloned in ranges; what cannot be cloned is copied in chunks, once there is
-    room for it. Returns (bytes cloned, bytes copied, longest clone call)."""
-    with open(src, 'rb', buffering=0) as fin, open(dst, 'xb', buffering=0) as fout:
+def _copy(cfg, fin, dst):
+    """One live file (open: fin) into the new file dst, cloned in ranges; what cannot be cloned is copied in chunks,
+    once there is room for it. Returns (bytes cloned, bytes copied, longest clone call)."""
+    with open(dst, 'xb', buffering=0) as fout:
         os.fchmod(fout.fileno(), 0o600)  # it holds what the live database holds
         cloned, longest = coldcopy._clone_live_fd(fin.fileno(), fout.fileno())
         left = os.fstat(fin.fileno()).st_size - cloned
@@ -45,6 +45,19 @@ def _copy(cfg, src, dst):
                 view = view[fout.write(view):]
             copied += len(chunk)
     return cloned, copied, longest
+
+
+def _copy_wal(cfg, wal, dst):
+    """_copy of the WAL. Once all of it is in the database, T3 may write it again from its first frame, also during the
+    copy, which then holds old frames that would be put over newer pages. Its header (new salts) tells, and it is
+    copied again. Our transaction keeps the new one out of the database, so it cannot start over a second time."""
+    for _ in range(2):
+        head = os.pread(wal.fileno(), coldcopy.WAL_HEADER, 0)
+        done = _copy(cfg, wal, dst)
+        if os.pread(wal.fileno(), coldcopy.WAL_HEADER, 0) == head:
+            return done
+        os.unlink(dst)
+    raise RuntimeError('the WAL started over twice while it was copied; nothing was copied')
 
 
 def _part_folder(path):
@@ -87,6 +100,9 @@ def copy_database(cfg, target):
     if not os.path.isfile(src):
         raise journal.Refused(f'there is no database at {src}')
     began = time.monotonic()
+    # The live files are closed only after db: closing any descriptor of a file drops all this process's locks on it,
+    # and without db's lock a T3 that stops folds the WAL into the database and deletes it, whoever still reads it.
+    database, wal = open(src, 'rb', buffering=0), None
     db = sqlite3.connect(f'file:{urllib.parse.quote(src)}?mode=ro', uri=True, timeout=5, isolation_level=None)
     try:
         if db.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
@@ -100,10 +116,10 @@ def copy_database(cfg, target):
             copy = os.path.join(part, NAMES[0])
             db.execute('BEGIN')
             db.execute('SELECT count(*) FROM sqlite_master').fetchone()  # the read transaction starts here
-            cloned, copied, longest = _copy(cfg, src, copy)
-            if os.path.exists(src + '-wal'):
-                more = _copy(cfg, src + '-wal', copy + '-wal')
-                cloned, copied, longest = cloned + more[0], copied + more[1], max(longest, more[2])
+            wal = open(src + '-wal', 'rb', buffering=0)  # there as long as the transaction is; an error when it is not
+            cloned, copied, longest = _copy(cfg, database, copy)
+            more = _copy_wal(cfg, wal, copy + '-wal')
+            cloned, copied, longest = cloned + more[0], copied + more[1], max(longest, more[2])
             db.execute('COMMIT')
             held = time.monotonic() - began
             out = sqlite3.connect(copy, isolation_level=None)
@@ -121,6 +137,9 @@ def copy_database(cfg, target):
             os.close(lock)
     finally:
         db.close()
+        for f in (database, wal):
+            if f is not None:
+                f.close()
     return {'path': target, 'bytes': size, 'cloned': cloned, 'copied': copied, 'readSeconds': round(held, 2),
             'seconds': round(time.monotonic() - began, 2), 'longestCallSeconds': round(longest, 3)}
 
