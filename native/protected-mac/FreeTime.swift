@@ -127,7 +127,8 @@ enum FreeTime {
       return ["unknown"]
     }
     let never: Set<Int32> = [0, 20, 80]  // wheel, staff, admin, also where somebody put everyone in them
-    return own.subtracting(all.subtracting(never)).subtracting([Int32(free.uid)]).sorted().map { id in
+    return own.subtracting(all.subtracting(never)).subtracting([Int32(free.uid)])
+      .sorted { (never.contains($0) ? 0 : 1, $0) < (never.contains($1) ? 0 : 1, $1) }.map { id in
       getgrgid(gid_t(id)).map { String(cString: $0.pointee.gr_name) } ?? "\(id)"
     }.filter { $0 != "com.apple.access_disabled" }  // How macOS keeps "may not sign in": see signInOff.
   }
