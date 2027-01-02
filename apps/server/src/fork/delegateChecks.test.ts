@@ -125,10 +125,10 @@ describe("fork delegation checks: upstream seat calls", () => {
 
   it("the fork lines in the upstream file stay pinned", () => {
     // New fork lines go through fork/delegateChecks.ts; raise this only with a reason in the PR.
-    // 8: endsTaskWait's seat. 9: seat 2's command id and input. 11: placement P7's two lines.
-    // 13: a person's steer ends the task wait, and its read says so (fork/steerIn.ts).
+    // 8: endsTaskWait's seat. 9: seat 2's command id and input. 11: placement P7. 13: a steer ends the wait (steerIn.ts).
     // 15: a send without a free agent slot is held, after upstream's checks (fork/heldMessages.ts).
-    assert.strictEqual(count(source, "// Fork:"), 15);
+    // 17: the slot filler's message to a child make-room stopped (fork/fillerParentRun.ts).
+    assert.strictEqual(count(source, "// Fork:"), 17);
   });
 });
 
