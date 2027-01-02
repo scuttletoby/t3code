@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
 import { CliArgsString, isNonBlank, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { ProtectedProjectsRecord } from "./forkProtectedProjects.ts"; // Fork
 import { ProviderDriverKind, ProviderInstanceEnvironmentVariableName } from "./providerInstance.ts";
 import { isRuntimeModeAbove, RuntimeMode } from "./providerPolicy.ts";
 
@@ -136,8 +137,11 @@ export const ManagedPolicyDocument = Schema.Struct({
   supportUrl: Schema.optionalKey(TrimmedNonEmptyString),
   settings: Schema.optionalKey(Schema.Record(Schema.String, ManagedPolicySetting)),
   limits: Schema.optionalKey(ManagedPolicyLimits),
+  /** Fork: the protected projects of this computer. */
+  protectedProjects: Schema.optionalKey(ProtectedProjectsRecord),
 });
 export type ManagedPolicyDocument = typeof ManagedPolicyDocument.Type;
+export * from "./forkProtectedProjects.ts"; // Fork
 
 /** What clients learn about the policy: enough to explain a locked control, no values. */
 export const ManagedPolicySummary = Schema.Struct({
