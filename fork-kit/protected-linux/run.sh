@@ -13,11 +13,11 @@ if [ "$kind" = host ]; then
 fi
 if [ "$kind" = container ]; then
   # One with systemd as its first program, as an always-on container would have, and a plain one.
-  for how in "--privileged --cgroupns=private -v /sys/fs/cgroup:/sys/fs/cgroup:rw IMAGE /lib/systemd/systemd" "IMAGE sleep 600"; do
+  for how in "--privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock -e container=docker -t IMAGE /lib/systemd/systemd" "IMAGE sleep 600"; do
     printf 'FROM ubuntu:24.04\nRUN apt-get -qq update && apt-get -qq -y install systemd python3 && useradd -m p && mkdir /home/p/x && chown p /home/p/x\n' | docker build -q -t lab-container - >/dev/null
     # shellcheck disable=SC2086 # the words of the command
     id=$(docker run -d ${how/IMAGE/lab-container}); sleep 5; docker cp program.raw.py "$id:/root/program.py"
-    out=$(docker exec "$id" sh -c 'python3 -I /root/program.py setup --person p --account codex/codex /home/p/x; ls -d /etc/t3code; id t3-free-time' 2>&1); echo "$out"; docker rm -f "$id" >/dev/null
+    out=$(docker exec "$id" sh -c 'python3 -I /root/program.py setup --person p --account codex/codex /home/p/x; ls -d /etc/t3code; id t3-free-time' 2>&1); echo "$out"; docker logs "$id" 2>&1 | tail -3; docker rm -f "$id" >/dev/null
     { grep -q 'kind-not-built.*container' <<<"$out" && ! grep -q 'uid=' <<<"$out"; } || code=1
   done
   exit $code

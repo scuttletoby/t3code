@@ -561,6 +561,14 @@ def free_numbers(record):
     return {n for n in [record["uid"]] + record["earlier"] if n > 0}
 
 
+def still_ours(number):
+    """A deleted account's number can go to somebody else, whose programs are none of our business."""
+    try:
+        return pwd.getpwuid(number).pw_name == ACCOUNT
+    except KeyError:
+        return True
+
+
 def shared_record(record):
     """The record in the words all systems share (ProtectedProjectsRecord). T3 of the person asks for it over the socket."""
     accounts = {"person": str(record["personId"]), "freeTime": str(record["uid"])}
@@ -624,6 +632,7 @@ def make_account(record):
         raise Impossible("The account %s is not one of its own." % ACCOUNT)
     if want > 0 and who.pw_uid != want:
         record["earlier"] = sorted(set(record["earlier"] + [want]))
+        sh("systemctl", "unmask", "user@%d.service" % want)
     record["uid"] = who.pw_uid; save_record(record)
     # Locked and expired: no screen, ssh, cron or su sign-in. systemd starts it without a sign-in.
     must("usermod", "--lock", "--expiredate", "1", ACCOUNT)
@@ -870,7 +879,7 @@ def as_account(who, work):
 def silence(record):
     """Ends the unit with everything in it, then whatever else the account runs. Believed only when nothing is left."""
     sh("systemctl", "stop", FREE)
-    for uid in free_numbers(record):
+    for uid in filter(still_ours, free_numbers(record)):
         for _ in range(100):
             if not running(uid):
                 break
@@ -1271,8 +1280,8 @@ def test():
             if not watcher_is_on():
                 start_watcher()
             return answer
-        except (Refuse, Impossible) as e:
-            sys.stderr.write("open: %s\n" % json.dumps(e.answer)); was = unit_is_on()
+        except (Refuse, Impossible, OSError) as e:
+            sys.stderr.write("open: %s\n" % json.dumps(getattr(e, "answer", str(e)))); was = unit_is_on()
             silence(record); repair(record); answer = check(record)
     return start() if was and not os.path.exists(STOPPED) else answer
 
@@ -1565,6 +1574,8 @@ def answer_to(word, rest, by_socket=False):
     except (Refuse, Impossible, Questions) as e:
         return 1, e.answer
     except Exception as e:  # whatever went wrong: not closed
+        if isinstance(e, OSError) and e.errno == errno.ELOOP:
+            return 1, {"closed": False, "notPossible": "A folder on the way to the project became a link while T3 looked at it: %s. Put the real folder back." % e.filename}
         line = e.__traceback__
         while line.tb_next:
             line = line.tb_next

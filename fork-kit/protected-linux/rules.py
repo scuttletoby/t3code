@@ -27,6 +27,7 @@ RULES = {
         ("a version nobody tested", [("if versions and not any(", "if False and not any(")], "refuse", "a newer version of a tested system"),
     ],
     "check": [
+        ("a number that went to another account is left alone", [("filter(still_ours, free_numbers(record))", "free_numbers(record)")], "life states", "the account that got the old number keeps its programs"),
         ("the account is in no other group", [("    if names or grp", "    if False or grp")], "life states", "the account is put into group disk"),
         ("additions to the unit are seen", [('    if [p for p in got.get("DropInPaths"', '    if False and [p for p in got.get("DropInPaths"'), ("        if got.get(k, \"\") != v:", "        if False:"), ("    if extra:", "    if False:")], "life states", "something is added to the unit (drop-in)"),
         ("the running programs are looked at", [("    processes = running(record[\"uid\"])\n", "    return\n")], "life states", "a program of the account outside the unit"),
@@ -41,7 +42,7 @@ RULES = {
         ("the unit has a root folder of its own", [("RootDirectory={root}\n", ""), ('"RootDirectory": ROOT, ', "")], "doors", "nothing but what is told is open in the unit"),
     ],
 }
-SCRUB = """systemctl disable --now t3code-watch t3code-test.timer t3code-protect.socket; systemctl stop t3code-free t3code-gate t3code-test; pkill -KILL -u t3-free-time
+SCRUB = """kill $(cat /run/lab-thief); systemctl disable --now t3code-watch t3code-test.timer t3code-protect.socket; systemctl stop t3code-free t3code-gate t3code-test; pkill -KILL -u t3-free-time
 for n in 1 2; do for m in $(awk '$5 ~ "^/(srv|mnt)/|^/home/lab-person/" {print $5}' /proc/self/mountinfo | sort -r); do umount -l $m; done; done
 pkill -KILL -u lab-person; pkill -KILL Xvfb; loginctl disable-linger lab-person; sleep 1; systemctl unmask user@$(id -u t3-free-time); nft delete table inet t3code_free; nft delete table inet persons_own; ufw --force disable
 userdel -f t3-free-time; groupdel t3-free-time; userdel -rf lab-person; groupdel lab-person; userdel lab-thief; apparmor_parser -R /etc/apparmor.d/t3code-free

@@ -95,7 +95,7 @@ if part("states"):
         ("its own user manager is allowed again", "systemctl unmask user@%d" % uid, ""),
         ("the account has a cron job", "echo '* * * * * true' | crontab -u %s -" % ACCOUNT, ""),
         ("the account was deleted", "userdel " + ACCOUNT, ""),
-        ("the account was deleted and another one has its number", "userdel {0}; groupdel {0}; useradd -r -u {1} lab-thief".format(ACCOUNT, uid), "userdel lab-thief"),
+        ("the account was deleted and another one has its number", "userdel {0}; groupdel {0}; useradd -r -u {1} lab-thief; (setsid setpriv --reuid {1} --clear-groups sleep 977 >/dev/null 2>&1 & echo $! > /run/lab-thief); sleep 0.3".format(ACCOUNT, uid), ""),
         ("something is added to the unit (drop-in)", "mkdir -p {0} && printf '[Service]\\nNoNewPrivileges=no\\n' > {0}/x.conf && systemctl daemon-reload".format(DROP), "rm -r %s; systemctl daemon-reload" % DROP),
         ("the unit gets a hole through an addition for all units", "mkdir -p {0} && printf '[Service]\\nBindReadOnlyPaths=/srv\\n' > {0}/x.conf && systemctl daemon-reload".format(WIDE), "rm -r %s; systemctl daemon-reload" % WIDE),
         ("the folder is renamed", "mv {0} {0}-2".format(P2), "mv {0}-2 {0}".format(P2)),
@@ -128,7 +128,8 @@ if part("states"):
         sh("systemctl stop t3code-free")
         # A second name is closed by the test itself, so Free time may start then. The gone program cannot even be asked: systemd refuses.
         expect(title, not good(c) or "program is gone" in title, [why(c), how]); expect("  Free time does not start with it, and all is closed in the end", (second or alive != "active") and good(r) and not reads(), [g[1][-80:], why(r)])
-    sh("umount /mnt/part; rm -f /srv/open/new-link.txt; killall Xvfb")
+    expect("the account that got the old number keeps its programs", sh("kill -0 $(cat /run/lab-thief)")[0] == 0)
+    sh("kill $(cat /run/lab-thief); sleep 0.5; userdel lab-thief; umount /mnt/part; rm -f /srv/open/new-link.txt; killall Xvfb; sleep 0.5; rm -f %s/.Xauthority*" % H)
     # ---- while Free time runs
     setup(); r, live = unit_runs(); sh("systemctl stop t3code-watch; chmod 755 " + P2); t = program("test"); expect("rights opened while Free time runs: the regular test stops, mends, starts", live and good(t) and active() and not reads(), why(t))
     p = lab.subprocess.Popen(["setpriv", "--reuid", ACCOUNT, "--regid", ACCOUNT, "--init-groups", "sleep", "999"]); time.sleep(0.5); c = program("look"); t = program("test"); p.poll()
