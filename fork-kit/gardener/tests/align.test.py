@@ -394,9 +394,11 @@ class Kits(Base):
                                           'selfCheck': ['heavy-install', 'self-check']}]}, 'test')
         self.addCleanup(os.umask, os.umask(0o022))
         self.env.libexec = self.cfg['libexec']
-        owner = mock.patch.object(align, 'OWNER_UID', os.geteuid())
-        owner.start()
-        self.addCleanup(owner.stop)
+        # root's kits run from systemd, so Linux only; MacKits covers the refusal on macOS
+        for patch in (mock.patch.object(align, 'OWNER_UID', os.geteuid()),
+                      mock.patch.object(align, 'PLATFORM', 'linux')):
+            patch.start()
+            self.addCleanup(patch.stop)
         for kit in ('gardener', 'heavy', 'other'):
             self.env.switch(kit, SHA[5])
 
