@@ -63,7 +63,7 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             `$(..)` in it passes (that is asked for on purpose).
   testJobs  only where the machine file turns ruleGuard.testJobs on (heavy works for the agent there: the heavy kit
             is installed and the agent has a systemd user manager; #1538): a Node or Python test run
-            (ruleGuard.testCommands: vitest, `vp test`, `node --test`, pytest, `python3 -m pytest`, `python3
+            (ruleGuard.testCommands: `playwright test`, vitest, `vp test`, `node --test`, pytest, `python3 -m pytest`, `python3
             x.test.py`, ...; through the same runners as t3Cli; a package script judged as the command it runs) that
             is not inside a `heavy --kind K` job. Any kind passes (the job is queued, learned and capped either way);
             `heavy` with no --kind does not (3072 MB, learned as nothing); a test already in a job passes, so a fixed
@@ -79,7 +79,8 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             plain `heavy npx effect-tsgo tsc` of the fork's server grew to 12 GB: plain heavy reserves nothing and
             learns nothing, so it started with 2.5 GB free, used up the swap, and earlyoom killed it. As a
             `heavy --kind typecheck` job it waits until its learned size fits. The fix: `heavy --kind
-            <typecheckKind> -- <the command>` (no --mb: the kind's learned need, at first its 3072 MB start cost).
+            <typecheckKind> -- <the command>` (no --mb: the kind's learned need, at first its 3072 MB start cost). A
+            row may name its own kind and --mb (#2840): a lint of named files and `check:changed` do.
   rmVar     (#870) a recursive `rm` (`-r`, `-R`, `--recursive` or a prefix like `--rec`, in any flag group; also
             in a `trap` text and run by xargs: the text piped in) of a path whose text holds a variable that may be
             empty: `$X`, `${X}`, `${X%/}`, `${X:-}`, `$1`, `$@`, or one a shell already expanded (`bash -c "rm -rf
@@ -111,7 +112,8 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             one shown lets it through. About tidiness too, so what it cannot tell passes: a title or body it cannot
             read (a variable, a command's output but `$(cat ..)`), another machine's command (ssh), a tool call that
             names a project but no repo, and a list gh cannot give within 4 s.
-  renderJobs the same, for a render without a window (ruleGuard.renderCommands: `blender -b`, `blender --background`;
+  renderJobs the same, for a render without a window (ruleGuard.renderCommands: `blender -b`, `blender --background`,
+            and headless Chrome, `chrome|chromium --headless`, as the small job `render.page` (#2840);
             #3131: a 5.2 GB one ran in an agent's own shell, unseen by heavy), only where the machine file turns
             ruleGuard.renderJobs on. Also one that a shell script starts which the call runs (one level deep, also a
             script the same call writes): the fix then runs the script as the job, `heavy --kind <renderKind> --mb
@@ -256,16 +258,25 @@ FALLBACK = {'off': [], 'upstreamRepos': [], 't3Names': ['t3'], 't3Binaries': [],
     'wideSearchRoots': ['/', '/home', '/Users'],
     'sharedUnits': ['ci.slice', 'heavy.slice', '*runner*', '*merge-queue*'], 'sharedImages': [],
     'testJobs': False, 'testKind': 'test', 'testMb': 768,
-    'testCommands': [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
+    'testCommands': [{'words': ['playwright', 'test'], 'kind': 'test.playwright', 'mb': 2304}] + [
+        {'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
         {'words': ['vp', 'test']}, {'words': ['bun', 'test']}, {'words': ['deno', 'test']},
         {'words': ['node', '--test']}] + [
         {'words': [py, *rest]} for py in ('python', 'python3', 'python3.*')
         for rest in (['-m', 'pytest'], ['-m', 'unittest'], ['*.test.py'], ['test_*.py'], ['*/test_*.py'],
                      ['*_test.py'])],
     'renderJobs': False, 'renderKind': 'render', 'renderMb': 6144,
-    'renderCommands': [{'words': ['blender', '-b']}, {'words': ['blender', '--background']}],
+    'renderCommands': [{'words': ['blender', '-b']}, {'words': ['blender', '--background']}] + [
+        {'words': words, 'kind': 'render.page', 'mb': 640} for words in (
+            *([w, '--headless*'] for w in ('chrome', 'google-chrome', 'google-chrome-stable', 'chromium',
+                                           'chromium-browser')), ['chrome-headless-shell'])],
     'typecheckJobs': False, 'typecheckKind': 'typecheck',
-    'typecheckCommands': [{'words': [w]} for w in ('tsc', 'tsgo', 'tsrs', 'vue-tsc')] + [
+    'typecheckCommands': [
+        {'words': [*pre, 'vp', 'lint', '*.ts*'], 'kind': 'typecheck.files', 'mb': 1536}
+        for pre in ([], ['effect-tsgo'])] + [
+        {'words': ['node', '*lint-staged.ts'], 'kind': 'typecheck.files', 'mb': 1536},
+        {'words': ['node', '*check-changed.ts'], 'kind': 'typecheck.changed', 'mb': 5248}] + [
+        {'words': [w]} for w in ('tsc', 'tsgo', 'tsrs', 'vue-tsc')] + [
         {'words': ['effect-tsgo', w]} for w in ('tsc*', 'tsrs*', 'oxlint')] + [
         {'words': ['oxlint', '--type-aware']}] + [
         {'words': [*pre, 'vp', w]} for pre in ([], ['effect-tsgo']) for w in ('check', 'lint')] + [
@@ -1658,15 +1669,16 @@ def job_row(rows, words):
 
 
 def job_run(rows, words, cwd, depth=0, unknown=False):
-    """('', ) when `words` (from the program word on) are a command of `rows`, (' (the script ..)',) when a package
+    """('', row) when `words` (from the program word on) are a command of `rows`, (' (the script ..)', row) when a package
     script they run holds one (its text read as heavy() reads it; a command of the script that runs as a heavy job
     passes), else None. pnpm and yarn run a program of that name when no script has it (`pnpm vitest`)."""
     if any(w in HELP or w in VERSION for w in own_args(rows, words)):
         return None
     if '-v' in own_args(rows, words) and base(words[0]) in V_IS_VERSION:
         return None
-    if job_row(rows, words):
-        return ('',)
+    row = job_row(rows, words)
+    if row:
+        return ('', row)
     sc = script_of(words, places=True)
     if not sc or depth >= MAX_SCRIPT:
         return None
@@ -1683,9 +1695,10 @@ def job_run(rows, words, cwd, depth=0, unknown=False):
             continue
         text = (scripts or {}).get(name)
         if not isinstance(text, str):
-            if base(words[0]) in ('pnpm', 'yarn') and not (where and where[0] == 'wide') \
-                    and job_row(rows, [name, *extra]):
-                return ('',)
+            row = base(words[0]) in ('pnpm', 'yarn') and not (where and where[0] == 'wide') \
+                and job_row(rows, [name, *extra])
+            if row:
+                return ('', row)
             continue
         r = Reader(os.path.dirname(path))
         r.read(text + ''.join(' ' + shlex.quote(a) for a in extra))
@@ -1693,8 +1706,9 @@ def job_run(rows, words, cwd, depth=0, unknown=False):
             ws, k = command_at(c.words)
             if k < len(ws) and not c.job and heavy_job(ws, k) != 'kind':
                 p, runner = program(ws, k)
-                if job_run(rows, ws[p:] if runner else ws[k:], c.cwd, depth + 1, c.unknown):
-                    return (f' (the "{name}" script of {path}: `{text}`)',)
+                hit = job_run(rows, ws[p:] if runner else ws[k:], c.cwd, depth + 1, c.unknown)
+                if hit:
+                    return (f' (the "{name}" script of {path}: `{text}`)', hit[1])
     return None
 
 
@@ -1716,7 +1730,7 @@ def job_reason(part, cmd, ws, k, p, runner):
     if not hit:
         return None
     if cmd.script:   # the job is the whole script, as the call runs it
-        hit = (f' (it runs `{" ".join(ws).replace(HID, "..")}` in the script {cmd.script})',)
+        hit = (f' (it runs `{" ".join(ws).replace(HID, "..")}` in the script {cmd.script})', hit[1])
         ws, k = command_at(cmd.via)
     first = next((i for i, w in enumerate(ws) if not ASSIGN.match(w)), k)   # its wrappers too (`timeout 60 ..`)
     shown, plain = ' '.join(ws[first:]), ''
@@ -1727,8 +1741,10 @@ def job_reason(part, cmd, ws, k, p, runner):
         first += first < k and ws[first] == '--'
         plain = f'`heavy` without --kind is not enough: it is not queued or learned as {spec["job"]}. '
     run = shlex.join(ws[first:]) if not any(HID in w for w in ws[first:]) else '<the command>'
-    mb = f' --mb {SETTINGS[spec["mb"]]}' if spec['mb'] else ''
-    fix = f'heavy --kind {SETTINGS[spec["kind"]]}{mb} -- {run}'
+    kind, mb = hit[1].get('kind'), hit[1].get('mb')   # the row's own (#2840), else the part's
+    if not kind:
+        kind, mb = SETTINGS[spec['kind']], mb or (spec['mb'] and SETTINGS[spec['mb']])
+    fix = f'heavy --kind {kind}{f" --mb {mb}" if mb else ""} -- {run}'
     return (f'Refused by {NAME}: `{shown}`{hit[0]} is {spec["what"]}, and on this machine an agent\'s '
             f'{spec["noun"]} goes through heavy as {spec["job"]} (ruleGuard.{part}). {plain}'
             f'{spec["why"]}; as a heavy job it waits for memory in the queue, '

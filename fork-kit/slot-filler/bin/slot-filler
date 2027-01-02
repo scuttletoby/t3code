@@ -5402,6 +5402,8 @@ class Filler:
     def count(self, children):
         """{machine: {'agents': n, 'writers': n}} of live children; unknown machines under None."""
         recs = self.recs = self.started_records()
+        by_thread = {r['childThreadId']: r for r in sorted(recs.values(), key=lambda r: str(r.get('startedAt') or ''))
+                     if r.get('childThreadId')}
         unknown_as = self.cfg.get('unknownKindCountsAs', 'writer')
         counts = {name: {'agents': 0, 'writers': 0} for name in self.cfg['machines']}
         for c in children:
@@ -5410,7 +5412,9 @@ class Filler:
             m = self.machine_of_env(c.get('environmentId'))
             slot = counts.setdefault(m, {'agents': 0, 'writers': 0})
             slot['agents'] += 1
-            kind = (recs.get(c.get('taskId')) or {}).get('kind', unknown_as)
+            # A message to a finished child starts a new task in the same thread: its newest start there (#2685).
+            rec = recs.get(c.get('taskId')) or by_thread.get(c.get('childThreadId')) or {}
+            kind = rec.get('kind', unknown_as)
             if kind == 'writer':
                 slot['writers'] += 1
         return counts
