@@ -9171,7 +9171,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               Effect.sync(() => {
                 archivedThreads.delete(threadId);
                 // Fork: issue 3229, an in-place resume keeps the asks the thread has
-                if (!loadedConfig.has(threadId)) supervisedMcp.loaded(threadId, params.config);
+                if (!loadedConfig.has(threadId))
+                  supervisedMcp.loaded(threadId, params.config, mcpServerNames.config);
                 recordLoad(
                   threadId,
                   mcpServerNames,
@@ -11489,7 +11490,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 ),
               );
               // Fork: issue 3229
-              supervisedMcp.forked(response.thread.id, mcpServerNames.config, asks);
+              supervisedMcp.forked(response.thread.id, mcpServerNames.config, asks, mcpSession);
               recordLoad(
                 response.thread.id,
                 mcpServerNames,

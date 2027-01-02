@@ -7,6 +7,7 @@ import type { ProviderAdapterRuntimePolicy } from "@t3tools/provider-core/server
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import { assert, describe, it } from "@effect/vitest";
+import * as CodexError from "effect-codex-app-server/errors";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -67,13 +68,15 @@ const open = Effect.fn("codexSupervisedMcp.test.open")(function* (options: {
   readonly apps?: boolean;
   readonly extra?: ReadonlyArray<string>;
   readonly version?: string;
-  readonly t3Servers?: boolean;
+  /** T3's own servers, with one a person added in T3 unless "only". */
+  readonly t3Servers?: true | "only";
   readonly mode: Mode;
 }) {
   const codex = {
     config: options.config ?? {},
     plugins: options.plugins ?? [],
     listing: true,
+    readable: true,
   };
   /** Each loaded thread's config; a thread keeps it until it is unsubscribed and resumed. */
   const loaded = new Map<string, unknown>();
@@ -88,7 +91,15 @@ const open = Effect.fn("codexSupervisedMcp.test.open")(function* (options: {
       const id = param(params, "threadId");
       switch (method) {
         case "config/read":
-          return Effect.succeed({ config: codex.config, origins: {} });
+          return codex.readable
+            ? Effect.succeed({ config: codex.config, origins: {} })
+            : Effect.fail(
+                new CodexError.CodexAppServerRequestError({
+                  code: -32600,
+                  errorMessage: "invalid configuration: invalid transport",
+                  method,
+                }),
+              );
         case "thread/start":
           return fallback().pipe(
             Effect.tap((response) =>
@@ -150,9 +161,10 @@ const open = Effect.fn("codexSupervisedMcp.test.open")(function* (options: {
       authorizationHeader: "Bearer made-up",
       browserToolsAvailable: true,
       tools: {
-        servers: [
-          { name: "added", transport: { type: "stdio", command: "node", args: [], env: [] } },
-        ],
+        servers:
+          options.t3Servers === "only"
+            ? []
+            : [{ name: "added", transport: { type: "stdio", command: "node", args: [], env: [] } }],
         disabledSkills: [],
         disabledAgentMcpServers: [],
         fingerprint: "a",
@@ -204,9 +216,14 @@ const open = Effect.fn("codexSupervisedMcp.test.open")(function* (options: {
       "prompt"
     );
   };
+  /** The mode Codex uses for a tool of one of T3's own servers in the last turn. */
+  const mode = (server: string, tool: string) => {
+    const entry = at(loaded.get(turns.at(-1)!), "mcp_servers", server);
+    return at(entry, "tools", tool, "approval_mode") ?? at(entry, "default_tools_approval_mode");
+  };
   const sent = (method: string) =>
     fake.controller.requests().filter((request) => request.method === method);
-  return { codex, thread, turns, asks, sent, unload: () => loaded.clear() };
+  return { codex, thread, turns, asks, mode, sent, unload: () => loaded.clear() };
 });
 
 const ASK_KEY = /approval_mode/;
@@ -249,6 +266,61 @@ describe("Codex tool servers in Supervised (fork issue 3229)", () => {
       assert.equal(sent("thread/start").length, 2);
       assert.equal(sent("thread/resume").length, 0);
       assert.equal(turns.length, 1);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  // "auto" is what Codex does without a value: a tool T3 marks as only reading runs, others ask.
+  it.effect.each([
+    { why: "all tools", set: { default_tools_approval_mode: "approve" }, rest: "auto" },
+    { why: "one tool", set: { tools: { write: { approval_mode: "approve" } } }, rest: "auto" },
+    {
+      why: "one tool over a stricter default",
+      set: {
+        default_tools_approval_mode: "prompt",
+        tools: { write: { approval_mode: "approve" } },
+      },
+      rest: "prompt",
+    },
+  ])("keeps T3's own writing tools asking when Codex's config allows $why", ({ set, rest }) =>
+    Effect.gen(function* () {
+      const config = { mcp_servers: { "t3-code": set, "t3-code-direct": set } };
+      const { thread, mode, sent } = yield* open({ mode: FULL, t3Servers: "only", config });
+      const resumes = () => sent("thread/resume").length;
+      const write = () => [mode("t3-code", "write"), mode("t3-code-direct", "write")];
+      yield* thread.turn("Go.", { runtimePolicy: FULL });
+      assert.deepEqual(write(), ["approve", "approve"]);
+      assert.notMatch(JSON.stringify(sent("thread/start")), ASK_KEY);
+
+      yield* thread.turn("Go.", { runtimePolicy: SUPERVISED });
+      yield* thread.turn("Go.", { runtimePolicy: SUPERVISED });
+      assert.deepEqual(write(), [rest, rest]);
+      assert.equal(mode("t3-code", "read"), rest);
+      assert.equal(resumes(), 1);
+
+      yield* thread.turn("Go.", { runtimePolicy: FULL });
+      assert.deepEqual(write(), ["approve", "approve"]);
+      assert.equal(resumes(), 2);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("loads a thread again for T3's own servers only when they were let loose", () =>
+    Effect.gen(function* () {
+      const { codex, thread, turns, mode, sent } = yield* open({ mode: FULL, t3Servers: "only" });
+      for (const runtimePolicy of [FULL, SUPERVISED, FULL, SUPERVISED]) {
+        yield* thread.turn("Go.", { runtimePolicy });
+      }
+      assert.equal(sent("thread/resume").length, 0);
+      assert.isUndefined(mode("t3-code", "write"));
+
+      // Codex reads no config with such an entry without an address, but joins it with T3's own.
+      codex.readable = false;
+      const error = yield* thread.turn("Go.", { runtimePolicy: SUPERVISED }).pipe(Effect.flip);
+      assert.match(JSON.stringify(error), /couldn't read Codex's settings.*t3-code/);
+      assert.equal(turns.length, 4);
+      yield* thread.turn("Go.", { runtimePolicy: FULL });
+      codex.readable = true;
+      yield* thread.turn("Go.", { runtimePolicy: SUPERVISED });
+      assert.equal(turns.length, 6);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

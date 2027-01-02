@@ -21,6 +21,7 @@ import {
   codexAsksIn,
   codexAsksOver,
   codexForeignServers,
+  codexOwnAsks,
   codexReadsAsks,
   codexUnreachedServers,
 } from "./codexAsks.ts";
@@ -28,6 +29,8 @@ import {
 /** Not -32600: see REFUSAL_CODE in codexMcpProfile.ts. */
 const REFUSAL_CODE = -32001;
 const NONE: ReadonlySet<string> = new Set();
+/** In the entry of a T3 server, only an ask has this key. */
+const ASK_KEY = "default_tools_approval_mode";
 /** Codex answers once the thread's servers are up, so a slow one may take a while. */
 const TURN_LIST_TIMEOUT = "90 seconds";
 /** Two of these fit in the adapter's deadline for a thread start, which ends the app-server. */
@@ -85,6 +88,8 @@ export const make = (
   const modes = new Map<string, boolean>();
   /** The asks each Codex thread was loaded with; `undefined`: none. */
   const loads = new Map<string, CodexAsks | undefined>();
+  /** The threads loaded while Codex's config let T3's own writing tools run unasked, or unread. */
+  const looseLoads = new Set<string>();
   /**
    * The plugins' servers each T3 thread has shown. config/read does not list them, and a key for a
    * plugin the thread does not have could switch that plugin on, so each thread has its own.
@@ -99,6 +104,30 @@ export const make = (
           ...CODEX_T3_SERVERS,
           ...(mcpSession.tools?.servers ?? []).map(({ name }) => name),
         ]);
+
+  /** Every ask a load of these servers needs, those in the entries T3 defines included. */
+  const needed = (
+    config: unknown,
+    mcpSession: McpProviderSessionConfig | undefined,
+    live: ReadonlyArray<CodexLiveServer> | undefined,
+  ): CodexAsks => {
+    const own = defined(mcpSession);
+    return { ...codexAsks(config, own, live), ...codexOwnAsks(config, own) };
+  };
+
+  const note = (
+    threadId: string,
+    config: unknown,
+    hasT3Servers: boolean,
+    sent: CodexAsks | undefined,
+  ) => {
+    loads.set(threadId, sent);
+    const loose =
+      config === undefined ||
+      (sent === undefined && Object.keys(codexOwnAsks(config, CODEX_T3_SERVERS)).length > 0);
+    if (hasT3Servers && loose) looseLoads.add(threadId);
+    else looseLoads.delete(threadId);
+  };
 
   /** The thread's servers that have to ask, as Codex runs them now. */
   const foreignServers = Effect.fn("CodexSupervisedMcp.foreignServers")(function* (
@@ -170,12 +199,21 @@ export const make = (
       asksOf(appThreadId, threadId, undefined),
 
     /** Notes a fresh load; one of a thread already loaded changes nothing in Codex. */
-    loaded: (threadId: string, config: Parameters<typeof codexAsksIn>[0]) =>
-      void loads.set(threadId, codexAsksIn(config)),
+    loaded: (threadId: string, sent: Parameters<typeof codexAsksIn>[0], config: unknown) =>
+      note(
+        threadId,
+        config,
+        [...CODEX_T3_SERVERS].some((name) => Object.hasOwn(sent, `mcp_servers.${name}`)),
+        codexAsksIn(sent),
+      ),
 
     /** Notes a fork, which is a load of its own. */
-    forked: (threadId: string, config: unknown, asks: Asks) =>
-      void loads.set(threadId, asks && codexAsks(config, NONE, asks)),
+    forked: (
+      threadId: string,
+      config: unknown,
+      asks: Asks,
+      mcpSession: CodexTurnServers["mcpSession"],
+    ) => note(threadId, config, mcpSession !== undefined, asks && needed(config, mcpSession, asks)),
 
     /**
      * Notes a new thread, then looks for plugins' servers it did not know of. Codex cannot load a
@@ -190,16 +228,18 @@ export const make = (
         readonly thread: { readonly id: string };
       }) {
         const turn = { threadId: response.thread.id, turnInput, config: names.config, mcpSession };
-        if (!isSupervised(turn.turnInput.runtimePolicy) || !readsAsks) return;
-        const skip = defined(turn.mcpSession);
-        const sent = codexAsks(turn.config, skip, plugins.get(turn.turnInput.threadId));
-        loads.set(turn.threadId, sent);
+        const asking = isSupervised(turnInput.runtimePolicy) && readsAsks;
+        const sent = asking
+          ? needed(turn.config, mcpSession, plugins.get(turnInput.threadId))
+          : undefined;
+        note(turn.threadId, turn.config, mcpSession !== undefined, sent);
+        if (!asking) return;
         // A list that fails here fails the turn's own check, which says why.
         const foreign = yield* foreignServers(turn, START_LIST_TIMEOUT).pipe(
           Effect.orElseSucceed(() => []),
         );
         const brought = foreign.filter(({ pluginId }) => pluginId != null);
-        if (brought.length === 0 || codexAsksCover(sent, codexAsks(turn.config, skip, brought)))
+        if (brought.length === 0 || codexAsksCover(sent, needed(turn.config, mcpSession, brought)))
           return;
         yield* client
           .request("thread/unsubscribe", { threadId: turn.threadId })
@@ -217,33 +257,46 @@ export const make = (
     ) {
       const supervised = isSupervised(turn.turnInput.runtimePolicy);
       modes.set(turn.threadId, supervised);
-      if (!supervised && loads.get(turn.threadId) === undefined) return;
+      const sent = loads.get(turn.threadId);
+      if (!supervised && sent === undefined) return;
       const foreign = yield* foreignServers(turn, TURN_LIST_TIMEOUT);
-      if (foreign.length === 0) return;
       if (!supervised) {
+        const own = [...CODEX_T3_SERVERS].some((name) => {
+          const entry = sent?.[`mcp_servers.${name}`];
+          return typeof entry === "object" && entry !== null && ASK_KEY in entry;
+        });
         // Without the config a load would lose more than it mends; the thread keeps asking.
-        if (turn.config !== undefined) yield* reload(undefined);
+        if (turn.config !== undefined && (own || foreign.length > 0)) yield* reload(undefined);
         return;
       }
+      /** T3's own servers, when Codex's config lets their writing tools run unasked. */
+      const loose = Object.keys(
+        codexOwnAsks(turn.config, turn.mcpSession === undefined ? NONE : CODEX_T3_SERVERS),
+      ).map((key) => key.slice("mcp_servers.".length));
+      const unread = turn.config === undefined && turn.mcpSession !== undefined;
+      const open = unread || looseLoads.has(turn.threadId) ? [...CODEX_T3_SERVERS] : loose;
+      const names = [...foreign.map(({ name }) => name), ...open];
+      if (names.length === 0) return;
       const named = (servers: ReadonlyArray<string>) => `(${servers.join(", ")})`;
-      const all = named(foreign.map(({ name }) => name));
-      if (!readsAsks) {
-        return yield* refuse(
-          `Supervised asks before every tool, but this version of Codex can't do that for its MCP servers ${all}. Update Codex, switch them off, or choose another mode.`,
-        );
-      }
+      // Codex cannot read a project's entry without an address, but joins it with T3's own.
       if (turn.config === undefined) {
         return yield* refuse(
-          `Supervised asks before every tool, but T3 Code couldn't read Codex's settings for its MCP servers ${all}. Try again, or choose another mode.`,
+          `Supervised asks before every tool, but T3 Code couldn't read Codex's settings for its MCP servers ${named(names)}. Check Codex's config files and try again, or choose another mode.`,
+        );
+      }
+      if (!readsAsks) {
+        return yield* refuse(
+          `Supervised asks before every tool, but this version of Codex can't do that for its MCP servers ${named(names)}. Update Codex, switch them off, or choose another mode.`,
         );
       }
       const skip = defined(turn.mcpSession);
       const unasked = (servers: ReadonlyArray<CodexLiveServer>) => {
         const unreached = codexUnreachedServers(turn.config, skip, servers);
         if (unreached.length > 0) return unreached;
-        return codexAsksCover(loads.get(turn.threadId), codexAsks(turn.config, skip, servers))
+        return !looseLoads.has(turn.threadId) &&
+          codexAsksCover(loads.get(turn.threadId), needed(turn.config, turn.mcpSession, servers))
           ? []
-          : servers.map(({ name }) => name);
+          : names;
       };
       if (unasked(foreign).length === 0) return;
       yield* reload(foreign.filter(({ pluginId }) => pluginId != null));

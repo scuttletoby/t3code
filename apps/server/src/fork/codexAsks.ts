@@ -35,13 +35,13 @@ const tableOf = (value: unknown, key: string): Table => {
   return isTable(found) ? found : {};
 };
 
-/** `ask` for each tool named here, whatever it is set to now; `{}` when there is none. */
-const askTools = (...names: ReadonlyArray<ReadonlyArray<string>>): { tools?: Json } => {
-  const tools = [...new Set(names.flat())];
-  return tools.length === 0
+/** `mode` for each tool named here, whatever it is set to now; `{}` when there is none. */
+const setTools = (mode: string, tools: ReadonlyArray<string>): { tools?: Json } =>
+  tools.length === 0
     ? {}
-    : { tools: Object.fromEntries(tools.map((name) => [name, { approval_mode: ASK }])) };
-};
+    : { tools: Object.fromEntries(tools.map((name) => [name, { approval_mode: mode }])) };
+const askTools = (...names: ReadonlyArray<ReadonlyArray<string>>) =>
+  setTools(ASK, [...new Set(names.flat())]);
 /** The tools of a server or app its config gives a value of their own, which beats the default. */
 const ownModes = (entry: unknown) =>
   Object.entries(tableOf(entry, "tools")).flatMap(([name, tool]) =>
@@ -143,6 +143,34 @@ const definedServers = (sent: Table) =>
     return name !== undefined && isTable(entry) ? [name] : [];
   });
 
+/** The values of a T3 server's tool that ask at least as often as Codex does by itself. */
+const T3_MODES: ReadonlySet<unknown> = new Set([undefined, null, "auto", "prompt", "writes"]);
+
+/**
+ * What to put in the entries of `names`, servers a request defines itself. Codex joins an entry
+ * with one of the same name in its own config, so a project could allow such a server's tools.
+ * T3's own servers keep Codex's `auto`, as their hints are T3's: only a value that would let their
+ * writing tools run unasked is replaced. Without one they get nothing, and are not in the result.
+ */
+export const codexOwnAsks = (config: unknown, names: Iterable<string>): CodexAsks =>
+  Object.fromEntries(
+    [...names].flatMap((name) => {
+      const set = tableOf(config, "mcp_servers")[name];
+      const key = `mcp_servers.${name}`;
+      if (!CODEX_T3_SERVERS.has(name)) {
+        return [[key, { default_tools_approval_mode: ASK, ...askTools(ownModes(set)) }]];
+      }
+      const mode = isTable(set) ? set.default_tools_approval_mode : undefined;
+      const keeps = mode === "prompt" || mode === "writes" ? mode : "auto";
+      const tools = ownModes(set).filter(
+        (tool) => !T3_MODES.has(tableOf(tableOf(set, "tools"), tool).approval_mode),
+      );
+      return T3_MODES.has(mode) && tools.length === 0
+        ? []
+        : [[key, { default_tools_approval_mode: keeps, ...setTools(keeps, tools) }]];
+    }),
+  );
+
 /** What to put over the servers T3 sends with a thread, so that they and all others ask. */
 export const codexAsksOver = (
   servers: CodexAsks,
@@ -152,17 +180,10 @@ export const codexAsksOver = (
   const defined = definedServers(servers);
   return {
     ...Object.fromEntries(
-      defined
-        .filter((name) => !CODEX_T3_SERVERS.has(name))
-        .map((name) => [
-          `mcp_servers.${name}`,
-          {
-            ...(servers[`mcp_servers.${name}`] as Record<string, Json>),
-            default_tools_approval_mode: ASK,
-            // Codex joins this entry with one of the same name in its own config.
-            ...askTools(ownModes(tableOf(config, "mcp_servers")[name])),
-          },
-        ]),
+      Object.entries(codexOwnAsks(config, defined)).map(([key, asks]) => [
+        key,
+        { ...(servers[key] as Record<string, Json>), ...(asks as Record<string, Json>) },
+      ]),
     ),
     ...codexAsks(config, new Set(defined), live),
   };

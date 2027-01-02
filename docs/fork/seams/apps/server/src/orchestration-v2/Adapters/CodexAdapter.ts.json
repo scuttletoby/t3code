@@ -23,7 +23,8 @@
     "const supervisedMcp = CodexSupervisedMcp.make(client, input); // Fork: issue 3229",
     "supervisedMcp.version(parsedVersion); // Fork: issue 3229",
     "// Fork: issue 3229, an in-place resume keeps the asks the thread has",
-    "if (!loadedConfig.has(threadId)) supervisedMcp.loaded(threadId, params.config);",
+    "if (!loadedConfig.has(threadId))",
+    "supervisedMcp.loaded(threadId, params.config, mcpServerNames.config);",
     "asks: supervisedMcp.asks(turnInput.threadId, turnInput.runtimePolicy, threadId), // Fork: issue 3229",
     "// Fork: issue 3229, the thread's servers ask exactly when this turn is in Supervised",
     "const askTurn = { threadId, turnInput, config, mcpSession };",
@@ -54,6 +55,6 @@
     "const asks = supervisedMcp.asks(threadInput.targetThreadId, forkPolicy);",
     "asks, // Fork: issue 3229",
     "// Fork: issue 3229",
-    "supervisedMcp.forked(response.thread.id, mcpServerNames.config, asks);"
+    "supervisedMcp.forked(response.thread.id, mcpServerNames.config, asks, mcpSession);"
   ]
 }
