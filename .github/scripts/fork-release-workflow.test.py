@@ -205,9 +205,9 @@ for job_id in ["publish"]:
     job_steps = steps(jobs[job_id])
     token_steps = [s for s in job_steps if "github.token" in yaml.safe_dump(s) or "secrets." in yaml.safe_dump(s)]
     allowed = [s for s in token_steps
-               if re.fullmatch(r"bash \.github/scripts/fork-release\.sh (on-main|remove-drafts|draft|publish) .*", str(s.get("run", "")).strip())]
-    check(f"{job_id}: the token reaches only the on-main, remove-drafts, draft and publish steps",
-          len(token_steps) == len(allowed) == 4, ", ".join(str(s.get("name")) for s in token_steps))
+               if re.fullmatch(r"bash \.github/scripts/fork-release\.sh (on-main|remove-drafts|draft|publish|tidy) .*", str(s.get("run", "")).strip())]
+    check(f"{job_id}: the token reaches only the on-main, remove-drafts, draft, publish and tidy steps",
+          len(token_steps) == len(allowed) == 5, ", ".join(str(s.get("name")) for s in token_steps))
 
     def index(pred):
         return next((i for i, s in enumerate(job_steps) if pred(s)), -1)
@@ -218,6 +218,11 @@ for job_id in ["publish"]:
     publish = index(lambda s: "fork-release.sh publish" in str(s.get("run", "")))
     check(f"{job_id}: refuse/remove drafts, then create the draft, then publish it",
           -1 < remove < create < publish)
+    tidy = job_steps[index(lambda s: str(s.get("run", "")).strip() == 'bash .github/scripts/fork-release.sh tidy "$TIDY"')]
+    check(f"{job_id}: tidies the releases list last, only after a publish, never failing it, and removes nothing by default",
+          tidy is job_steps[-1] and tidy.get("if") == "steps.publish.outputs.published == 'true'"
+          and tidy.get("continue-on-error") is True and tidy.get("timeout-minutes", 99) <= 5
+          and (tidy.get("env") or {}).get("TIDY") == "${{ vars.FORK_RELEASE_TIDY || 'list' }}", str(tidy))
     on_main = index(lambda s: str(s.get("run", "")).strip()
                     == 'bash .github/scripts/fork-release.sh on-main "$REF"')
     check(f"{job_id}: checks the commit is on main before anything is written",
