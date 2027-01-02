@@ -8,6 +8,8 @@ import * as Schema from "effect/Schema";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
+export * from "./forkDeviceAgents.ts";
+
 /** WSL is a machine of its own. A kind says nothing about whether it is proven. */
 export const ProtectedHostKind = Schema.Literals([
   "windows-pc",
