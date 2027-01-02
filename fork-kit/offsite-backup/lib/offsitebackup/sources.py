@@ -557,6 +557,7 @@ def scan(config, archive):
         # A registered but unreachable scope never falls back to a cache.
         if not source.get("root"):
             counts["unverified"] += 1
+            archive.unread.add(scope)
             continue
         root = Path(source["root"]).expanduser()
         try:
@@ -590,6 +591,7 @@ def scan(config, archive):
                     counts["empty"] += 1
             else:
                 archive.provider_scopes.add(scope)
+                unverified = counts["unverified"]
                 found = 0
                 for sub in {
                     "claude": [""],
@@ -602,8 +604,11 @@ def scan(config, archive):
                         counts["unverified"] += 1
                 if not found:
                     counts["empty"] += 1
+                if not found or counts["unverified"] != unverified:
+                    archive.unread.add(scope)
         except ERRORS:
             counts["unverified"] += 1
+            archive.unread.add(scope)
 
     # A missing configuration entry is still a gap even for a source which never
     # returned a file. Its registration is independent of the source inventory.

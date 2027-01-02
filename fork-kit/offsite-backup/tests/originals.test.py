@@ -206,6 +206,16 @@ class Archive(unittest.TestCase):
             vault.publish(path, receipt)
             self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"GREEN")
 
+            # The PC was off between the retry receipt and the first monitor run after green.
+            vault.publish(path, dict(receipt, retry=1))
+            written = path.stat().st_mtime - 7200
+            os.utime(path, (written, written))
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
+            age(901)
+            self.assertIn(b"POPUP", windows("Monitor", notify=True).stdout)
+            vault.publish(path, receipt)
+            self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"GREEN")
+
             vault.publish(path, dict(receipt, retry=1))
             self.assertEqual(windows("Monitor", notify=True).stdout.strip(), b"PENDING")
             for _ in range(3):
@@ -918,6 +928,106 @@ class Archive(unittest.TestCase):
         self.assertEqual(self.capture()["promptGaps"], 2)
         with self.assertRaises(ValueError):
             accept()
+
+    def test_lost_sessions_are_accepted_by_name_until_they_come_back(self):
+        db = self.t3()
+        project = self.root / "claude/one/project"
+        history = sqlite3.connect(self.source("history") / "history.sqlite")
+        self.addCleanup(history.close)
+        history.execute("CREATE TABLE sessions(machine,source,account,session_id,is_subagent)")
+        bound, other, late, new = (ID.replace("1", n) for n in "2345")
+        history.execute("INSERT INTO sessions VALUES('local','claude','one',?,0)", (bound,))
+        history.commit()
+
+        def bind(native):
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads "
+                "SELECT ?,json_set(payload_json,'$.nativeThreadRef.nativeId',?) "
+                "FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id='p'",
+                (native, native),
+            )
+            db.commit()
+
+        def write(native):
+            path = project / f"{native}.jsonl"
+            path.write_bytes(LINE.replace(ID.encode(), native.encode()))
+            return path
+
+        def accept(*ids, reason="machine was wiped", **changed):
+            scope = dict(provider="claude", origin="local", owner="user", account="one")
+            entries = [dict(scope, id=i, reason=reason) | changed for i in ids]
+            return vault.run("accept-gaps", self.archive, {"sessions": entries})
+
+        def refused(*ids, **changed):
+            with self.assertRaises(ValueError):
+                accept(*ids, **changed)
+
+        def scan(missing, accepted, *, red, late=(0, 0)):
+            for result in (self.capture(), self.check()):
+                self.assertEqual(
+                    (result["missingNative"], result["acceptedMissingNative"]), (missing, accepted)
+                )
+                self.assertEqual((result["unverified"], result["acceptedUnverified"]), late)
+                self.assertEqual(vault.incomplete(result), red)
+            return result
+
+        bind(bound)
+        bind(other)
+        self.capture()
+        path = write(late)
+        self.assertEqual(self.check()["pending"], 1)
+        refused(late)  # It still exists.
+        path.unlink()
+        scan(2, 0, red=True, late=(1, 0))
+        # Archived, unknown, in another account, without a reason, or next to a bad entry.
+        for ids, changed in (
+            ([ID], {}),
+            ([new], {}),
+            ([bound], {"account": "two"}),
+            ([bound], {"reason": " "}),
+            ([bound, new], {}),
+        ):
+            refused(*ids, **changed)
+        with (
+            patch.object(vault.Inventory, "verify", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            accept(bound)
+        scan(2, 0, red=True, late=(1, 0))
+
+        for _ in range(2):
+            self.assertEqual(accept(bound, late)["acceptedLosses"], 2)
+            result = scan(2, 1, red=True, late=(1, 1))
+            self.assertEqual((result["missingHistory"], result["acceptedMissingHistory"]), (1, 1))
+        refused(bound, reason="another reason")
+        accept(other)
+        scan(2, 2, red=False, late=(1, 1))
+        self.assertEqual(vault.scheduled("after-drain", self.archive, self.cfg)[1], 0)
+        self.assertEqual(vault.scheduled("status", self.archive, self.cfg)[1], 0)
+
+        bind(new)
+        scan(3, 2, red=True, late=(1, 1))
+        # An absent or empty folder (a lost mount) proves nothing about its sessions.
+        moved = project.parent.rename(self.root / "offline")
+        self.check()
+        refused(new)
+        project.parent.mkdir()
+        self.assertTrue(self.check()["empty"])
+        refused(new)
+        project.parent.rmdir()
+        moved.rename(project.parent)
+        write(new)
+        scan(2, 2, red=False, late=(1, 1))
+
+        write(bound)
+        scan(1, 1, red=False, late=(1, 1))
+        # It came back, and check alone saw it. Losing it again needs a new decision.
+        path = write(late)
+        self.assertEqual(self.check()["acceptedUnverified"], 0)
+        path.unlink()
+        scan(1, 1, red=True, late=(1, 0))
+        accept(late, reason="deleted again before capture")
+        scan(1, 1, red=False, late=(1, 1))
 
     def test_drain_captures_marked_updates_before_pruning(self):
         db = self.t3()
