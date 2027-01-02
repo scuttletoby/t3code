@@ -93,4 +93,6 @@ table(
 act("undo");
 const left = same(before, world(...folders));
 expect("after undo everything is as before", left === "", left);
+// The next part on this Mac starts with its own files.
+bash(`chflags -R nouchg '${shared}'; rm -rf /Users/Shared/lab-life '${inHome}'`);
 end();

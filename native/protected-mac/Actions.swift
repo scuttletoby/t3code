@@ -163,10 +163,6 @@ private func apply(_ state: inout State, pressed: String?) throws -> Report {
   try FreeTime.makeJobs(state, pressed: pressed)
 
   let marked = above(state)
-  if state.closedAt != nil, !rootsClosed(state, free) {
-    state.closedAt = nil
-    state.cleanBackupDisks = []
-  }
   step("remember the folders above")
   for (path, _) in marked {
     guard let opened = Opened(path) else { throw Reason.cannotLook(file: path) }
@@ -175,7 +171,7 @@ private func apply(_ state: inout State, pressed: String?) throws -> Report {
     if !state.above.contains(mark) { state.above.append(mark) }
   }
   try state.save()
-  try closeFolders(state, free)
+  try closeFolders(&state, free)
   step("close the home folder and the folders above")
   for (path, rights) in marked {
     guard let opened = Opened(path) else { throw Reason.cannotLook(file: path) }
@@ -203,7 +199,13 @@ private func apply(_ state: inout State, pressed: String?) throws -> Report {
   return report
 }
 
-private func closeFolders(_ state: State, _ free: FreeAccount) throws {
+private func closeFolders(_ state: inout State, _ free: FreeAccount) throws {
+  // Asked and kept before the closing hides it: a backup made while it was open holds an open copy.
+  if state.closedAt != nil, !rootsClosed(state, free) {
+    state.closedAt = nil
+    state.cleanBackupDisks = []
+    try state.save()
+  }
   step("close the folders")
   // One change of the folder itself shuts the whole tree at once, whatever it holds.
   for folder in state.folders {
@@ -388,7 +390,7 @@ func repair(pressed: String?) throws -> Report {
       try refuseDrive(opened.drive, of: folder.path)
     }
     // First of all: what was moved in may still have a name outside. The rest takes seconds and looks here again.
-    if let free = state.free { try closeFolders(state, free) }
+    if let free = state.free { try closeFolders(&state, free) }
     return try apply(&state, pressed: pressed)
   }
 }

@@ -154,4 +154,6 @@ if (process.argv[2] === "backup") {
 }
 act("undo");
 expect("undo", !NodeFS.existsSync("/Library/Application Support/T3Code"));
+// The next part on this Mac starts without the disk.
+bash("hdiutil detach /Volumes/TMDisk -force; rm -f /tmp/tm.sparseimage; sudo tmutil disable");
 end();
