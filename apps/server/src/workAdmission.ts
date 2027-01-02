@@ -1,7 +1,7 @@
-// Gate in front of outbox claims and worktree preparation; an automatic update, the update barrier
-// or a machine drain (its own file, no time limit) closes it. The marker makes startup start held work once, after the update commits (`runs` and
-// `started`; a failed update restores the database). A marker holding the barrier makes the next
-// process boot behind it: nothing admitted starts until it lifts or expires.
+// Gate in front of outbox claims and worktree preparation; an update, the update barrier or a machine
+// drain (its own file, no time limit) closes it. The marker makes startup start held work once, after
+// the update commits or the undrain (`runs`, `started`; a failed update restores the database). One
+// that holds the barrier makes the next process boot behind it, until it lifts or expires.
 import type { CommandId, RunId, ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -11,6 +11,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Latch from "effect/Latch";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
@@ -31,6 +32,10 @@ export const HOLD_WORK_BOOT_MESSAGE =
   "Work is held (--hold-work): no agent turn, launch, scheduled task, wait, usage-limit resume, project pull, linked-environment follow-up or T3 Connect tunnel starts until this server restarts without the flag. Provider status checks still run. The server is not broken.";
 /** An older marker is left over from a hold that ended without clearing it, not this restart. */
 export const UPDATE_HOLD_MAX_AGE_MS = 2 * 60 * 60_000;
+
+/** How long an expired barrier whose lift failed (a marker that could not be written) waits before
+ * the next try. */
+export const EXPIRED_LIFT_RETRY_MS = 60_000;
 
 const BarrierRun = Schema.Struct({ threadId: Schema.String, runId: Schema.String });
 export type BarrierRun = typeof BarrierRun.Type;
@@ -73,7 +78,7 @@ const MachineDrain = Schema.Struct({
 });
 export type MachineDrain = typeof MachineDrain.Type;
 
-/** What a fresh marker tells startup recovery. */
+/** What a fresh marker, or a machine drain, tells startup recovery. */
 export interface HeldForUpdate {
   readonly heldAt: DateTime.Utc;
   readonly runs: ReadonlySet<string> | undefined;
@@ -311,7 +316,8 @@ export interface WorkAdmissionGate {
   /** Records that new work is held for an update, for the next startup. */
   readonly markHeldForUpdate: (hold: UpdateHold) => Effect.Effect<void, UpdateHoldMarkerError>;
   /** A fresh marker: work saved while it was held never reached a provider. A stale or invalid
-   * marker is removed and reads as none. */
+   * marker is removed and reads as none. On a drained machine the gate never opened, so all its
+   * waiting work is held, whatever the marker's age, minus the runs a startup already started. */
   readonly heldForUpdate: Effect.Effect<HeldForUpdate | undefined>;
   /** Saves which runs this startup kept, unless an earlier startup after the hold already did. */
   readonly recordHeldRuns: (
@@ -375,8 +381,8 @@ export interface WorkAdmissionGate {
   >;
   /**
    * Ends the drain (`onlyTrigger: "sleep"`: only a sleep's, as a wake does). The file goes first;
-   * the gate opens unless an update hold or the barrier still holds it, and work an update held
-   * starts. A file that cannot be removed fails and leaves the machine drained.
+   * the gate opens unless an update hold or the barrier still holds it, and work held through a
+   * restart starts. A file that cannot be written or removed fails and leaves the machine drained.
    */
   readonly endDrain: (input?: {
     readonly onlyTrigger?: MachineDrain["trigger"] | undefined;
@@ -436,6 +442,10 @@ const barrierLeftMs = (barrier: UpdateBarrier, nowMs: number) => {
   return ageMs < 0 ? 0 : UPDATE_HOLD_MAX_AGE_MS - ageMs;
 };
 
+/** Recovery kept no run that still has to start, so a drain has nothing to keep back. */
+const keepsNoRuns = (hold: UpdateHold | undefined) =>
+  hold === undefined || hold.runs?.every((runId) => hold.started?.includes(runId)) === true;
+
 const withoutBarrier = (hold: UpdateHold): UpdateHold => {
   const { barrier: _barrier, ...rest } = hold;
   return rest;
@@ -480,9 +490,11 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
     barrier: bootBarrier,
     drain: bootDrain,
   });
-  // Hold, release and the barrier change the state, the latch and the marker together.
+  // Hold, release, the barrier and the drain change the state, the latch and their file together:
+  // a caller that goes away stops one only while it still waits for its turn.
   const transitions = yield* Semaphore.make(1);
-  const serially = transitions.withPermits(1);
+  const serially = <A, E, R>(change: Effect.Effect<A, E, R>) =>
+    transitions.withPermits(1)(Effect.uninterruptible(change));
   const registered = yield* Ref.make(new Set<WorkAdmissionConsumer>());
   // The fresh marker as this process last read or wrote it.
   const freshMarker = yield* Ref.make<UpdateHold | undefined>(undefined);
@@ -514,17 +526,28 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
   const runHeldWorkStarter = Ref.get(heldWorkStarter).pipe(
     Effect.flatMap((start) => start ?? Effect.void),
   );
+  /** `serially`, then the held starts when `change` says so. They are part of the change: once it is
+   * made nothing asks for them again, so a caller that goes away cannot stop them either. */
+  const seriallyThenStart = <A extends { readonly startNow: boolean }, E>(
+    change: Effect.Effect<A, E>,
+  ) =>
+    Effect.uninterruptibleMask((restore) =>
+      restore(transitions.take(1)).pipe(
+        Effect.andThen(Effect.ensuring(change, transitions.release(1))),
+        Effect.tap(({ startNow }) => (startNow ? runHeldWorkStarter : Effect.void)),
+      ),
+    );
   /** Drops the barrier (only `only` when given). A marker whose held runs have not all started
    * keeps them without the barrier, so a crash before they start leaves a plain update hold. */
   const liftWhere = Effect.fn("workAdmission.liftBarrier")(function* (
     only?: (barrier: UpdateBarrier) => boolean,
   ) {
-    const lifted = yield* serially(
+    const lifted = yield* seriallyThenStart(
       Effect.gen(function* () {
         const current = yield* Ref.get(state);
         const barrier = current.barrier;
         if (barrier === undefined || (only !== undefined && !only(barrier))) {
-          return { lifted: false } as const;
+          return { lifted: false, startNow: false } as const;
         }
         const fresh = yield* Ref.get(freshMarker);
         const started = new Set(fresh?.started ?? []);
@@ -546,21 +569,24 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
         const drained = current.drain !== undefined;
         if (!current.held && !drained) yield* open.open;
         // A drain keeps the held work back: its end starts it.
+        const keptBack = drained && !keepsNoRuns(fresh);
         const startNow = yield* Ref.modify(heldStart, (asked): [boolean, HeldStart] =>
-          asked === "deferred" && !drained ? [true, "done"] : [false, asked],
+          asked === "deferred" && !keptBack ? [true, "done"] : [false, asked],
         );
         return { lifted: true, barrier, heldRuns, startNow } as const;
       }),
     );
-    if (!lifted.lifted) return lifted;
-    if (lifted.startNow) yield* runHeldWorkStarter;
+    if (!lifted.lifted) return { lifted: false } as const;
     return { lifted: true, barrier: lifted.barrier, heldRuns: lifted.heldRuns } as const;
   });
-  /** Startup's ask to start held work: now, or by whatever lifts the barrier or ends the drain. */
-  const startOrDefer = serially(
+  /** Startup's ask to start held work: now, or by whatever lifts the barrier or ends the drain. With
+   * nothing held it is done at once, so a drained machine can still be updated. */
+  const startOrDefer = seriallyThenStart(
     Effect.gen(function* () {
       const current = yield* Ref.get(state);
-      const waits = current.barrier !== undefined || current.drain !== undefined;
+      const waits =
+        current.barrier !== undefined ||
+        (current.drain !== undefined && !keepsNoRuns(yield* Ref.get(freshMarker)));
       yield* Ref.set(heldStart, waits ? "deferred" : "done");
       if (waits) {
         yield* Effect.logInfo(
@@ -569,14 +595,22 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
             : "Held work waits for the machine to be undrained.",
         );
       }
-      return !waits;
+      return { startNow: !waits };
     }),
-  ).pipe(Effect.flatMap((startNow) => (startNow ? runHeldWorkStarter : Effect.void)));
+  );
   const expireBarrier = Effect.fn("workAdmission.expireBarrier")(
     function* (barrier: UpdateBarrier) {
       const leftMs = barrierLeftMs(barrier, DateTime.toEpochMillis(yield* DateTime.now));
       yield* Effect.sleep(Duration.millis(Math.max(0, leftMs)));
-      const lifted = yield* liftWhere((current) => current.raisedAt === barrier.raisedAt);
+      const lifted = yield* liftWhere((current) => current.raisedAt === barrier.raisedAt).pipe(
+        Effect.tapError((error) =>
+          Effect.logError("The expired update barrier could not be lifted yet; T3 tries again.", {
+            reason: error.reason,
+          }),
+        ),
+        // oxlint-disable-next-line t3code/no-unbounded-retry -- giving up would hold new work for good; ends when the marker can be written or someone else lifts
+        Effect.retry(Schedule.spaced(Duration.millis(EXPIRED_LIFT_RETRY_MS))),
+      );
       if (lifted.lifted) {
         yield* Effect.logWarning("Nobody lifted the update barrier in time: it lifted itself.", {
           by: barrier.by,
@@ -674,6 +708,21 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
     heldForUpdate: Effect.gen(function* () {
       const hold = yield* marker.read;
       yield* Ref.set(freshMarker, undefined);
+      const { barrier, drain } = yield* Ref.get(state);
+      // An undrain before startup asked for its held work does not change what this boot found.
+      const bootedDrained = bootDrain !== undefined && (yield* Ref.get(heldStart)) === "not-asked";
+      if (drain !== undefined || bootedDrained) {
+        const now = yield* DateTime.now;
+        const started = hold === undefined || hold === "invalid" ? [] : (hold.started ?? []);
+        yield* Ref.set(freshMarker, {
+          heldAt: DateTime.formatIso(now),
+          targetVersion:
+            hold === undefined || hold === "invalid" ? "machine drain" : hold.targetVersion,
+          started,
+          ...(barrier === undefined ? {} : { barrier }),
+        });
+        return { heldAt: now, runs: undefined, started: new Set(started) };
+      }
       if (hold === undefined) return undefined;
       const since =
         hold === "invalid"
@@ -719,6 +768,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
               }),
           }),
           Effect.andThen(startOrDefer),
+          Effect.asVoid,
         ),
     setPreparationResumer: (resume) => Ref.set(resumer, resume),
     resumePreparation: (preparation) =>
@@ -837,7 +887,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
     endDrain: Effect.fn("workAdmission.endDrain")(function* (input?: {
       readonly onlyTrigger?: MachineDrain["trigger"] | undefined;
     }) {
-      const ended = yield* serially(
+      const ended = yield* seriallyThenStart(
         Effect.gen(function* () {
           const current = yield* Ref.get(state);
           const drain = current.drain;
@@ -846,6 +896,12 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
             (input?.onlyTrigger !== undefined && drain.trigger !== input.onlyTrigger)
           ) {
             return { ended: false, drain, startNow: false } as const;
+          }
+          // From here the marker alone keeps the held runs: a stop before they all started leaves a
+          // plain update hold, as young as this undrain.
+          const heldAt = DateTime.formatIso(yield* DateTime.now);
+          if ((yield* Ref.get(freshMarker)) !== undefined) {
+            yield* rewriteMarker((hold) => ({ ...hold, heldAt }));
           }
           yield* drainStore.clear;
           yield* Ref.update(state, (next) => ({ ...next, drain: undefined }));
@@ -856,7 +912,6 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
           return { ended: true, drain, startNow } as const;
         }),
       );
-      if (ended.startNow) yield* runHeldWorkStarter;
       return ended.ended
         ? { ended: true, drain: ended.drain }
         : { ended: false, drain: ended.drain };

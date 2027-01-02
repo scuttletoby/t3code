@@ -3,6 +3,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   CommandId,
   EventId,
   MessageId,
@@ -254,7 +255,11 @@ const askingRun = Effect.fn("test.askingRun")(function* (
           nativeRequestRef: null,
           kind,
           status: "pending",
-          responseCapability: { type: "live", providerSessionId: sessionId },
+          responseCapability: {
+            type: "live",
+            providerSessionId: sessionId,
+            supportsFeedback: true,
+          },
           createdAt: now,
           resolvedAt: null,
         },
@@ -361,6 +366,29 @@ describe("a restart behind the update barrier", () => {
     }).pipe(Effect.provide(layerServer)),
   );
 
+  it.effect("an approval declined while the barrier is up: the run is told no, and why", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const runId = yield* askingRun("command");
+      const { store, gate } = yield* raised;
+      yield* orchestrator.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("command:answer"),
+        threadId,
+        requestId,
+        decision: "decline",
+        feedback: "Publish on Monday",
+      });
+      yield* restart(store, gate);
+      assert.isTrue(yield* runContinuation(runId));
+      const texts = yield* continuationsOf(runId);
+      assert.lengthOf(texts, 1);
+      assert.include(texts[0], "The user declined the approval");
+      assert.include(texts[0], "npm publish\n\nThe user said:\nPublish on Monday");
+      assert.notInclude(texts[0], "make it again only if it did not");
+    }).pipe(Effect.provide(layerServer)),
+  );
+
   it.effect("the same approval at a restart without the barrier ends the turn, as before", () =>
     Effect.gen(function* () {
       const runId = yield* askingRun("command");
@@ -411,6 +439,34 @@ describe("a restart behind the update barrier", () => {
       const texts = yield* continuationsOf(runId);
       assert.lengthOf(texts, 1);
       assert.include(texts[0], "Which color?\nBlue");
+    }).pipe(Effect.provide(layerServer)),
+  );
+
+  it.effect("an answer that is only an attachment goes on with the run too", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const runId = yield* askingRun("user_input");
+      const { store, gate } = yield* raised;
+      const image = {
+        type: "image",
+        id: ChatAttachmentId.make("swatch"),
+        name: "swatch.png",
+        mimeType: "image/png",
+        sizeBytes: 1,
+      } as const;
+      yield* orchestrator.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("command:answer"),
+        threadId,
+        requestId,
+        answers: { color: "" },
+        attachmentsByQuestionId: { color: [image] },
+      });
+      yield* restart(store, gate);
+      assert.isTrue(yield* runContinuation(runId));
+      const { messages } = yield* orchestrator.getThreadProjection(threadId);
+      assert.include(messages.at(-1)?.text, "Which color?");
+      assert.deepEqual(messages.at(-1)?.attachments, [image]);
     }).pipe(Effect.provide(layerServer)),
   );
 
