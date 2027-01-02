@@ -357,6 +357,24 @@ signal.pause()
         self.assertEqual([(r['release'], r['at']) for r in self.rows('verified')], [
             (f'mod-a/{v}', t(4, 7)) for v in ('v1.1+i1', 'v1.2+i1', 'v1.3+i2')])
 
+    def test_a_release_published_while_the_list_is_read_repeats_one_and_stops_nothing(self):
+        self.history()
+        others = [release(f'other-{n}', t(4, 6)) for n in range(98)]
+        pages = ([release('v1.2', t(4, 5)), *others, release('v1.1', t(3, 5))],
+                 [release('v1.1', t(3, 5)), release('v1.0', t(2, 5))])
+        self.serve(releases=pages[0])
+        with open(self.routes) as f:
+            routes = json.load(f)
+        routes[RELEASES.replace('&page=1', '&page=2')] = {'status': 200, 'body': pages[1]}
+        with open(self.routes, 'w') as f:
+            json.dump(routes, f)
+        code, doc = self.run_main()
+        self.assertEqual((code, doc and doc['releases']), (0, 3), self.err)
+        self.config['ciDemand']['export']['releaseTags'] = '^(?:v|other-)([0-9.]+)$'
+        self.serve(releases=[release('v1.1', t(3, 5)), release('other-1.1', t(3, 6))])
+        self.assertEqual(self.run_main()[0], 2)
+        self.assertIn('release id 1.1 of two tags', self.err)
+
     def modules(self):
         """Two modules released from one repository, a module's tags at times on one commit: a/1.0 and b/1.0 (the
         edge), a/1.1 (#2), b/1.1 (#3), a/1.2 (#4), a/1.3+i1 and b/1.3 on one commit (#5), a/1.3+i2 (#6, a rebuild of

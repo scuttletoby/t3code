@@ -88,7 +88,7 @@ def releases(api, repo, tags, module=None):
             m = tags.search(tag) if isinstance(tag, str) else None
             if m and at and not r.get('draft') and (module is None or module.search(tag)):
                 rid = m.group(1) if tags.groups else tag
-                if rid in out:
+                if rid in out and out[rid][1] != tag:   # the same tag again: a release published between two pages
                     raise ValueError(f'release id {shown(rid)} of two tags: fix ciDemand.export.releaseTags')
                 out[rid] = (at, tag, rid)
         api.check()
