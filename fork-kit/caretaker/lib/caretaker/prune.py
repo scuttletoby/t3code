@@ -22,7 +22,9 @@ import urllib.parse
 from contextlib import ExitStack
 from time import monotonic
 
-from .gh import GhError
+import filler_work
+
+from .gh import BudgetLow, GhError
 
 ACTIVE_RUNS = ('in_progress', 'queued', 'waiting', 'requested', 'pending')
 CACHE_V = 'v5 '          # bump when a projection below changes: a 304 must never return an old shape
@@ -539,11 +541,11 @@ def read_tag_pins(gh, cg, sources, blob_dir, pins, work, agents, names, seen=Non
     """Pinned text, live agent work and the pinned files at each open PR head that changes a pinned path, as one
     index. seen: the blob shas whose text is in pins already. Compare immutable commits so a push cannot pair one
     head's paths with another head's files."""
-    if agents is None:
-        raise GhError('live agents or slot-filler work unknown')
     gaps = getattr(work, 'gaps', None)
     if gaps is None or gaps:
         raise GhError('slot-filler work or live agents read only in part: ' + '; '.join((gaps or ['unknown'])[:3]))
+    if agents is None:
+        raise GhError('live agents or slot-filler work unknown')
     names, seen = list(names), set() if seen is None else seen
     texts = []
     for s in sources:
@@ -873,11 +875,10 @@ def agent_text(work):
         return None
     parts = list(work.live_titles)
     for _where, _p, it in work.items:
-        parts += [str(it.get('title') or ''), str(it.get('prompt') or ''), work._brief(it.get('brief'))]
+        parts += [str(it.get('title') or ''), work.instructions(it)]
     for it in work.started:
-        if not it.get('taskId') or it.get('taskId') in work.live:    # no task id: T3 cannot say it ended
-            parts += [str(it.get('title') or ''), str(it.get('prompt') or ''), work._brief(it.get('brief'))]
-    return '\n'.join(parts)
+        parts += [str(it.get('title') or ''), work.instructions(it, started=True)]
+    return None if work.gaps else '\n'.join(parts)
 
 
 def _word(c):
@@ -1289,7 +1290,8 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
     trees, terrs, st['worktrees'] = worktree_branches(p['worktrees'], st['worktrees'], run_cmd, machines, since,
                                                       latest)  # newest report allowed: the clock when it is read
     # T3 does not say which branch a child on a linked machine works on: only that machine's worktrees can
-    unseen = set(getattr(work, 'live_envs', None) or ()) - {e for s in p['worktrees'] for e in s['environments']}
+    covered = {e for s in p['worktrees'] for e in s['environments']}
+    unseen = set(getattr(work, 'live_envs', None) or ()) - covered
     if unseen and trees is not None:
         trees = None
         terrs.append(f'a live agent runs on linked machine {", ".join(sorted(unseen))} and no worktree source lists '
@@ -1323,6 +1325,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
             tag_error = f'tag use: {e}'
         remaining -= monotonic() - started
     out, tag_shas, read_all = {}, set(), only is None
+    pause = None
     for r in cfg['repos']:
         if not r.get('prune') or (only and r['name'] != only):
             if r['name'] in st['plans'] and not r.get('prune'):
@@ -1331,6 +1334,10 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
         rp, repo, name = r['prune'], r['repo'], r['name']
         s = out[name] = {'mode': 'write' if write else 'dry-run', 'errors': list(terrs) + pnotes, 'planned': [],
                          'deleted': [], 'skipped': [], 'kept': {}}
+        if pause:
+            s['errors'].append(pause)
+            read_all = False
+            continue
         if perr:
             s['errors'].append(perr)
         for k in ('gone', 'failed'):
@@ -1407,15 +1414,26 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
         except (OSError, subprocess.TimeoutExpired) as e:
             s['errors'].append(f'archive: {e}; nothing deleted')
             continue
-        if any(c[0] == 'heads' for c in ready):     # the archive can take minutes: look at the worktrees again
+        # Archiving can take minutes. A fresh read may reveal new children or gaps even without a launch.
+        try:
+            fresh = work.refresh()
+            agents = agent_text(fresh)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            s['errors'].append(f'work after archive: {e}; nothing deleted')
+            continue
+        if any(c[0] == 'heads' for c in ready):
             again, _e, _c = worktree_branches(p['worktrees'], dict(st['worktrees']), run_cmd, machines, since,
                                               latest)  # a report may have landed during the pass
-            for c in [c for c in ready if c[0] == 'heads' and (again is None or c[1] in again)]:
+            for c in [c for c in ready if c[0] == 'heads']:
+                if again is None or c[1] in again:
+                    why = 'checked out (or worktrees unknown) after the plan'
+                elif agents is None or fresh.live_envs - covered or names_in(agents, c[1]):
+                    why = 'live agent or slot filler work changed or unknown after the plan'
+                else:
+                    continue
                 ready.remove(c)
-                s['skipped'].append({'ref': f'heads/{c[1]}',
-                                     'why': 'checked out (or worktrees unknown) after the plan'})
+                s['skipped'].append({'ref': f'heads/{c[1]}', 'why': why})
         tags_ready = [c for c in ready if c[0] == 'tags']
-        tag_work = None     # the work read after the archive: a start after it stops a tag delete
         if tags_ready:      # ... and the pins (a deploy or a rollback may have put an old build live meanwhile)
             try:
                 blobs2 = set()
@@ -1424,12 +1442,11 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                 why2 = unread2.get('*') or unread2.get(repo.lower())
                 if not why2:
                     cg.prs.clear()
-                    fresh = work.refresh()
-                    again = read_tag_pins(gh, cg, p['pins'], blob_dir, again, fresh, agent_text(fresh),
+                    again = read_tag_pins(gh, cg, p['pins'], blob_dir, again, fresh, agents,
                                           (c[1] for c in tags_ready), blobs2)
-                    tag_work = fresh
             except (GhError, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as e:
-                tag_error = why2 = f'tag use: {e}'
+                why2 = f'tag use: {e}'
+                s['errors'].append(why2)
             for c in tags_ready:
                 try:
                     w = why2 or pin_why(again, gh, repo, c[1], c[2], seen['tags'][c[1]][1], st['peeled'],
@@ -1446,7 +1463,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                 files = {}
                 rel.append((releases(cg, repo, files), files))
             return rel[0]
-        for kind, n, sha, why in ready:
+        for index, (kind, n, sha, why) in enumerate(ready):
             ref = f'{kind}/{n}'
             if (kind, sha) not in arch:      # counts like a refused delete: held after FAIL_LIMIT, the backlog goes on
                 _count_fail(held, ref, sha)
@@ -1466,10 +1483,17 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
             fam = tag_family(rp, n)[1] if kind == 'tags' else None
             try:
                 res = _delete(gh, repo, kind, n, sha, before_write, seen.get('prRepos') or [], released_now,
-                              work=tag_work if kind == 'tags' else work, filler=cfg.get('filler'),
+                              work=fresh, plan_work=work if kind == 'heads' else None, filler=cfg.get('filler'),
                               with_release=bool(fam and fam['releases'] == 'delete'),
                               planned=((seen.get('releaseIds') or {}).get(n) or [],
                                        (seen.get('files') or {}).get(n) or []))
+            except BudgetLow as e:
+                # No refusal. If a Release already went, keep the journal and the in-progress
+                # marker so the next pass reconciles the tag just like an interrupted delete.
+                pause = str(e)
+                s['errors'].append(pause)
+                s['skipped'] += [{'ref': f'{k}/{n}', 'why': pause} for k, n, _, _ in ready[index:]]
+                break
             except GhError as e:
                 res = f'GitHub: {e}'
             if res != 'done':
@@ -1517,7 +1541,7 @@ def _release_record(gh, repo, rid):
 
 
 def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=None, with_release=False,
-            planned=([], []), work=None, filler=None):
+            planned=([], []), work=None, filler=None, plan_work=None):
     """Read again, then log, then delete: 'done' or why not. with_release: the tag's GitHub Releases go first
     (each one's text and file list go to the log line); planned: (Release ids, file sha256s) the plan judged,
     so a Release made or changed since then (its files never checked against the pins) stops it."""
@@ -1564,15 +1588,29 @@ def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=N
             try:
                 lock = stack.enter_context(open(os.path.join(filler['stateDir'], 'filler.lock'), 'a'))
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                inflight = os.path.join(filler['stateDir'], 'inflight', '*.json')
-                if work.starts != work.start_stamp() or glob.glob(inflight):
-                    return 'slot filler started work or has a launch in flight since the plan'
             except OSError:
-                return 'slot filler busy or starts unreadable'
+                return 'slot filler busy or work unreadable'
+
+        def changed():
+            try:
+                if filler and (not work.unchanged(plan_work) or filler_work.launch_pending(filler['stateDir'])):
+                    return 'slot filler work changed or has a launch in flight since the plan'
+            except OSError:
+                return 'slot filler work unreadable'
+            return None
+
+        if why := changed():
+            return why
+        gh.check_budget(len(rels) + 1)  # leave enough for the tag before taking its Releases
         before_write(gone)  # the log line comes first: no delete is ever missing from prune.jsonl
-        for rid in rels:  # a pass that stops between the two: next pass sees a tag with no Release, same plan
-            gh.rest('DELETE', f'repos/{repo}/releases/{rid}')
-        gh.rest('DELETE', f'repos/{repo}/git/refs/{kind}/{q(name)}')
+        paths = [f'repos/{repo}/releases/{rid}' for rid in rels]
+        paths.append(f'repos/{repo}/git/refs/{kind}/{q(name)}')
+        for path in paths:
+            # Journal sync and each network call can outlast an external edit. Leave 'deleting'
+            # intact on a pause so the next pass reconciles any partial progress without a refusal.
+            if why := changed():
+                return why
+            gh.rest('DELETE', path)
     return 'done'
 
 

@@ -10,7 +10,9 @@ and one area's work is one unit: one pull request for its issues, one lens run f
 areas](#focus-and-areas)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
 Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or [install](#install) it: the
-installed copy has the matching [`common/`](../common/) beside it.
+installed copy has the matching [`common/`](../common/) beside it. In a copy made by hand, install
+`common/filler_work.py` before updating the executable. It shares the make-room and template readers and owner
+instructions with the caretaker. A rendered brief that differs from its expansion must be corrected before launch.
 Run its tests with `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
 ## How it starts a task
@@ -208,6 +210,11 @@ started record for that id against T3: if T3 reports every prior task as `failed
 the queued item starts again under a new run id (`<id>.r<n>`, with `retryOf: <id>`), keeping the old record(s) and
 removing the queue file once started; otherwise (live, completed, unknown, or unreadable) it is refused, logged once,
 and told to its parent.
+
+For inline launches the filler saves the sent instructions from the launch marker in a private
+`<queueDir>/inline/<id>.txt` file before retiring the marker. The start records its SHA-256 digest.
+Retries use the original sent text even if the brief or machine settings change. Keep the private files
+with their starts when moving a queue. Repeating jobs discard old copies with their old start records.
 
 If a queued task fails, the filler asks the child's machine whether a turn ever began. Normally only a confirmed failure
 before the first turn puts the original item back automatically. The failed account on that machine waits 15 minutes
@@ -1461,6 +1468,12 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   same id, and T3 looks it up before any refusal: it answers with the task it already started (even if the parent
   is idle or the slots are full by now), or starts it now. So a start is never lost and never doubled. Only `request_rejected` (T3 refused that id for good) gets a new id;
   its backoff count stays.
+- **Recovery inputs:** A start saves its exact target with the request. An unreadable or broken marker
+  remains in place for repair. If a cancelled item's machine disappears, a lookup can still use the
+  saved target. Without that target the marker stays. Offline time still extends the claim.
+- **Give-back interrupted:** The filler records the new task ID in `room.json` before updating the
+  starts for the old ID. Both IDs count as active until all matching files are updated. The next
+  run uses that receipt to finish the updates without asking for another continuation.
 - **An item cancelled or deleted while its start has no answer:** T3 may have made its task, so the marker stays and
   the request is only looked up (`lookupOnly`), never started. A task found is recorded in `started/` as any other. The
   marker is dropped when T3 clearly answers that the request has no task, 15 minutes or more after the last real start

@@ -51,6 +51,21 @@ def expand(p):
     return os.path.expanduser(p) if isinstance(p, str) else p
 
 
+def filler_config(command):
+    """Follow the same --config, environment and default paths as slot-filler add."""
+    path = os.environ.get('SLOT_FILLER_CONFIG')
+    for i, arg in enumerate(command):
+        if arg == '--config':
+            if i + 1 == len(command):
+                raise ConfigError('missing filler --config path')
+            path = command[i + 1]
+        elif arg.startswith('--config='):
+            path = arg.partition('=')[2]
+    if path == '':
+        raise ConfigError('empty filler config path')
+    return expand(os.path.expandvars(path or '~/.config/slot-filler/config.json'))
+
+
 def load_config(path):
     try:
         with open(path) as f:
@@ -153,9 +168,20 @@ def load_config(path):
     cfg.setdefault('docs', [])
     f = cfg.get('filler') or {}
     if f:
-        if not isinstance(f.get('command'), list) or not f.get('queueDir') or not f.get('stateDir'):
+        if not (
+            isinstance(f.get('command'), list)
+            and all(isinstance(c, str) for c in f['command'])
+            and f.get('queueDir')
+            and f.get('stateDir')
+        ):
             raise ConfigError('"filler" needs command (a list), queueDir and stateDir')
+        f['configSource'] = filler_config(f['command'])
         f['queueDir'], f['stateDir'] = expand(f['queueDir']), expand(f['stateDir'])
+        for key in ('backlogDir', 'briefTemplates'):
+            if key in f:
+                if not isinstance(f[key], str) or not f[key].strip():
+                    raise ConfigError(f'"filler.{key}" must be a non-empty path')
+                f[key] = expand(os.path.expandvars(f[key]))
     cfg['filler'] = f
     try:
         prune.check_config(cfg, repos)
@@ -346,7 +372,7 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
         rs['leave'] = {k: v for k, v in rs['leave'].items() if now - v < 60 * 86400}
         summary['repos'][name] = {}
         ctx = {'cfg': r, 'repo': repo, 'queued': rs['queued'], 'docQueued': rs['docQueued'], 'owned': {},
-               'leave': rs['leave']}
+               'leave': rs['leave'], 'work': work}
         ctxs[name] = ctx
         actions = []
         if r.get('onRelease'):
@@ -743,7 +769,16 @@ def main(argv=None):
                 print(f'caretaker: T3 client: {e}', file=sys.stderr)
         f = cfg['filler']
         parents = cfg.get('parents') or []
-        work = Work(f.get('queueDir'), f.get('defaultRepo'), parents, t3).load()
+        work = Work(
+            f.get('queueDir'),
+            f.get('defaultRepo'),
+            parents,
+            t3,
+            f.get('backlogDir'),
+            f.get('briefTemplates'),
+            f.get('stateDir'),
+            f.get('configSource'),
+        ).load()
         if a.command == 'prune':
             if not cfg.get('prune'):
                 print('caretaker: no "prune" in the config', file=sys.stderr)

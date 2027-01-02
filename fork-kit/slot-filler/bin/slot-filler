@@ -79,7 +79,7 @@ import argparse, collections, contextlib, datetime, errno, fcntl, hashlib, json,
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
 sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
-import hosted_jobs, load_gate, measurement, pc_in_use, t3_api, t3_codex_usage, usage_reserve  # noqa: E402
+import filler_work, hosted_jobs, load_gate, measurement, pc_in_use, t3_api, t3_codex_usage, usage_reserve  # noqa: E402
 try:   # the owner's fast day: a daytime review start is refused (common/daytime_review.py, owner 12-19)
     import daytime_review  # noqa: E402
 except ImportError as _e:   # a missing module holds every review item (never starts one unchecked); writers run
@@ -121,9 +121,7 @@ TEMPLATE_TASK = 'Act as the {kind} sub-agent for this task. Your whole brief fol
 WINDOWS_NO_KIT = ('\n\nThis machine runs Windows: the commands `t3-capacity` and `heavy` do not exist here, whatever '
                   'the text above says.{tests}\n')
 WINDOWS_TESTS = ' Run only the tests you touched, one at a time, and leave whole-repo checks to CI.'
-TEMPLATE_NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
-TEMPLATE_VAR_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
-TEMPLATE_FIELD_RE = re.compile(r'(?<!\$)\{([A-Za-z_][A-Za-z0-9_]{0,63})\}')
+TEMPLATE_FIELD_RE = filler_work.TEMPLATE_FIELD_RE
 # A path in an inlined brief: absolute (two parts or more), or under the home folder (~/, $HOME/, ${HOME}/, one part
 # or more). When it is a file on this machine, the other machine cannot read it. A shell-quoted "$HOME"/x is read as
 # $HOME/x, and a path is also tried with each next word after a space (`$HOME/my notes.md`), up to PATH_SPACES words.
@@ -131,7 +129,7 @@ PATH_RE = re.compile(r'(?<![\w.~/:$}-])((?:~|\$HOME|\$\{HOME\})(?:/[\w.@+-]+)+|/
 QUOTED_HOME_RE = re.compile(r'(["\'])(\$HOME|\$\{HOME\})\1(?=/)')
 PATH_MORE_RE = re.compile(r' +[\w.@+-]+(?:/[\w.@+-]+)*')
 PATH_SPACES = 8
-MAX_INLINE = 100_000
+MAX_INLINE = filler_work.MAX_INLINE
 AGE_RE = re.compile(r'is \d+ min old')
 PCT_RE = re.compile(r'\b\d+(?:\.\d+)?%')
 COUNT_GRACE = datetime.timedelta(minutes=5)  # includes the normal two-minute cache window
@@ -180,9 +178,7 @@ def routine_kit_item(it):
             or (iid.startswith('care-') and re.match(r'(?:(?:red|conflict|idle|green|infra) #\d+: |tidy )', title)))
 
 
-def owner_key(it):
-    value = [it['repo'].lower(), it.get('backlog') or it.get('retryOf') or it['id'], it['ownerChoices']]
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+owner_key = filler_work.owner_key
 
 
 def trusted_comment(row):
@@ -297,7 +293,7 @@ BACKOFF_MAX_S = 15 * 60
 CLAIM_S = 15 * 60       # how long after its last ask an unanswered start whose item left the queue is kept
 MALFORMED_MARKER = 'malformed_marker'   # the `stopped` code of a marker whose request can never be looked up
 REFUSED_TELL_S = 60     # a refused file is told to its parent once it is this old (someone may still be writing it)
-ROOM_FILE = 'room.json'    # the hosts make-room keeps free, and the jobs it stopped there
+ROOM_FILE = filler_work.ROOM_FILE    # the hosts make-room keeps free, and the jobs it stopped there
 ROOM_BY = 'slot-filler make-room'    # the server's MACHINE_ROOM_BY (apps/server/src/fork/machineRoom.ts)
 ROOM_POLL_S = 10
 ROOM_CACHE_S = 150    # pc-agents hands a WSL distro's file cache back in its 2-minute check
@@ -428,7 +424,7 @@ def refusal_case(code, msg):
 # owner has no '.', so the first '.' parts owner from name, and the PR number and head close the id).
 FIX_RED_RE = re.compile(r'^fix-red-(?:([A-Za-z0-9-]+)\.([A-Za-z0-9_.-]+)-)?([0-9]+)-[0-9a-f]{7}$')
 # An item's own `repo`: owner/name as GitHub allows them (an owner is letters, digits and '-').
-ITEM_REPO_RE = re.compile(r'^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')
+ITEM_REPO_RE = filler_work.ITEM_REPO_RE
 FIX_RED_KEYS = re.compile(r'\{(pr|head|head7|repo|check|conclusion|waiting|runs)\}')
 FIX_RED_RUNS = 2       # fix-red runs on red heads of one PR before it is listed in status instead
 FIX_RED_BY = 'slot-filler'   # `cancelled.by` in a fix-red item the filler itself moved to the cancelled folder
@@ -850,6 +846,26 @@ def iso(dt):
 
 def iso_ts(ts):
     return iso(datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)) if isinstance(ts, (int, float)) else '?'
+
+
+def write_private(path, data):
+    """The launch marker and saved inline text contain private task instructions."""
+    folder = os.path.dirname(path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder, suffix=f'.json.tmp-{os.getpid()}')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+def write_marker(path, intent):
+    write_private(path, json.dumps(intent, sort_keys=True).encode())
 
 
 def write_json(path, data, *, exclusive=False):
@@ -1404,10 +1420,14 @@ def load_config(path):
     c['usageFallback'] = ufb
     rt = c.get('retire', {})
     days = rt.get('afterDays', RETIRE_AFTER_DAYS) if isinstance(rt, dict) else None
-    if not (isinstance(rt, dict) and set(rt) <= {'dir', 'afterDays', 'dirs'}
-            and (rt.get('dir') is None or (isinstance(rt['dir'], str) and rt['dir']))
-            and (days is None or (isinstance(days, (int, float)) and not isinstance(days, bool) and days >= 0))
-            and isinstance(rt.get('dirs', []), list) and all(isinstance(x, str) and x for x in rt.get('dirs', []))):
+    if not (
+        isinstance(rt, dict)
+        and set(rt) <= {'dir', 'afterDays', 'dirs'}
+        and (rt.get('dir') is None or (isinstance(rt['dir'], str) and rt['dir']))
+        and (days is None or (isinstance(days, (int, float)) and not isinstance(days, bool) and days >= 0))
+        and isinstance(rt.get('dirs', []), list)
+        and all(isinstance(x, str) and x.strip() for x in rt.get('dirs', []))
+    ):
         raise ConfigError(f'config {path}: "retire" must be {{"dir": "<folder>", "afterDays": <days, 0 or null: '
                           'never>, "dirs": ["<parked folder>", ...]}} (each optional)')
     c.setdefault('log', os.path.join(c['stateDir'], 'filler.log'))
@@ -2509,39 +2529,16 @@ class Filler:
         """(the rendered brief's path, None) or (None, why refused) for an item with `template` + `vars` (#870 S5).
         The text is written once to <queueDir>/briefs/<id>.<hash>.md: an edited template or var makes a new file, so
         a started record keeps the text its task got (the in-flight marker keeps the task text itself)."""
-        name, given = it.get('template'), it.get('vars', {})
-        if not (isinstance(name, str) and TEMPLATE_NAME_RE.fullmatch(name)):
-            return None, '"template" must name a template (letters, digits, _ -), a file <name>.md of "briefTemplates"'
-        if not (isinstance(given, dict) and all(
-                TEMPLATE_VAR_RE.fullmatch(k) and (isinstance(v, str) or type(v) is int) for k, v in given.items())):
-            return None, '"vars" must map names to text or whole numbers'
-        folder = self.cfg.get('briefTemplates')
-        if not folder:
-            return None, 'the config names no "briefTemplates" folder: give a "brief" file'
-        path = os.path.join(expand(folder), name + '.md')
         try:
-            with open(path, encoding='utf-8') as f:
-                text = f.read(MAX_INLINE + 1)
-        except FileNotFoundError:
-            return None, f'no template {name} ({path} is missing)'
-        except (OSError, UnicodeError) as e:
-            return None, f'template {path} cannot be read ({getattr(e, "strerror", None) or e})'
-        fields = set(TEMPLATE_FIELD_RE.findall(text))
-        missing, unused = sorted(fields - set(given)), sorted(set(given) - fields)
-        if not text.strip():
-            return None, f'template {path} is empty'
-        if missing:
-            return None, f'template {name} needs vars: {", ".join(missing)}'
-        if unused:
-            return None, f'template {name} does not use vars: {", ".join(unused)}'
-        text = TEMPLATE_FIELD_RE.sub(lambda m: str(given[m.group(1)]), text)
+            brief, text, saved = filler_work.template_brief(it, expand(self.cfg.get('briefTemplates')), self.q)
+        except (OSError, ValueError) as e:
+            return None, str(e)
         why = load_gate_problem(text)
         if why:
             return None, why
-        brief = os.path.join(self.q, 'briefs', f'{it["id"]}.{hashlib.sha256(text.encode()).hexdigest()[:12]}.md')
         if self.preview:
-            self.preview_briefs[brief] = text[:MAX_INLINE + 1]
-        elif not os.path.isfile(brief):
+            self.preview_briefs[brief] = text
+        elif not saved:
             try:
                 os.makedirs(os.path.dirname(brief), exist_ok=True)
                 with open(f'{brief}.tmp-{os.getpid()}', 'w', encoding='utf-8') as f:
@@ -2592,7 +2589,7 @@ class Filler:
             if parent == self.cfg['parentThreadId']:
                 self.account_agents = a.get('accountAgents')
             # A job make-room stopped goes on later: until then it is live, so nothing starts a second one for its work.
-            stopped = {r['taskId'] for e in self.rooms().values() for r in e['stopped']}
+            stopped = filler_work.stopped_tasks(self.rooms())
             kids = [dict(c, live=True, status='waiting') if c.get('taskId') in stopped else c
                     for c in a.get('children') or []]
             self.parents[parent] = {'children': kids, 'settled': a.get('parentSettled') is True,
@@ -2860,7 +2857,7 @@ class Filler:
         return (OWNER_HELP + ' ' + str(self.cfg.get('ownerChoicesGuidance') or '')).strip()
 
     def choice_path(self, folder, key):
-        return os.path.join(self.state, 'owner-choices', folder, key + '.json')
+        return filler_work.choice_path(self.state, folder, key)
 
     def owner_rows(self, endpoint, query=''):
         page = 1
@@ -3170,7 +3167,7 @@ class Filler:
         (default retired/ next to the queue folder), `afterDays` (RETIRE_AFTER_DAYS), `dirs` (none)."""
         rt = self.cfg.get('retire') if isinstance(self.cfg.get('retire'), dict) else {}
         d = expand(rt.get('dir')) or os.path.join(os.path.dirname(self.q.rstrip('/')) or '.', 'retired')
-        return d, rt.get('afterDays', RETIRE_AFTER_DAYS) or None, [expand(x) for x in rt.get('dirs') or []]
+        return d, rt.get('afterDays', RETIRE_AFTER_DAYS) or None, filler_work.parked_dirs(self.cfg)
 
     def retire_dest(self, path):
         """(dest path, raw dict) for moving `path` into retired/, or (None, None) when gone, unreadable, no JSON object,
@@ -4231,7 +4228,7 @@ class Filler:
         for m in it.get('batch') or []:
             with_task = {k: rec[k] for k in ('taskId', 'childThreadId', 'machine', 'requestId', 'parentThreadId',
                                              'startedAt', 'chosenModel') if k in rec}
-            m_rec = {k: v for k, v in m.items() if k != 'from'}
+            m_rec = {k: v for k, v in m.items() if k not in ('from', 'inlineSha256')}
             write_json(os.path.join(self.started_dir, m['id'] + '.json'), dict(m_rec, **with_task, batchOf=it['id']))
             src_path = m.get('from') if isinstance(m.get('from'), str) and m.get('from') else os.path.join(
                 self.q, (m.get('retryOf') or m['id']) + '.json')
@@ -4335,12 +4332,25 @@ class Filler:
             if names_pr(it, iid, n, self.brief_of(it.get('brief'), briefs)):
                 busy.append(f'queued {iid}')
         ours = set()
-        for iid, rec, _ in started:
+        for iid, rec, path in started:
             if not rec.get('taskId'):
                 continue
             ours.add(rec['taskId'])
-            if self.item_repo(rec) == repo and rec.get('kind') != 'lens' and \
-                    names_pr(rec, iid, n, self.brief_of(rec.get('brief'), briefs)) and self.run_live(rec):
+            if self.item_repo(rec) != repo or rec.get('kind') == 'lens' or rec['taskId'] not in self.live_tasks:
+                continue
+            text = self.brief_of(rec.get('brief'), briefs)
+            if 'inlineSha256' in rec:
+                key = ('inline', path)
+                if key not in briefs:
+                    try:
+                        briefs[key] = filler_work.read_inline(path, rec['inlineSha256'])
+                    except (OSError, ValueError):
+                        briefs[key] = None
+                if briefs[key] is None:
+                    busy.append(f'started {iid}')
+                    continue
+                text += '\n' + briefs[key]
+            if names_pr(rec, iid, n, text):
                 busy.append(f'started {iid}')
         other = repo != self.cfg.get('repo')
         known = self.known_repos()
@@ -5382,21 +5392,36 @@ class Filler:
                 return name
         return None
 
-    def started_records(self, seats=None):
+    def started_records(self, seats=None, *, resuming=None):
+        """`seats` reads only the files of those item ids. For give-back, index every matching file, including batch
+        members. A partial read cannot clear a room."""
         out = {}
-        if os.path.isdir(self.started_dir):
-            for n in os.listdir(self.started_dir):
-                if seats is not None and base_item_id(n[:-5]) not in seats:
-                    continue
-                if n.endswith('.json'):
-                    try:
-                        r = read_json(os.path.join(self.started_dir, n))
-                    except (OSError, ValueError):
-                        continue
-                    if isinstance(r, dict):     # one that is not an object: the recovery check says so
-                        if r.get('batchOf'):
-                            continue     # one task, one record: the batch's first item stands for all of them
-                        out[r.get('taskId')] = r
+        try:
+            names = os.listdir(self.started_dir)
+        except FileNotFoundError:
+            if resuming is not None and os.path.lexists(self.started_dir):
+                raise
+            return out
+        for n in names:
+            if seats is not None and base_item_id(n[:-5]) not in seats:
+                continue
+            if not n.endswith('.json'):
+                continue
+            path = os.path.join(self.started_dir, n)
+            try:
+                r = read_json(path)
+                if not isinstance(r, dict):
+                    raise ValueError('invalid start record')
+                task = r.get('taskId')
+                if resuming is not None and 'taskId' in r and not thread_id_ok(task):
+                    raise ValueError('invalid started task id')
+                if resuming is not None and task in resuming:
+                    resuming[task].append((path, r))
+                if not r.get('batchOf'):
+                    out[task] = r
+            except (OSError, ValueError, TypeError):
+                if resuming is not None:
+                    raise
         return out
 
     def count(self, children):
@@ -7039,6 +7064,8 @@ class Filler:
             else:
                 with open(it['brief'], encoding='utf-8') as f:
                     text = f.read(MAX_INLINE + 1)
+                if it.get('template') and not it['brief'].endswith(filler_work.rendered_suffix(text)):
+                    raise OSError('rendered brief changed before launch')
             fmt = lens_format_tail(fmt, text)
             pre = (m.get('inlinePreamble') or {})
             pre = pre.get(it['kind'], pre.get('default'))
@@ -7101,13 +7128,7 @@ class Filler:
         if bundle:
             env = self.cfg['machines'][name].get('environmentId')
             prompt += BUNDLE_DELIVERY if env and env != self.cfg.get('environmentId') else LOCAL_DELIVERY
-        choices = it.get('ownerChoices', {})
-        if choices.get('type') == 'listed':
-            prompt += '\n\nChoices to implement:\n' + '\n'.join(
-                f'- {row["choice"]}: {row["pick"]}' for row in choices['entries'])
-        if choices.get('type') == 'ask-first':
-            prompt += f'\n\n{choices["question"]}\n' + '\n'.join(choices['options']) + '\n' + it.get('ownerAnswer', '')
-        return prompt
+        return prompt + filler_work.owner_instructions(it)
 
     def body(self, it, name, request_id, parent, lookup=False, prompt=None, target=None):
         """The POST body. `prompt`: the task text a left-over marker kept (its first try checked and sent it, and may
@@ -7317,8 +7338,21 @@ class Filler:
         """The file a start came from: a backlog file (kept when it repeats), else the queue file."""
         return intent.get('from') or os.path.join(self.q, intent['item']['id'] + '.json')
 
-    def start(self, it, name, account=None, skipped=None, src=None, keep=False, hold=None, target=None,
-              tier_choice=None, asked=None, agents=0):
+    def start(
+        self,
+        it,
+        name,
+        account=None,
+        skipped=None,
+        src=None,
+        keep=False,
+        hold=None,
+        target=None,
+        tier_choice=None,
+        asked=None,
+        agents=0,
+        recovery=None,
+    ):
         """'started' | 'unknown' (no clear answer: the marker stays, pinned to its machine) | a refusal code |
         raises ApiError (no answer: the marker stays, the next run asks again). A new start runs as `account`
         (picked by usage); a left-over marker keeps the account it asked with, so a retry never moves the request
@@ -7328,28 +7362,13 @@ class Filler:
         when `it` is its usage fallback; the marker keeps it for the started record."""
         mk = self.marker(it['id'])
         current = self.parent_of(it)
-        retry = os.path.exists(mk)
+        # Only recover can replay a marker. Never reconstruct a lost request from the current queue or config.
+        retry = recovery is not None
         if retry:
-            try:
-                intent = read_json(mk)
-            except (OSError, ValueError):
-                self.note(f'inflight/{it["id"]}',
-                          f'held unreadable intent for {it["id"]} on {name}; inspect {mk} before deleting {mk}')
-                return 'unknown'
-            if not (isinstance(intent, dict) and isinstance(intent.get('item'), dict)
-                    and isinstance(intent.get('machine'), str) and intent['machine']
-                    and isinstance(intent.get('requestId'), str) and intent['requestId']):
-                self.note(f'inflight/{it["id"]}',
-                          f'held malformed intent for {it["id"]} on {name}: missing machine, item, or requestId; '
-                          f'inspect {mk} before deleting {mk}')
-                return 'unknown'
-            raw_parent = intent.get('parentThreadId')
-            if raw_parent is not None and not thread_id_ok(raw_parent):
-                self.note(f'inflight/{it["id"]}',
-                          f'held malformed intent for {it["id"]} on {intent["machine"]}: invalid parentThreadId; '
-                          f'inspect {mk} before deleting {mk}')
-                return 'unknown'
+            intent = recovery
         else:
+            if os.path.lexists(mk) or hold:
+                return 'unknown'
             intent = {'requestId': self.request_of(it['id'], current)['requestId'], 'parentThreadId': current,
                       'machine': name, 'at': iso(self.w.now()),
                       'item': dict(it, account=account) if account else it}
@@ -7377,38 +7396,32 @@ class Filler:
         saved_target = intent.get('target')
         is_tiered = job_kind_of(intent['item']) is not None or 'tierChoice' in intent
         if not retry:
-            if target is not None:
-                saved_target = intent['target'] = target
-            elif it.get('provider') in SUPPORTED_PROVIDERS:
-                saved_target = intent['target'] = self.target(it, machine, account=account)
+            saved_target = target if target is not None else self.target(it, machine, account=account)
         else:
             if is_tiered:
-                ok, why = validate_tier_target(saved_target, intent.get('tierChoice'), item=intent['item'])
+                ok, _ = validate_tier_target(saved_target, intent.get('tierChoice'), item=intent['item'])
                 if not ok:
-                    self.note(f'inflight/{it["id"]}',
-                              f'held incomplete intent for {it["id"]} on {machine}: {why}; inspect {mk} and that '
-                              f'machine\'s children before deleting {mk}')
+                    self.note(f'inflight/{it["id"]}', f'held intent marker {os.path.basename(mk)}: invalid tier target')
                     return 'malformed'
-            elif isinstance(intent['item'].get('provider'), str) and intent['item'].get('provider') in SUPPORTED_PROVIDERS:
-                dk_ok = (saved_target.get('driverKind') is None
-                         or (isinstance(saved_target.get('driverKind'), str)
-                             and saved_target['driverKind'] in PROVIDER_BY_DRIVER_KIND)) if isinstance(saved_target, dict) else False
-                if not (isinstance(saved_target, dict) and dk_ok
-                        and isinstance(saved_target.get('providerInstanceId'), str)
-                        and t3_codex_usage.valid_instance_id(saved_target.get('providerInstanceId'))):
-                    self.note(f'inflight/{it["id"]}',
-                              f'held incomplete intent for {it["id"]} on {machine}: missing or invalid saved target; '
-                              f'inspect {mk} and that machine\'s children before deleting {mk}')
-                    return 'malformed'
-            elif saved_target is not None:
-                dk_raw = saved_target.get('driverKind') if isinstance(saved_target, dict) else None
-                dk_ok = dk_raw is None or (isinstance(dk_raw, str) and dk_raw in PROVIDER_BY_DRIVER_KIND)
-                if not (isinstance(saved_target, dict) and dk_ok
-                        and isinstance(saved_target.get('providerInstanceId'), str)
-                        and t3_codex_usage.valid_instance_id(saved_target.get('providerInstanceId'))):
-                    self.note(f'inflight/{it["id"]}',
-                              f'held malformed intent for {it["id"]} on {machine}: invalid saved target; '
-                              f'inspect {mk} and that machine\'s children before deleting {mk}')
+            elif 'target' in intent or 'prompt' in intent or intent['item'].get('provider'):
+                if not (
+                    isinstance(saved_target, dict)
+                    and isinstance(saved_target.get('providerInstanceId'), str)
+                    and t3_codex_usage.valid_instance_id(saved_target['providerInstanceId'])
+                    and (
+                        saved_target.get('driverKind') is None
+                        or (
+                            isinstance(saved_target['driverKind'], str)
+                            and saved_target['driverKind'] in PROVIDER_BY_DRIVER_KIND
+                        )
+                    )
+                    and all(
+                        k not in saved_target or thread_id_ok(saved_target[k]) for k in ('environmentId', 'projectId')
+                    )
+                ):
+                    self.note(
+                        f'inflight/{it["id"]}', f'held intent marker {os.path.basename(mk)}: invalid saved target'
+                    )
                     return 'malformed'
         # Reconcile a possible launch while usage is held, without dispatching new work or switching models.
         retry_account = None
@@ -7443,10 +7456,15 @@ class Filler:
             return 'brief'
         if not look_only:
             # Written before each real ask: the claim of a cancelled item counts from the last one (reconcile_gone).
+            intent['target'] = body['task']['target']
             intent['askedAt'] = iso(self.w.now())
             if kept is None:
                 intent['prompt'] = body['task']['task']
-            write_json(mk, intent)
+                m = self.cfg['machines'][machine]
+                intent['inlineBrief'] = bool(it.get('template') or m.get('inlineBrief', bool(m.get('environmentId'))))
+                if retry:
+                    intent['unknownOriginal'] = True  # a legacy marker may already have started with different text
+            write_marker(mk, intent)
             if self.account_limits:
                 self.account_pending[it['id']] = body['task']['target']['providerInstanceId']
         try:
@@ -7461,7 +7479,7 @@ class Filler:
                       f'started there: asking again next run with request {rid}, no other machine meanwhile, and '
                       f'nothing else on {machine} this run')
             return 'unknown'
-        if ans.get('state') == 'started' and ans.get('taskId'):
+        if ans.get('state') == 'started' and thread_id_ok(ans.get('taskId')):
             self.finish(intent, ans)
             return 'started'
         if ans.get('state') != 'refused':
@@ -7470,7 +7488,7 @@ class Filler:
         case = refusal_case(code, str(msg))
         msg = (f'{case}: ' if case else '') + str(msg)[:200]
         if look_only:
-            if code == 'request_rejected':
+            if code == 'request_rejected' and not self.claimed(mk, intent):
                 os.remove(mk)
                 self.log(f'dropped the intent for {it["id"]} under the old parent {parent}: refused there for good, '
                          'nothing started')
@@ -7503,7 +7521,7 @@ class Filler:
             # The server checks the body before it looks the request id up, so the first try's task may exist:
             # the marker stays, pinned to that machine, and is not asked again until someone looks.
             intent['stopped'] = {'code': code, 'message': msg, 'at': iso(self.w.now())}
-            write_json(mk, intent)
+            write_marker(mk, intent)
             self.note(f'inflight/{it["id"]}', self.stopped_line(it['id'], intent, mk))
             return 'unknown'
         if code in DEFINITE:
@@ -7526,11 +7544,16 @@ class Filler:
         after the last real ask, not counting time its machine is offline (a late task record can only arrive once
         it is back, so the claim starts again then)."""
         now, asked = self.w.now().timestamp(), parse_time(intent.get('askedAt'))
-        if intent['machine'] in self.offline or asked is None or asked.timestamp() - now > FUTURE_SKEW_S:
+        if (
+            intent['machine'] in self.offline
+            or intent['machine'] not in self.cfg['machines']
+            or asked is None
+            or asked.timestamp() - now > FUTURE_SKEW_S
+        ):
             # Offline, a marker from before askedAt, or a clock set back: the claim counts from now.
             asked = self.w.now()
             intent['askedAt'] = iso(asked)
-            write_json(mk, intent)
+            write_marker(mk, intent)
         ends = asked.timestamp() + CLAIM_S
         if now < ends:
             self.wakes.append((ends, f'the claim of {os.path.basename(mk)[:-5]} on {intent["machine"]} ends'))
@@ -7544,7 +7567,7 @@ class Filler:
         if isinstance(intent.get('stopped'), dict) or (
                 intent['machine'] in self.cfg['machines'] and self.claimed(mk, intent)):
             return
-        write_json(mk, dict(intent, stopped={'code': MALFORMED_MARKER, 'message': why, 'at': iso(self.w.now())}))
+        write_marker(mk, dict(intent, stopped={'code': MALFORMED_MARKER, 'message': why, 'at': iso(self.w.now())}))
 
     @staticmethod
     def stop_words(st):
@@ -7563,6 +7586,22 @@ class Filler:
                 f'{str(st.get("message"))[:200]}; the server checks that before it looks request '
                 f'{intent["requestId"]} up, so its first try may have started it: check that machine\'s children, '
                 f'then delete {mk} (the item then starts again with the same request id)')
+
+    def save_inline(self, intent, rec, start):
+        # A retry may have a different config and a different brief. Use the actual marker text,
+        # including the machine preamble, even for an old marker recovered after the start was written.
+        rec.pop('inlineSha256', None)
+        prompt = intent.get('prompt')
+        item = intent['item']
+        if intent.get('unknownOriginal') or not isinstance(prompt, str) or not prompt:
+            rec['inlineSha256'] = None  # a lookup without the original instructions
+            return
+        prefix = INLINE_TASK.partition('{brief}')[0].format(kind=item.get('kind'))
+        if not (intent.get('inlineBrief') or item.get('template') or prompt.startswith(prefix)):
+            return
+        data = prompt.encode('utf-8')
+        write_private(filler_work.inline_path(start), data)
+        rec['inlineSha256'] = hashlib.sha256(data).hexdigest()
 
     def finish(self, intent, ans):
         it = intent['item']
@@ -7644,7 +7683,9 @@ class Filler:
                 rec['effort'] = effort
             elif ans_options is not None:
                 rec.pop('effort', None)
-        write_json(os.path.join(self.started_dir, it['id'] + '.json'), rec)
+        start = os.path.join(self.started_dir, it['id'] + '.json')
+        self.save_inline(intent, rec, start)
+        write_json(start, rec)
         self.began.add(it['id'])
         if self.account_limits:
             self.account_pending.pop(it['id'], None)
@@ -7771,7 +7812,10 @@ class Filler:
         for n, rec in self.backlog_runs(bid)[:-KEEP_RUNS]:
             if rec.get('backlog') == bid:     # never a queue item's record that happens to share the name
                 try:
-                    os.remove(os.path.join(self.started_dir, f'{bid}.r{n}.json'))
+                    start = os.path.join(self.started_dir, f'{bid}.r{n}.json')
+                    os.remove(start)
+                    if 'inlineSha256' in rec:
+                        os.remove(filler_work.inline_path(start))
                 except FileNotFoundError:
                     pass
 
@@ -7838,24 +7882,29 @@ class Filler:
                 iid = intent['item']['id']
                 machine = intent['machine']
             except (OSError, ValueError, KeyError, TypeError):
-                self.log(f'removed broken intent marker {n}')
-                os.remove(path)
+                self.note(f'inflight/{n}', f'held intent marker {n}: unreadable or incomplete')
                 continue
-            if not isinstance(iid, str) or not iid or not isinstance(machine, str) or not machine:
-                self.note(f'inflight/{n}', f'held malformed intent marker {n}: invalid item.id or machine; '
-                          f'inspect {path} before deleting it')
+            if not (isinstance(iid, str) and ID_RE.fullmatch(iid) and n == iid + '.json' and thread_id_ok(machine)):
+                self.note(f'inflight/{n}', f'held intent marker {n}: invalid item.id or machine')
                 continue
             if machine in self.offline:
                 self.claimed(path, intent)     # before every skip below: the claim holds also while it is still queued
             raw_parent, frm = intent.get('parentThreadId'), intent.get('from')
-            fault = ('missing or invalid requestId' if not isinstance(intent.get('requestId'), str)
-                     or not intent['requestId'] else
-                     'invalid parentThreadId' if raw_parent is not None and not thread_id_ok(raw_parent) else
-                     'invalid source path' if frm is not None and not isinstance(frm, str) else None)
+            item = intent['item']
+            fault = (
+                'missing or invalid requestId'
+                if not thread_id_ok(intent.get('requestId'))
+                else 'invalid parentThreadId'
+                if not thread_id_ok(raw_parent)
+                else 'invalid source path'
+                if frm is not None and not (isinstance(frm, str) and frm.strip())
+                else 'invalid item'
+                if not all(isinstance(item.get(k), str) and item[k] for k in ('title', 'kind'))
+                else None
+            )
             if fault:
-                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: {fault}; '
-                          f'inspect {path} before deleting {path}')
-                if isinstance(frm, (str, type(None))) and not os.path.exists(self.source(intent)):
+                self.note(f'inflight/{n}', f'held intent marker {n}: {fault}')
+                if fault != 'invalid source path' and not os.path.exists(self.source(intent)):
                     self.stop_malformed(path, intent, fault)
                 continue
             done = os.path.join(self.started_dir, iid + '.json')
@@ -7865,7 +7914,15 @@ class Filler:
                     done_rec = read_json(done)
                 except (OSError, ValueError):
                     done_rec = None
-                if isinstance(done_rec, dict) and done_rec.get('requestId') == intent.get('requestId'):
+                if not (isinstance(done_rec, dict) and thread_id_ok(done_rec.get('taskId'))):
+                    self.note(f'inflight/{n}', f'held intent marker {n}: incomplete start record')
+                    continue
+                if done_rec.get('requestId') == intent.get('requestId'):
+                    # A stop between writing started/ and retiring the marker (including an upgrade).
+                    old = done_rec.copy()
+                    self.save_inline(intent, done_rec, done)
+                    if done_rec != old:
+                        write_json(done, done_rec)
                     record_run_ledger(self.ledger_path, build_run_ledger_entry(done_rec))
                     self.finish_batch(intent['item'], done_rec, src)
                     if intent.get('keep') and intent['item'].get('backlog'):
@@ -7888,20 +7945,22 @@ class Filler:
                 self.note(f'inflight/{iid}', self.stopped_line(iid, intent, path, daily=True))
                 continue        # kept, pinned to its machine, until someone looks: logged again once a day
             if machine in self.offline:
-                continue        # kept for when it is back: the read_offline line says why
-            parent = intent.get('parentThreadId') or self.cfg['parentThreadId']
+                continue  # kept for when it is back: the read_offline line says why
+            if machine not in self.cfg['machines']:
+                continue
+            parent = intent['parentThreadId']
             if parent == self.parent_of(intent['item']):
                 # The config may have changed since: a parent no longer allowed is only looked up, as a held one.
                 hold = self.parent_problem(intent['item']) or self.parent_hold(parent)
                 if hold:
-                    self.start(intent['item'], machine, hold=hold)   # a task its first try made is still recorded
+                    self.start(item, machine, hold=hold, recovery=intent)
                     continue
                 why = self.waiting_on(iid, machine)
                 if why:
                     self.note(f'inflight/{iid}', f'waiting {iid}: its start on {machine} has no clear answer yet; '
                               f'{why}')
                     continue
-            result = self.start(intent['item'], machine, agents=counts[machine]['agents'])
+            result = self.start(item, machine, agents=counts[machine]['agents'], recovery=intent)
             if result in ('started', 'unknown'):
                 self.take_slot(counts, machine, intent['item'].get('kind'))
             if result == 'parent_missing':
@@ -7915,12 +7974,11 @@ class Filler:
         request id and run twice."""
         iid, machine = intent['item']['id'], intent['machine']
         what = f'its {"backlog" if intent["item"].get("backlog") else "queue"} file is gone'
-        if machine not in self.cfg['machines']:
-            os.remove(path)
-            self.log(f'dropped the intent for {iid}: {what}, and {machine} is not in the config')
-            return
         claimed = self.claimed(path, intent)
-        got = self.start(intent['item'], machine, hold=what)
+        if intent.get('target') is None:
+            self.note(f'inflight/{iid}', f'held intent marker {os.path.basename(path)}: missing saved target')
+            return
+        got = self.start(intent['item'], machine, hold=what, recovery=intent)
         if got == 'malformed':
             self.stop_malformed(path, intent, 'invalid saved target')
         elif got == 'not_found' and not claimed:
@@ -8826,13 +8884,7 @@ class Filler:
         stopped jobs, which would then count as ended and start a second time."""
         if self.rooms_read is None:
             try:
-                got = read_json(self.room_path)
-                for e in got.values():
-                    e['held'], e['release'], int(e['floorMb'])
-                    for r in e['stopped']:
-                        r['taskId'], r['parentThreadId'], r['machine'], r['title']
-            except FileNotFoundError:
-                got = {}
+                got = filler_work.read_rooms(self.room_path)
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
                 raise ApiError(f'{self.room_path} is unreadable ({type(e).__name__}: {e}): it names the jobs make-room '
                                'stopped; mend it, or delete it if there are none') from None
@@ -8850,7 +8902,9 @@ class Filler:
         """Why make-room lets nothing start on the machine, or None."""
         host = self.cfg['machines'].get(name, {}).get('host')
         room = self.rooms().get(host)
-        return f'{name}: make-room keeps its host {host} free since {room["at"]}' if room and room['held'] else None
+        if room and room['held']:
+            return f'{name}: make-room keeps its host {host} free since {room.get("at", "unknown")}'
+        return None
 
     def room_ask(self, body):
         """T3's answer; one that gave none is {'state': 'refused', 'code', 'why'} too."""
@@ -8891,7 +8945,7 @@ class Filler:
                     r['told'] = True
                 self.save_room(host, room)
 
-    def continue_job(self, host, rec):
+    def continue_job(self, host, rec, matches):
         """None when the stopped job goes on (or has nothing left to do), else why it waits. T3 records the message as
         a new task of the parent, so the started record moves to that task."""
         old, parent = rec['taskId'], rec['parentThreadId']
@@ -8906,18 +8960,30 @@ class Filler:
             if kid.get('live', kid.get('status') not in SETTLED):
                 return 'T3 still ends it' if rec.get('done') else None      # None: make-room died before its stop
             if kid.get('status') == 'completed':
-                return None                                                 # it ended by itself before the stop
+                return None  # it ended by itself before the stop
+            # settle_rooms runs before recover. A stopped child with no start yet might still acquire
+            # one under its old id. Wait to move it until that launch has been accounted for.
+            if not matches:
+                try:
+                    for path in self.markers():
+                        pending = read_json(path)
+                        if not isinstance(pending, dict) or (
+                            pending.get('machine', rec['machine']) == rec['machine']
+                            and pending.get('parentThreadId', parent) == parent
+                        ):
+                            return 'waiting for launch recovery'
+                except (OSError, ValueError):
+                    return 'cannot read pending launches'
             ans = self.room_ask({'action': 'continue', 'parentThreadId': parent, 'taskId': old,
                                  'requestId': f'room-{old}', 'message': ROOM_CONTINUE})
-            if ans.get('state') == 'continued' and ans.get('taskId'):
-                for n in os.listdir(self.started_dir) if os.path.isdir(self.started_dir) else ():
-                    path = os.path.join(self.started_dir, n)
-                    with contextlib.suppress(OSError, ValueError, AttributeError):
-                        started = read_json(path) if n.endswith('.json') else {}
-                        if started.get('taskId') == old:
-                            write_json(path, dict(started, taskId=ans['taskId']))
-                self.log(f'give-back: "{rec["title"]}" goes on on {rec["machine"]} as task {ans["taskId"]}')
-                return None
+            if ans.get('state') == 'continued' and thread_id_ok(ans.get('taskId')):
+                # Save the receipt first. Until this write succeeds T3 can replay room-<old>.
+                rec['continuedTaskId'] = ans['taskId']
+                try:
+                    self.save_room(host, self.rooms()[host])
+                except OSError:
+                    return 'cannot save continuation'
+                return self.finish_continuation(rec, matches)
             if ans.get('code') not in ('not_found', 'parent_missing'):
                 return str(ans.get('message') or ans.get('why') or ans.get('code'))[:200]
         self.tell(f'room-lost-{old}', self.cfg['parentThreadId'],
@@ -8925,11 +8991,26 @@ class Filler:
                   f'{parent} is gone. Its thread and worktree on {rec["machine"]} keep the work: queue it again there.')
         return None
 
+    def finish_continuation(self, rec, matches):
+        new = rec['continuedTaskId']
+        try:
+            for path, started in sorted(matches):
+                write_json(path, dict(started, taskId=new))
+        except OSError:
+            return 'cannot update started records'
+        self.log(f'give-back: "{rec["title"]}" goes on on {rec["machine"]} as task {new}')
+        return None
+
     def give_back(self, host, room):
         """Undoes a make-room as far as it goes now, each step saved: [what is still open]. Every run tries that
         again, so a machine that sleeps gets its part once it answers. While the host is really in use its T3s stay
         drained, since a release starts at once what waited there; a stopped job goes on when a start of it may."""
-        left, recs = [], self.started_records()
+        left = []
+        matches = {rec['taskId']: [] for rec in room['stopped']}
+        try:
+            recs = self.started_records(resuming=matches) if matches else {}
+        except (OSError, ValueError, TypeError):
+            return ['cannot read started records']
         for name in list(room['release']):
             use = self.pc_use(name)
             if use and use[1] == pc_in_use.IN_USE:
@@ -8944,9 +9025,10 @@ class Filler:
             room['release'].remove(name)
             self.save_room(host, room)
         for rec in list(room['stopped']):
-            why = (f'{rec["machine"]} is not given back yet' if rec['machine'] in room['release'] else
+            why = (self.finish_continuation(rec, matches[rec['taskId']]) if 'continuedTaskId' in rec else
+                   f'{rec["machine"]} is not given back yet' if rec['machine'] in room['release'] else
                    self.pc_refuses(rec['machine'], recs.get(rec['taskId']) or {'kind': 'writer'})
-                   or self.continue_job(host, rec))
+                   or self.continue_job(host, rec, matches[rec['taskId']]))
             if why:
                 left.append(f'"{rec["title"]}" waits to go on: {why}')
                 continue
@@ -9106,8 +9188,13 @@ def make_room(cfg, host, floor_mb=None, world=None, out=None):
         f = Filler(cfg, world)
         try:
             old = f.rooms().get(host) or {}
-            room = {'held': True, 'floorMb': floor, 'release': list(mates), 'stopped': old.get('stopped') or [],
-                    'at': old['at'] if old.get('held') else iso(world.now())}
+            room = {
+                'held': True,
+                'floorMb': floor,
+                'release': list(mates),
+                'stopped': old.get('stopped') or [],
+                'at': old['at'] if old.get('held') and parse_time(old.get('at')) else iso(world.now()),
+            }
             f.save_room(host, room)
             free = free_host_memory(f, host, room, len(mates) > 1, out)
         except ApiError as e:
@@ -9350,8 +9437,16 @@ def status(cfg, world=None, out=None):
     with contextlib.suppress(ApiError):      # said above
         for host, room in f.rooms().items():
             jobs = '; '.join(r['title'] for r in room['stopped']) or 'none'
-            print(f'make-room: {host} ' + (f'kept free since {room["at"]} ({room["floorMb"]} MB)' if room['held'] else
-                                           'is being given back') + f'; stopped jobs that go on: {jobs}', file=out)
+            print(
+                f'make-room: {host} '
+                + (
+                    f'kept free since {room.get("at", "unknown")} ({room["floorMb"]} MB)'
+                    if room['held']
+                    else 'is being given back'
+                )
+                + f'; stopped jobs that go on: {jobs}',
+                file=out,
+            )
     held = [os.path.basename(p)[:-5] for p in f.queue_files(f.held_dir)]
     if cfg.get('focus') or held:
         print(f'focus: {", ".join(cfg.get("focus") or []) or "none (everything)"}; held outside it: '
@@ -9953,7 +10048,7 @@ def receipt(out, err, as_json, state, iid, line, **more):
 
 
 def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, say_every_s=ADD_SAY_EVERY_S,
-        as_json=False, allow_brief_refusal=False):
+        as_json=False, allow_brief_refusal=False, condition=None):
     """`slot-filler add`: check one item with the timer's own rules and write it as <queueDir>/<id>.json (or the
     backlog's), never over a file that is there. 0 queued (or the same item is queued already; --check: it would
     be), 3 refused (nothing written). While a filler run holds the lock it waits, however long (#1891): a run's calls
@@ -9981,12 +10076,12 @@ def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, s
                           'if interrupted.', file=err, flush=True)
                     said = now
                 time.sleep(0.2)
-        return add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_refusal)
+        return add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_refusal, condition)
     finally:
         os.close(fd)
 
 
-def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_refusal):
+def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_refusal, condition=None):
     f = Filler(cfg, world or World(cfg), preview=True)
     where = 'backlog' if backlog else 'queue'
 
@@ -10064,27 +10159,77 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_
         return refuse(f'{iid}: {brief_warning}; no other machine can run it')
     if check:
         return answer('ok', f'ok, would be added to the {where} ({path})', path=path, where=where)
-    os.makedirs(folder, exist_ok=True)
-    clean_stale_tmp(folder)
-    tmp = f'{path}.tmp-{os.getpid()}'
+    # Replays above publish nothing. Stage new conditional adds off the watched directories.
+    if condition is None:
+        os.makedirs(folder, exist_ok=True)
+        clean_stale_tmp(folder)
+        tmp = f'{path}.tmp-{os.getpid()}'
+        staged = open(tmp, 'w')
+    else:
+        try:
+            snapshot = json.loads(condition)
+            folders, files = snapshot['folders'], snapshot['files']
+            ended = snapshot.get('ended', {})
+            if (
+                not isinstance(folders, dict)
+                or not isinstance(files, dict)
+                or not isinstance(ended, dict)
+                or not folders.get(f.q)
+                or f.backlog_dir not in folders
+                or f.started_dir not in folders
+                or (folders[f.started_dir] and 'ended' not in snapshot)
+                or f.room_path not in files
+            ):
+                return refuse('cannot verify the caretaker work snapshot')
+            staged = stage_add(folder, f.state, folders)
+            tmp = staged.name
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            return refuse('cannot stage or verify the caretaker work snapshot')
     try:
-        with open(tmp, 'w') as fh:
+        with staged as fh:
             json.dump(raw, fh, indent=1, sort_keys=True)
             fh.write('\n')
             fh.flush()
             os.fsync(fh.fileno())
+        if condition is not None:
+            try:
+                if not filler_work.covers_parked(cfg, folders, files):
+                    return refuse('parked work missing from the caretaker snapshot')
+                if not filler_work.unchanged({}, ended) or not filler_work.unchanged(folders, files):
+                    return refuse('work changed since the caretaker checked')
+                if filler_work.launch_pending(f.state):
+                    return refuse('a launch is in flight')
+            except (OSError, ValueError, TypeError, RecursionError):
+                return refuse('cannot verify the caretaker work snapshot')
         try:
             os.link(tmp, path)       # never over a file: a writer that got there first wins
         except FileExistsError:
             if same_item(path, raw, retry=True):
                 return answer('queued', f'already in the {where}, the same item ({path})', path=path, where=where)
             return refuse(f'{iid}: {path} was written meanwhile with other content: use a new id')
+    except OSError:
+        if condition is None:
+            raise
+        return refuse('cannot stage or publish the caretaker item')
     finally:
         try:
             os.remove(tmp)
         except OSError:
             pass
     return answer('queued', f'added to the {where} ({path})', path=path, where=where)
+
+
+def stage_add(folder, state, folders):
+    """The queue must already exist. A mounted queue may have no usable sibling on its device."""
+    device = os.stat(folder).st_dev
+    watched = {os.path.realpath(p) for p in folders}
+    for parent in (state, os.path.dirname(os.path.realpath(folder)), os.path.join(folder, 'briefs')):
+        try:
+            if os.path.realpath(parent) not in watched and os.stat(parent).st_dev == device:
+                return tempfile.NamedTemporaryFile('w', dir=parent, prefix='.add-', delete=False)
+        except OSError:
+            continue
+    raise OSError('no staging directory on the queue filesystem')
 
 
 def clean_stale_tmp(folder):
@@ -10201,6 +10346,7 @@ def main(argv=None):
     ap.add_argument('--backlog', action='store_true', help='add: into the backlog folder, not the queue')
     ap.add_argument('--allow-brief-refusal', action='store_true',
                     help='add: accept an item when some of its machines refuse its brief and another can run it')
+    ap.add_argument('--if-unchanged', action='store_true', help='add: require the caretaker work snapshot on stdin')
     ap.add_argument('--check', action='store_true', help='add: check only, write nothing')
     ap.add_argument('--json', action='store_true', help='add: one JSON receipt (or refusal) on stdout')
     ap.add_argument('--if-due', action='store_true', help='run: only when something changed or the next run is due')
@@ -10221,6 +10367,8 @@ def main(argv=None):
     ap.add_argument('--parent', nargs='?', const='', help='status: only this parent thread\'s items (no value: '
                                                          '$T3CODE_THREAD_ID, which T3 gives its state sources)')
     a = ap.parse_args(argv)
+    if a.if_unchanged and (a.command != 'add' or a.file == '-' or a.check or a.backlog):
+        ap.error('--if-unchanged needs add FILE and a work snapshot on stdin')
     if a.allow_brief_refusal and a.command != 'add':
         ap.error('--allow-brief-refusal is for add')
     if a.command == 'restore':
@@ -10306,7 +10454,8 @@ def main(argv=None):
                 receipt(sys.stdout, sys.stderr, True, 'refused', None, '', why=f'cannot read {a.file}')
             return 2
         return add(cfg, text, backlog=a.backlog, check=a.check, as_json=a.json,
-                   allow_brief_refusal=a.allow_brief_refusal)
+                   allow_brief_refusal=a.allow_brief_refusal,
+                   condition=sys.stdin.read() if a.if_unchanged else None)
     if parent is not None:
         return parent_status(cfg, parent)
     return status(cfg) if a.command == 'status' else run_once(cfg, if_due=a.if_due)

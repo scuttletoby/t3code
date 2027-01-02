@@ -3008,16 +3008,21 @@ class StopsHalfWay(Base):
         self.assertEqual(len(self.w.api.starts), 1)
 
     def test_a_crash_after_the_record_finishes_without_asking(self):
+        self.cfg['machines']['local']['inlineBrief'] = True
         self.item('w1')
         self.w.api.crash_after_start = True
         with self.assertRaises(Crash):
             self.run_filler()
-        intent = json.load(open(os.path.join(self.state, 'inflight', 'w1.json')))
+        intent = sf.read_json(os.path.join(self.state, 'inflight', 'w1.json'))
         os.makedirs(os.path.join(self.q, 'started'))
         with open(os.path.join(self.q, 'started', 'w1.json'), 'w') as fh:
             json.dump(dict(intent['item'], taskId='task-1', requestId=intent['requestId']), fh)
+        self.write('briefs/w1.md', 'Edited after launch')
+        self.cfg['machines']['local']['inlineBrief'] = False
         asks = len(self.w.api.starts)
         self.run_filler()
+        with open(os.path.join(self.q, 'inline', 'w1.txt')) as fh:
+            self.assertEqual(fh.read(), intent['prompt'])
         self.assertEqual(len(self.w.api.starts), asks)
         self.assertFalse(os.path.exists(os.path.join(self.q, 'w1.json')))
         self.assertTrue(any('finished w1: it was started and recorded before a stop' in l for l in self.log_lines()))
@@ -4408,6 +4413,17 @@ class AddItem(Base):
         self.assertEqual(self.queue_names(), [])
         self.assertEqual(self.add(it)[0], 0)
         self.assertEqual(sf.read_json(os.path.join(self.q, 't1.json')), it)
+        filler = sf.Filler(self.cfg, self.w)
+        path, why = filler.render_template(it)
+        self.assertIsNone(why)
+        self.assertEqual(filler.render_template(it), (path, None))
+        self.assertIn('Fix #1.', filler.new_prompt(dict(it, id='t1.r1', brief=path), 'local'))
+        with open(path, 'w') as f:
+            f.write('Other work')
+        self.assertIsNone(filler.render_template(it)[0])
+        self.assertEqual(self.add(dict(it, id='t1'), check=True)[0], 3)
+        with self.assertRaises(OSError):
+            filler.new_prompt(dict(it, brief=path), 'local')
 
     def test_a_brief_that_gates_on_a_load_condition_is_refused(self):
         """#2387: work is gated on the capacity check only (common/load_gate.py, which rule-guard uses for
@@ -4677,6 +4693,57 @@ class AddItem(Base):
             rc = sf.add(self.cfg, json.dumps(self.spec('w1')), world=self.w, out=out, err=err, as_json=True)
         wait.assert_called_once()
         self.assertEqual((rc, json.loads(out.getvalue())['state']), (0, 'queued'))
+        self.assertEqual(self.queue_names(), ['w1.json'])
+
+    def test_conditional_add_checks_after_waiting_and_still_accepts_replays(self):
+        item = self.spec('w1')
+        f = sf.Filler(self.cfg, self.w)
+        paths = (self.q, f.backlog_dir, f.started_dir)
+        snapshot = json.dumps(
+            {'folders': {p: sf.filler_work.version(p, directory=True) for p in paths}, 'files': {f.room_path: None}}
+        )
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, 'filler.lock'), 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
+            def finish(_seconds):
+                self.write('state/room.json', '{}')
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+            with patch.object(sf.time, 'sleep', side_effect=finish) as wait:
+                self.assertEqual(self.add(item, condition=snapshot)[0], 3)
+            wait.assert_called_once()
+        self.assertEqual(self.queue_names(), [])
+        os.remove(f.room_path)
+        brief = self.write('other.md', 'Other work')
+        condition = json.loads(snapshot)
+        condition['files'][brief] = sf.filler_work.version(brief)
+        sync = os.fsync
+        before = set(os.listdir(self.tmp))
+
+        def edit(fd):
+            sync(fd)
+            self.write('other.md', 'Use origin/lonely and v2 for PR #44')
+
+        with patch.object(sf.os, 'fsync', side_effect=edit):
+            self.assertEqual(self.add(item, condition=json.dumps(condition))[0], 3)
+        self.assertFalse(any(name.startswith('.add-') for name in os.listdir(self.state)))
+        marker = os.path.join(self.state, 'inflight/.job.json')
+
+        def launch(fd):
+            sync(fd)
+            self.write('state/inflight/.job.json', '{}')
+
+        with patch.object(sf.os, 'fsync', side_effect=launch):
+            self.assertEqual(self.add(item, condition=snapshot)[0], 3)
+        os.unlink(marker)
+        with patch.object(sf.os, 'link', side_effect=OSError(sf.errno.EXDEV, 'different mounts')):
+            self.assertEqual(self.add(item, condition=snapshot)[0], 3)
+        self.assertFalse(any(name.startswith('.add-') for name in os.listdir(self.state)))
+        self.assertEqual(set(os.listdir(self.tmp)), before)
+        self.assertEqual(self.queue_names(), [])
+        self.assertEqual(self.add(item, condition=snapshot)[0], 0)
+        self.assertEqual(self.add(item, condition=snapshot)[0], 0)
         self.assertEqual(self.queue_names(), ['w1.json'])
 
     def test_backlog_items_and_ids_shared_with_the_queue(self):
@@ -5397,6 +5464,7 @@ class Backlog(Base):
                             for l in self.log_lines()))
 
     def test_old_runs_of_a_repeating_item_are_pruned(self):
+        self.cfg['machines']['local']['inlineBrief'] = True
         self.standing('r', repeat=0)
         for i in range(8):
             self.w.now = lambda i=i: NOW + datetime.timedelta(minutes=i)
@@ -5406,6 +5474,7 @@ class Backlog(Base):
         self.w.now = lambda: NOW + datetime.timedelta(minutes=9)
         self.run_filler()
         self.assertIn('r.r9', self.started_ids())
+        self.assertEqual(sorted(os.listdir(os.path.join(self.q, 'inline'))), [n + '.txt' for n in self.started_ids()])
 
     def test_a_backlog_start_without_a_clear_answer_keeps_its_backoff_after_its_item_expires(self):
         self.standing('b1', expires='2026-11-21T12:00:30Z')
@@ -6988,6 +7057,7 @@ class AnyMachine(Base):
         lost = self.lose_post_once()
         self.run_filler()
         self.assertEqual(self.inflight(), ['w1.json'])
+        self.assertEqual(os.stat(os.path.join(self.state, 'inflight', 'w1.json')).st_mode & 0o077, 0)
         self.brief('w1', 'Read ~/notes.md.\n' + 'x' * (sf.MAX_INLINE + 5000))
         self.cfg['machines']['north']['inlinePreamble'] = {'default': self.write('pre/any.md', 'NEW RULES.\n')}
         self.w.now = lambda: NOW + datetime.timedelta(minutes=1)
@@ -6995,6 +7065,9 @@ class AnyMachine(Base):
         sent = [b['task']['task'] for b in self.w.api.starts if not b.get('lookupOnly')]
         self.assertEqual(sent, [lost[0]['task']['task']])                  # the first try's text, unchanged
         self.assertIn('short brief', sent[0])
+        with open(os.path.join(self.q, 'inline', 'w1.txt')) as fh:
+            self.assertEqual(fh.read(), sent[0])
+        self.assertEqual(self.started('w1')['inlineSha256'], hashlib.sha256(sent[0].encode()).hexdigest())
         self.assertNotIn('notes.md', sent[0])
         self.assertNotIn('NEW RULES', sent[0])
         self.assertEqual(len(self.w.api.by_request), 1)
@@ -7352,6 +7425,7 @@ class AnyMachine(Base):
         self.brief('w1', 'Fixed brief.\n')
         self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
         self.run_filler()
+        self.assertIsNone(self.started('w1')['inlineSha256'])
         self.assertEqual([b['requestId'] for b in self.w.api.starts], [intent['requestId']])
         self.assertIn('Fixed brief.', self.w.api.starts[0]['task']['task'])
         self.assertEqual(self.started_ids(), ['w1'])
@@ -7670,6 +7744,23 @@ class FixRed(Base):
         self.run_filler()
         self.assertNotIn(f'fix-red-7-{HEAD[:7]}', self.started_ids())
         self.assertNotIn(f'fix-red-7-{HEAD[:7]}', self.queued_ids())
+
+    def test_live_inline_writer_holds_fix_red_after_brief_edit(self):
+        self.cfg['machines']['local']['inlineBrief'] = True
+        self.w.prs[7] = red()
+        self.item('job')
+        self.write('briefs/job.md', 'Work on PR #7')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.write('briefs/job.md', 'Other work')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.write('queue/inline/job.txt', 'Other work')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['job'])
+        self.settle_all()
+        self.run_filler()
+        self.assertIn(f'fix-red-7-{HEAD[:7]}', self.started_ids())
 
     def test_inflight_retry_marker_blocks_fix_red_cancel(self):
         # In-flight retry marker (fix-red-7-<H7>.r2.json) prevents queue_fix_red from cancelling the queue file.

@@ -206,6 +206,11 @@ class Applier:
             if url:             # told already (by a writer whose state was lost, or a person): no second writer
                 ctx['queued'][a['key']] = {'id': 'comment', 'at': self.now(), 'checks': checks, 'url': url}
                 return 'skip', f'its cause is already in a PR comment at this head ({url})', None
+        # Only a writer we would really submit needs a new T3 and queue read. This also sees earlier
+        # adds in this cycle. Read briefs only for this repo, then let add recheck under its own lock.
+        work = ctx['work'].refresh()
+        if work.names(repo, a['pr']):
+            return 'skip', 'another writer may already have this PR', None
         brief = self._brief(iid, w, self._task(a, repo, words, cfg['ownerLabel']))
         item = {'id': iid, 'title': f'{a["kind"]} #{a["pr"]}: {a["title"]}'[:120], 'kind': 'writer',
                 'brief': brief, 'repo': repo, 'pr': a['pr'], 'head': a['head'],
@@ -213,7 +218,7 @@ class Applier:
         for k in ('model', 'effort', 'machines', 'account', 'capacityMb'):
             if w.get(k) is not None:
                 item[k] = w[k]
-        st, why = self._add(iid, item)
+        st, why = self._add(iid, item, work.writer_condition())
         if st != 'ok':
             return 'skip', f'slot filler: {why}', None
         old = ctx['queued'].get(a['key'])
@@ -362,15 +367,20 @@ class Applier:
         os.replace(tmp, path)
         return path
 
-    def _add(self, iid, item):
+    def _add(self, iid, item, condition=None):
         d = os.path.join(self.state_dir, 'items')
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, iid + '.json')
         item['ownerChoices'] = {'type': 'none', 'reason': 'Routine maintenance of existing work.'}
         _write_json(path, item)
-        cmd = [os.path.expanduser(c) for c in self.filler['command']] + ['--json', 'add', path]   # options first: argparse ends at the file
+        cmd = [os.path.expanduser(c) for c in self.filler['command']] + ['--json']
+        args = {'stdin': subprocess.DEVNULL}
+        if condition is not None:
+            cmd.append('--if-unchanged')
+            args = {'input': json.dumps(condition)}
+        cmd.extend(['add', path])  # options first: argparse ends at the file
         try:
-            p = self.run(cmd, capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
+            p = self.run(cmd, capture_output=True, text=True, timeout=180, **args)
         except (OSError, subprocess.TimeoutExpired) as e:
             return 'error', str(e)
         try:
