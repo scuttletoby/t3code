@@ -14,6 +14,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import type { WaitRecord } from "@t3tools/contracts/waitFor";
+import { ownGitArgs } from "../../vcs/forkOwnGitRules.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -729,7 +730,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       runner
         .run({
           command: "git",
-          args: ["-C", dir, ...gitArgs],
+          args: ownGitArgs(["-C", dir, ...gitArgs]),
           cwd: dir,
           timeout: Duration.seconds(20),
         })

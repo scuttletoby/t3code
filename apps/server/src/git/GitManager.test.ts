@@ -75,6 +75,7 @@ import type {
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as ServerConfig from "../config.ts";
+import { dropOwnGitArgs } from "../testUtils/forkOwnGit.ts"; // Fork
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -744,6 +745,7 @@ function makeManager(input?: {
               NodePath.parse(command.command).name.toLowerCase() === "git"
                 ? command.args.map(String)
                 : null;
+            dropOwnGitArgs(args); // Fork
             if (args !== null) gitCommands?.push(args.join(" "));
             if (args === null || gitSpawnGate === undefined || !gitSpawnGate.matches(args)) {
               return spawner.spawn(command);

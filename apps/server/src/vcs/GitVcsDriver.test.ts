@@ -26,6 +26,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "../config.ts";
+import { gitLfsStandIn } from "../testUtils/forkOwnGit.ts"; // Fork
 import { gitCommandDuration, gitCommandsTotal } from "../observability/Metrics.ts";
 import * as ProcessLauncher from "../process/ProcessLauncher.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -271,6 +272,7 @@ it.effect.each(["interrupt", "timeout", "success"] as const)(
         `const s = require('node:net').connect(${address.port}, '127.0.0.1'); s.resume(); process.stdin.resume(); s.on('end', () => process.exit(0));`,
       );
       yield* git(["config", "filter.barrier.clean", `"${process.execPath}" "${filter}"`]);
+      yield* git(["config", "filter.barrier.clean", yield* gitLfsStandIn(sandbox, filter)]); // Fork
       yield* git(["config", "filter.barrier.required", "true"]);
       yield* fs.writeFileString(path.join(cwd, ".gitattributes"), "z-gate filter=barrier\n");
       yield* fs.writeFileString(path.join(cwd, "z-gate"), "gate\n");
@@ -404,6 +406,7 @@ it.effect.each(checkpointLfsStorageCases)(
       );
       // Not "lfs": a machine-wide git-lfs install sets filter.lfs.process, which wins over clean.
       yield* git(["config", "filter.lfs-standin.clean", `"${process.execPath}" "${filter}"`]);
+      yield* git(["config", "filter.lfs-standin.clean", yield* gitLfsStandIn(sandbox, filter)]); // Fork
       yield* git(["config", "filter.lfs-standin.required", "true"]);
       if (configuredStorage !== undefined) yield* git(["config", "lfs.storage", configuredStorage]);
       yield* fs.writeFileString(path.join(cwd, ".gitattributes"), "*.npz filter=lfs-standin\n");
@@ -515,6 +518,7 @@ it.effect.each(
       );
       // Not "lfs": a machine-wide git-lfs install sets filter.lfs.process, which wins over clean.
       yield* git(["config", "filter.lfs-standin.clean", `"${process.execPath}" "${filter}"`]);
+      yield* git(["config", "filter.lfs-standin.clean", yield* gitLfsStandIn(sandbox, filter)]); // Fork
       // An unchanged file with a new mtime makes Git run the clean filter again to compare it,
       // but the index refresh then saves its stat data; a modified file is hashed by every diff.
       if (during === "working tree") yield* fs.utimes(path.join(cwd, "weights.npz"), 0, 0);
@@ -1193,6 +1197,10 @@ it.effect("checkpoint capture still fails when a clean filter rejects a file", (
     const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
     yield* fileSystem.writeFileString(path.join(cwd, ".gitattributes"), "file.txt filter=reject\n");
     yield* git(["config", "filter.reject.clean", "false"]);
+    // Fork: only a known filter runs in a checkpoint.
+    const reject = path.join(cwd, ".git", "reject.cjs");
+    yield* fileSystem.writeFileString(reject, "process.exit(1);");
+    yield* git(["config", "filter.reject.clean", yield* gitLfsStandIn(cwd + "-bin", reject)]);
     yield* git(["config", "filter.reject.required", "true"]);
     const originalIndex = yield* fileSystem.readFile(path.join(cwd, ".git", "index"));
 

@@ -25,6 +25,7 @@ import type { SourceControlProcessInput } from "@t3tools/source-control-core/ser
 
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as ServerConfig from "../config.ts";
+import * as ForkOwnGit from "./forkOwnGit.ts"; // Fork
 import * as ProcessRunner from "../processRunner.ts";
 
 export interface VcsProcessInput {
@@ -409,7 +410,12 @@ export const make = Effect.gen(function* () {
       argumentCount: input.args.length,
     };
 
+    // Fork: Git that T3 starts on its own starts no program that the settings name.
+    const readNames = (probe: VcsProcessInput) => spawn(probe, baseError); // Fork
+    input = yield* ForkOwnGit.guardProcess(input, readNames, gitConfigEnv); // Fork
+
     let result = yield* spawn(input, baseError);
+    yield* ForkOwnGit.learn(input, result); // Fork
 
     if (
       hostPlatform === "darwin" &&
