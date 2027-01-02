@@ -9,8 +9,8 @@ import type * as Context from "effect/Context";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { isEndedTask } from "./delegatedResults/delegatedResults.ts";
-import { REQUESTER_ITEMS, wentOnWithout } from "./guardApprovals/guardRequester.ts";
-import { readOpenCards } from "./openCards.ts";
+import { REQUESTER_ITEMS, wentOnWithout } from "./guardApprovals/wentOnWithout.ts";
+import { readOpenCards } from "./openCardsRead.ts";
 
 const PREFIX = "[open cards]";
 

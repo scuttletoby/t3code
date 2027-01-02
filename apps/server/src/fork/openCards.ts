@@ -13,25 +13,12 @@ import { readCaller } from "../mcp/threadAccess.ts";
 import type * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { isLinkedTaskThread } from "./childPromptAnswer.ts";
-import {
-  type GuardThread,
-  openRequests,
-  upFrom,
-  withdrawGuardRequest,
-} from "./guardApprovals/guardApprovals.ts";
+import { type GuardThread, upFrom, withdrawGuardRequest } from "./guardApprovals/guardApprovals.ts";
 import { makeGuardApprovalsStore } from "./guardApprovals/guardApprovalsStore.ts";
 import { shellOf } from "./guardApprovals/guardThreads.ts";
 import { makeNeedsYouStore } from "./needsYou/needsYouStore.ts";
 import { settleStep } from "./needsYou/needsYouSteps.ts";
-
-export const OpenCard = Schema.Struct({
-  requestId: RuntimeRequestId,
-  kind: Schema.Literals(["guard", "step"]),
-  threadId: ThreadId,
-  /** The refused command's start, or the step's title. */
-  text: Schema.String,
-});
-export type OpenCard = typeof OpenCard.Type;
+import { cut, readOpenCards } from "./openCardsRead.ts";
 
 export const WithdrawSuccess = Schema.Struct({
   requestId: RuntimeRequestId,
@@ -39,49 +26,8 @@ export const WithdrawSuccess = Schema.Struct({
   card: Schema.Literals(["withdrawn", "approved", "declined", "done"]),
 });
 
-const TEXT_MAX = 200;
 /** Threads walked up from a card's thread, at most. */
 const STEPS_MAX = 32;
-
-const cut = (text: string) => {
-  const chars = Array.from(text);
-  return chars.length <= TEXT_MAX ? text : `${chars.slice(0, TEXT_MAX - 1).join("")}…`;
-};
-
-/** Every open card of this server whose thread is known; `unread`: a list that cannot be read. */
-export const readOpenCards = Effect.fn("fork.openCards.read")(function* () {
-  const now = yield* Clock.currentTimeMillis;
-  const guard = yield* (yield* makeGuardApprovalsStore).read;
-  const steps = yield* (yield* makeNeedsYouStore).read;
-  const requests = guard.ok ? openRequests(guard, now).pending : [];
-  const cards = [
-    ...requests.flatMap((request) =>
-      request.threadId === null
-        ? []
-        : [
-            {
-              requestId: RuntimeRequestId.make(request.id),
-              kind: "guard" as const,
-              threadId: ThreadId.make(request.threadId),
-              text: cut(request.title ?? request.command),
-            },
-          ],
-    ),
-    ...(steps.ok ? steps.records : []).flatMap((record) =>
-      record.state !== "open"
-        ? []
-        : [
-            {
-              requestId: RuntimeRequestId.make(record.id),
-              kind: "step" as const,
-              threadId: ThreadId.make(record.threadId),
-              text: cut(record.step),
-            },
-          ],
-    ),
-  ] satisfies ReadonlyArray<OpenCard>;
-  return { cards, requests, unread: !guard.ok || !steps.ok };
-});
 
 type Threads = ThreadManagement.ThreadManagementService["Service"];
 

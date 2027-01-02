@@ -26,7 +26,8 @@ import {
   unavailable,
 } from "../mcp/threadAccess.ts";
 import * as ChildPromptAnswer from "./childPromptAnswer.ts";
-import { listOpenCards, OpenCard, withdrawOpenCard, WithdrawSuccess } from "./openCards.ts";
+import { listOpenCards, withdrawOpenCard, WithdrawSuccess } from "./openCards.ts";
+import { OpenCard } from "./openCardsRead.ts";
 
 export const parameterFields = {
   decision: Schema.optional(
