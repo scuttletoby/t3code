@@ -1,0 +1,5 @@
+- Change: log-archive kit: `log-archive-user-install` replaces `install.py`, so fork-align's `userKits` can keep the log collector on each release. A failed install keeps the old collector running, and a job that is off stays off.
+- Why: a release brought the log writer but not its collector, so nothing confirmed receipts (#3404).
+- Setting: fork-align `userKits` (`{ "dir": "log-archive" }`)
+- Default: off; installed by hand or listed per machine
+- PR: [#3406](https://github.com/scuttletoby/t3code/issues/3406)

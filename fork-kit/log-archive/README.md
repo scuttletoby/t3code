@@ -15,8 +15,8 @@ must be its `provider` child. A different trace parent needs its own deployment.
 Do not point two collectors at the same archive.
 
 ```sh
-python3 -IB fork-kit/log-archive/bin/install.py
-python3 -IB fork-kit/log-archive/bin/install.py --apply
+python3 fork-kit/log-archive/bin/log-archive-user-install --dry-run
+python3 fork-kit/log-archive/bin/log-archive-user-install
 ```
 
 The first command only inventories. For a read-only fleet pass, run
@@ -26,11 +26,30 @@ Record logs present, enabled marker, writer database, collector inventory, legac
 index count and missing prefixes. An empty old index proves nothing about workload.
 An unreachable account is unknown. No credentials, names or log records belong in reports.
 
-Apply during the normal server update, before starting the new writer. The installer
-copies the collector by content hash and provisions the private marker directory
-and version-1 `producer.sqlite` before changing the schedule. Reapply after an
-interruption or a kit update. Provisioning preserves existing version-1 receipts.
-The installer leaves the server running.
+List the kit in fork-align's
+[`userKits`](../gardener/README.md#fork-align-every-repository-and-machine-on-the-latest-release)
+(`{ "dir": "log-archive" }`, with `"args": ["--logs", "~/logs"]` for a nondefault
+directory). The collector then follows each release. A server release brings only the
+writer, so a host that is not listed needs the second command by hand, before the new
+writer starts (#3406).
+
+The installer leaves the server running. In this order it:
+
+1. asks everything that can refuse: the platform, the log directory, systemd, the
+   existing job. Nothing is changed yet.
+2. copies the collector into a folder named for its content hash. Older copies stay.
+3. has the new copy provision the private marker directory and the version-1
+   `producer.sqlite`. Existing receipts are kept. A newer schema refuses the install.
+4. moves the job to the new copy.
+
+An error puts the job back as it was. After a stop half-way, run it again. An update
+leaves a job that is off as it is. A first install that fails in step 4 leaves the
+empty queue in place. A server started after that seals into it, loses nothing and
+raises the alarm below until the install works.
+
+On macOS, when the previous job cannot be stopped after the new one is loaded, the
+install fails and both stay. They share one lock. Run it again. Windows is refused
+(#3279).
 
 The existing polling command keeps running on the timer until **both** trace and
 provider have reported. Each stream without a heartbeat row reports
@@ -178,5 +197,6 @@ Both audit and collect take the collector lock and can publish and expire object
 
 ```sh
 python3 -IB fork-kit/log-archive/tests/archive.test.py
+python3 -IB fork-kit/log-archive/tests/install.test.py
 vp test run apps/server/src/provider/forkLogArchive.test.ts
 ```
