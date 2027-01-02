@@ -1,7 +1,8 @@
 {
   "tests": [
     "fork-kit/slot-filler/tests/catch-up.test.py",
-    "fork-kit/slot-filler/tests/filler.test.py"
+    "fork-kit/slot-filler/tests/filler.test.py",
+    "fork-kit/slot-filler/tests/install.test.py"
   ],
   "inputs": [
     {
@@ -41,9 +42,7 @@
         "apps/server/src/usage/UsagePacingGate.ts",
         "docs/fork/**",
         "fork-kit/agent-guards/lib/agent_guards/**",
-        "fork-kit/common/machine_file.py",
-        "fork-kit/common/measurement.py",
-        "fork-kit/common/pc_in_use.py",
+        "fork-kit/common/*.py",
         "fork-kit/slot-filler/**",
         "packages/shared/src/capacity/capacity-rule.json"
       ],
