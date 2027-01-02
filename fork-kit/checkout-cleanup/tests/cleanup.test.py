@@ -293,12 +293,16 @@ class Deletes(Case):
         with open(index, 'rb') as f:
             before = f.read()
         objects = self.git(main, 'count-objects', '-v')
+        self.assertEqual(tool.lacking(trees['edited'], ['not-there.txt', 'a.txt']), 'a.txt')
+        self.assertIsNone(tool.lacking(trees['gone'], ['a.txt']))           # no file, so nothing to compare
         for _ in range(2):                      # a second run says the same and is not red either
             code, text = self.run_tool()
             self.assertEqual((code, sorted(os.listdir(self.root))), (0, ['edited', 'gone', 'new', 'staged']), text)
-            self.assertIn(f'kept {trees["edited"]}: a file that is not as committed', text)
-            self.assertIn('lacks the committed one (a.txt)', text)
-            self.assertEqual(text.count('uncommitted or untracked changes'), 3, text)
+            # A newer git (2.56) tells this change without the committed content.
+            self.assertRegex(text, rf'kept {trees["edited"]}: (a file that is not as committed, .* \(a\.txt\)'
+                                   r'|uncommitted or untracked changes \(1: a\.txt)')
+            for name in ('gone', 'staged', 'new'):
+                self.assertIn(f'kept {trees[name]}: uncommitted or untracked changes', text)
         with open(index, 'rb') as f:
             self.assertEqual(f.read(), before)
         self.assertEqual(self.git(main, 'count-objects', '-v'), objects)
