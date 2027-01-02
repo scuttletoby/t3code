@@ -13,6 +13,7 @@ import {
   PROGRAM,
   reads,
   request,
+  say,
   setup,
   table,
   wait,
@@ -74,6 +75,14 @@ rows.push([
 ]);
 expect("killed in the middle: not closed by its own word", !cut.ok);
 expect("setup again finishes", row("setup again", setup(dir)).ok && act("check").ok);
+const timed = act("repair", { env: { LAB_TIMES: "1" } });
+say(
+  "where a repair spends its time",
+  timed.raw
+    .split("\n")
+    .filter((l) => l.startsWith("at "))
+    .join("; "),
+);
 act("undo");
 table([`${count} files`, "time", "says", "the account"], rows);
 end();

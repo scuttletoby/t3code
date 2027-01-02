@@ -15,6 +15,9 @@ private var steps = 0
 func step(_ name: String) {
   #if LAB
     steps += 1
+    if ProcessInfo.processInfo.environment["LAB_TIMES"] != nil {
+      FileHandle.standardError.write(Data("at \(Int(Date().timeIntervalSince(began) * 1000)) ms: \(name)\n".utf8))
+    }
     if ProcessInfo.processInfo.environment["LAB_CUT"] == "\(steps)" {
       FileHandle.standardError.write(Data("cut before step \(steps): \(name)\n".utf8))
       kill(getpid(), SIGKILL)

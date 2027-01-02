@@ -175,26 +175,7 @@ private func apply(_ state: inout State, pressed: String?) throws -> Report {
     if !state.above.contains(mark) { state.above.append(mark) }
   }
   try state.save()
-  step("close the folders")
-  // One change of the folder itself shuts the whole tree at once, whatever it holds.
-  for folder in state.folders {
-    guard let opened = Opened(folder.path) else { throw Reason.folderMissing(folder: folder.path) }
-    defer { close(opened.fd) }
-    if opened.number != folder.number { throw Reason.folderChanged(folder: folder.path) }
-    if opened.info.st_uid == 99 { fchown(opened.fd, state.personId, gid_t.max) }
-    guard fchmod(opened.fd, 0o700) == 0, refuse(opened.fd, Entry.everything, passedOn: true, state, free) else {
-      throw Reason.cannotClose(file: folder.path)
-    }
-  }
-  step("close every file")
-  for folder in state.folders {
-    guard let opened = Opened(folder.path) else { throw Reason.folderMissing(folder: folder.path) }
-    defer { close(opened.fd) }
-    let done = walk(opened.fd, folder.path, .close(person: state.personId), free: free.uid, guid: free.bytes, earlier: state.forget)
-    if let first = done.unseen.first { throw Reason.cannotLook(file: first) }
-    if let first = done.open.first ?? done.theirs.first { throw Reason.cannotClose(file: first) }
-    if let first = done.disks.first { throw Reason.fileOpen(file: first) }
-  }
+  try closeFolders(state, free)
   step("close the home folder and the folders above")
   for (path, rights) in marked {
     guard let opened = Opened(path) else { throw Reason.cannotLook(file: path) }
@@ -220,6 +201,29 @@ private func apply(_ state: inout State, pressed: String?) throws -> Report {
   step("finish")
   try state.save()
   return report
+}
+
+private func closeFolders(_ state: State, _ free: FreeAccount) throws {
+  step("close the folders")
+  // One change of the folder itself shuts the whole tree at once, whatever it holds.
+  for folder in state.folders {
+    guard let opened = Opened(folder.path) else { throw Reason.folderMissing(folder: folder.path) }
+    defer { close(opened.fd) }
+    if opened.number != folder.number { throw Reason.folderChanged(folder: folder.path) }
+    if opened.info.st_uid == 99 { fchown(opened.fd, state.personId, gid_t.max) }
+    guard fchmod(opened.fd, 0o700) == 0, refuse(opened.fd, Entry.everything, passedOn: true, state, free) else {
+      throw Reason.cannotClose(file: folder.path)
+    }
+  }
+  step("close every file")
+  for folder in state.folders {
+    guard let opened = Opened(folder.path) else { throw Reason.folderMissing(folder: folder.path) }
+    defer { close(opened.fd) }
+    let done = walk(opened.fd, folder.path, .close(person: state.personId), free: free.uid, guid: free.bytes, earlier: state.forget)
+    if let first = done.unseen.first { throw Reason.cannotLook(file: first) }
+    if let first = done.open.first ?? done.theirs.first { throw Reason.cannotClose(file: first) }
+    if let first = done.disks.first { throw Reason.fileOpen(file: first) }
+  }
 }
 
 private func drives(_ state: State) -> [Drive] {
@@ -383,6 +387,8 @@ func repair(pressed: String?) throws -> Report {
       if opened.number != folder.number { throw Reason.folderChanged(folder: folder.path) }
       try refuseDrive(opened.drive, of: folder.path)
     }
+    // First of all: what was moved in may still have a name outside. The rest takes seconds and looks here again.
+    if let free = state.free { try closeFolders(state, free) }
     return try apply(&state, pressed: pressed)
   }
 }
