@@ -25,7 +25,7 @@ case "$PROVIDER" in
     (curl -fsSL https://cli.kiro.dev/install | bash) >kiro.log 2>&1 || tail -5 kiro.log
     (curl -fsSL https://dev.meta.ai/install.sh | bash) >muse.log 2>&1 || tail -5 muse.log
     (curl -fsSL https://antigravity.google/cli/install.sh | bash) >agy.log 2>&1 || tail -5 agy.log
-    for p in kiro-cli muse agy; do f="$(find "$HOME/.local" "$HOME/.muse" /Applications -name "$p" 2>/dev/null | head -1)"; [ -n "$f" ] && cp -L "$f" others/ || echo "no $p"; done ;;
+    for p in kiro-cli muse agy; do f="$(find "$HOME/.local" "$HOME/.muse" /Applications -name "$p" 2>/dev/null | head -1 || true)"; [ -n "$f" ] && cp -L "$f" others/ || echo "no $p"; done ;;
   opencode) add opencode-ai ;;
   fx) os=linux; [ "$(uname -s)" = Darwin ] && os=macos; arch=$(uname -m | sed 's/arm64/aarch64/')
     curl -fsSL "https://releases.fx.sh/v0.0.21/fx-$os-$arch.tar.gz" | tar -xzf -
