@@ -82,9 +82,9 @@ each() { # chmod operation, entry, folder
 }
 missing() { # files without exactly our entry for the account that exists today
   local id; id=$(get uuid)
-  find -x "$1" ! -type l -print0 | xargs -0 ls -ledq | awk -v f="user:$FREE deny" '
+  find -x "$1" ! -type l -print0 | xargs -0 ls -ledq | awk -v f="user:$FREE " '
     /^[-dpsbc][-rwxsStT]{9}/ { if (seen && !ok) bad++; seen=1; ok=0; next }
-    /^ [0-9]+: / { if (index($0,f) && index($0,"read") + index($0,"list") && !/limit_inherit/) ok=1 ; if (/ allow /) allow++ }
+    /^ [0-9]+: / { if (index($0,f) && / deny (read|list),/ && /,chown/ && !/limit_inherit/) ok=1; if (/ allow /) allow++ }
     END { if (seen && !ok) bad++; printf "%d %d\n", bad, allow }'
 }
 protect() {
@@ -112,6 +112,8 @@ protect() {
   put state protected
   check || { put state broken; return 1; }
 }
+# macOS joins entries for one account into one line, in its own order.
+closed() { ls -led "$1" | grep -E "user:$FREE (inherited )?deny " | grep -qw "$2"; }
 refuse() { # places that cannot hold rights, or that are too wide to close
   local m; m=$(df "$1" | awk 'NR==2{ $1=$2=$3=$4=$5=$6=$7=$8=""; sub(/^ +/,""); print}')
   case "$1" in /|/Users|/Users/Shared|/Volumes|/Applications|/private|/private/*|"$(phome)"|"$(phome)"/Library*) echo "refused: too wide or not a project folder"; return 1;; esac
@@ -132,8 +134,8 @@ check() {
   [ "$(stat -f '%Su %Lp' "$d")" = "$(person) 700" ] || bad="$bad; folder open ($(stat -f '%Su %Lp' "$d"))"
   x=$(missing "$d"); [ "${x% *}" = 0 ] || bad="$bad; ${x% *} files without the entry"; [ "${x#* }" = 0 ] || bad="$bad; ${x#* } files open to somebody by an entry"
   x=$(find -x "$d" -user $FREE 2>/dev/null | wc -l | tr -d ' '); [ "$x" = 0 ] || bad="$bad; $x files belong to free time"
-  ls -led "$(phome)" | grep -q "user:$FREE deny list,search" || bad="$bad; home open"
-  while read -r p; do ls -led "$p" | grep -q "user:$FREE deny add_file" || bad="$bad; folder above open"; done < <(parents "$d")
+  closed "$(phome)" search || bad="$bad; home open"
+  while read -r p; do closed "$p" delete_child || bad="$bad; folder above open"; done < <(parents "$d")
   # The last word is a real try as the account itself.
   x=$(sudo -n -u $FREE /bin/ls "$d" 2>&1) && bad="$bad; free time can list it"
   x=$(find -x "$d" -type f -print -quit); [ -z "$x" ] || { sudo -n -u $FREE /bin/cat "$x" >/dev/null 2>&1 && bad="$bad; free time can read it"; }
@@ -148,7 +150,7 @@ stop() {
   local i left
   launchctl disable system/$JOB; launchctl bootout system/$JOB 2>/dev/null
   for i in $(seq 1 60); do
-    exists && { launchctl bootout user/$FID 2>/dev/null; crontab -u $FREE -r 2>/dev/null; sudo -n -u $FREE /bin/kill -KILL -1 2>/dev/null; }
+    exists && { launchctl bootout user/$FID 2>/dev/null; crontab -u $FREE -r 2>/dev/null; sudo -n -u $FREE /bin/kill -KILL -1; } 2>/dev/null
     left=$(running); [ -z "$left" ] && { sleep 0.3; left=$(running); }
     [ -z "$left" ] && { echo "stopped after round $i"; return 0; }
     kill -KILL $left 2>/dev/null; sleep 0.1

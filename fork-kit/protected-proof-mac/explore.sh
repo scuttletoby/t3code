@@ -1,18 +1,8 @@
 . /opt/lab/guard.sh
 s() { echo "--- $*"; "$@" 2>&1 | head -${H:-25}; }
-s sw_vers; s uname -m; s csrutil status; s fdesetup status; s id; s ls -lde ~ ~/.ssh ~/Library ~/Documents /Users /Users/Shared /Library /Library/Application\ Support /Applications /usr/local /usr/local/bin /opt /opt/homebrew/bin /Volumes /private/tmp /private/var/at
-s mdutil -a -s; s launchctl managername; s dscl . -list /Users UniqueID; s mount; s sudo systemsetup -getremotelogin; s sudo sysadminctl -secureTokenStatus runner
-s sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" 'select service,client,auth_value from access'
-s node -p process.execPath; s xcode-select -p; s which git npm pnpm claude codex
-sudo /opt/lab/account.sh install runner; echo "install $?"; LIST=1
-s dscl . -read /Users/t3free; s id t3free; s ls -lae /Users/t3free; s sudo launchctl print system/codes.t3.freetime
-d=~/projects/secret; mkdir -p $d/sub; echo MARK > $d/plan.txt; echo MARK > $d/locked.txt; chflags uchg $d/locked.txt; ln -s plan.txt $d/link; ls -lReO $d
-time sudo /opt/lab/account.sh protect $d; echo "protect $?"; echo new > $d/new.txt; mkdir $d/newdir; s ls -lReO $d; s ls -lde ~ ~/projects
-time sudo /opt/lab/account.sh check
-s sudo -u t3free cat $d/plan.txt; s sudo -u t3free ls ~
-sudo /opt/lab/account.sh undo; echo "undo $?"; s ls -lReO $d; s ls -lde ~ ~/projects
-for v in stop check; do echo "--- socket $v"; nc -U "/Library/Application Support/T3Code/protected/run/$v" </dev/null; done
-sudo /opt/lab/account.sh remove; echo "remove $?"; s ls /Users /Library/LaunchDaemons "/Library/Application Support/T3Code"; id t3free
-echo "--- snapshot"; s tmutil localsnapshot; s sudo tmutil localsnapshot; s tmutil listlocalsnapshots /
-echo "--- spotlight"; s sudo mdutil -i on /System/Volumes/Data; sleep 5; s mdutil -a -s
+clang -o /tmp/snapshot /opt/lab/snapshot.c; printf '<plist version="1.0"><dict><key>com.apple.developer.vfs.snapshot</key><true/></dict></plist>' > /tmp/e.plist
+s sudo /tmp/snapshot /System/Volumes/Data lab1; codesign -f -s - --entitlements /tmp/e.plist /tmp/snapshot; s sudo /tmp/snapshot /System/Volumes/Data lab2; s sudo diskutil apfs listSnapshots /System/Volumes/Data
+hdiutil create -size 300m -fs APFS -volname LabDisk /tmp/lab.dmg >/dev/null; hdiutil attach /tmp/lab.dmg; s sudo /tmp/snapshot /Volumes/LabDisk lab3; s sudo tmutil localsnapshot /Volumes/LabDisk; s diskutil info /Volumes/LabDisk; s mount
+echo S > /Volumes/LabDisk/f; s chmod +a "user:nobody deny read" /Volumes/LabDisk/f; s ls -led /Volumes/LabDisk /Volumes/LabDisk/f; s sudo -u nobody cat /Volumes/LabDisk/f
+s sudo diskutil enableOwnership /Volumes/LabDisk; s mount; s sudo -u nobody cat /Volumes/LabDisk/f
 exit 0
