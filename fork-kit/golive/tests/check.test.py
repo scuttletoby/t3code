@@ -677,6 +677,11 @@ class Refusals(CheckBase):
                 self.refused('free disk', 'need')
             with self.free_disk(lambda path: 2 * db):
                 self.assertEqual(self.check()[0], 0)
+        # A tiny clone works, but a restore's files would not be (no-copy-on-write folders): the restore's answer counts.
+        with mock.patch.object(coldcopy, 'supports_reflink', return_value=True), \
+                mock.patch.object(coldcopy, 'restores_by_reflink', return_value=False), \
+                self.free_disk(lambda path: 2 * db - 1):
+            self.refused('free disk', 'need')
         # With CoW reflink, copying shares extents so only database growth + tiny overhead + floor is needed.
         with mock.patch.object(coldcopy, 'supports_reflink', return_value=True):
             need = db + coldcopy.reflink_overhead(db)

@@ -430,7 +430,7 @@ def _prechecks(cfg, copy_dir, port, held):
     db_bytes = sum(e.get('bytes', 0) for e in files if e.get('path') in coldcopy._family(live.DATABASE))
     backup_parent = coldcopy._existing(cfg.backup_dir)
     floor, floor_why = coldcopy.floor_bytes(cfg, backup_parent)
-    reflink = coldcopy.supports_reflink(os.path.join(copy_dir, 'userdata'), backup_parent)
+    reflink = coldcopy.restores_by_reflink(backup_parent, os.path.dirname(os.path.normpath(copy_dir)), copy_dir)
     keep = None
     writes, why = space.start(db_bytes)
     if reflink:  # it shares the clone's and the restore's blocks; only what the migration and the server write is new

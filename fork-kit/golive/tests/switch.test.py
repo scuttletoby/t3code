@@ -78,7 +78,7 @@ class DiskSpace(unittest.TestCase):
 
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=fx._memory_folder())))
-        self.home, self.backups = root / 'home', root / 'backups'
+        self.home, self.backups, self.runtime = root / 'home', root / 'backups', root / 'home' / 'runtime'
         self.data, self.db = self.home / 'userdata', self.home / 'userdata' / live.DATABASE
         self.cfg = SimpleNamespace(home=str(self.home), backup_dir=str(self.backups), state_dir=str(root / 'state'),
                                    stage_dir=str(root / 'stage'), target_version=fx.TARGET)
@@ -92,11 +92,15 @@ class DiskSpace(unittest.TestCase):
         self.run = mock.Mock(id='test')
         self.floor, self.room, self.split, self.reflink = 5000, None, False, False
         for name, value in (('floor_bytes', lambda *_: (self.floor, 'floor')), ('_free_bytes', self.free),
-                            ('_device', lambda p: self.split and Path(p).is_relative_to(self.backups)),
+                            ('_device', self.disk),
                             ('supports_reflink', lambda *_: self.reflink), ('_syncfs', mock.Mock()),
                             ('_try_clonefile', lambda *_: False), ('_try_reflink_fd', lambda *_: False)):
             self.enterContext(mock.patch.object(coldcopy, name, value))
         self.enterContext(mock.patch.object(keptruntime, 'plan_keep', return_value=700))
+
+    def disk(self, path):
+        """The synthetic disk of a path: 'home', or that of a folder named in self.split."""
+        return next((d for d in self.split or () if Path(path).is_relative_to(getattr(self, d))), 'home')
 
     def free(self, path):
         if callable(self.room):
@@ -120,8 +124,7 @@ class DiskSpace(unittest.TestCase):
     def fits_exactly(self, need, check):
         """check() passes with exactly need[disk] free on each disk, and refuses with one byte less on any."""
         def room(path, short=None):
-            disk = 'backup' if self.split and Path(path).is_relative_to(self.backups) else 'home'
-            return need[disk] - (disk == short)
+            return need[self.disk(path)] - (self.disk(path) == short)
         self.room = room
         check()
         for disk in need:
@@ -137,9 +140,11 @@ class DiskSpace(unittest.TestCase):
         over = coldcopy.reflink_overhead(copy)
         grow = min(space.START, writes)
         # nocow: a tiny clone works, but new files in the home and beside the copies get different CoW flags (btrfs)
-        for split, reflink, floor, nocow in ((False, False, 5000, False), (True, False, 5000, False),
-                                             (False, True, 5000, False), (False, True, 1 << 40, False),
-                                             (False, False, 5000, True)):
+        both, runtime = ('backups',), ('runtime',)
+        for split, reflink, floor, nocow in (((), False, 5000, False), (both, False, 5000, False),
+                                             ((), True, 5000, False), ((), True, 1 << 40, False),
+                                             (runtime, False, 0, False), (runtime, True, 0, False),
+                                             ((), False, 5000, True)):
             with self.subTest(split=split, reflink=reflink, floor=floor, nocow=nocow):
                 self.split, self.reflink, self.floor = split, reflink or nocow, floor
                 if nocow:
@@ -148,19 +153,81 @@ class DiskSpace(unittest.TestCase):
                         coldcopy, '_nocow', lambda fd: os.path.samestat(os.fstat(fd), self.data.stat())))
                 # the kept runtime, the target, the migration; then the restore and the old runtime the update pruned
                 work, old = 700 + 300 + writes, 700
+                if split == runtime:  # both on that disk, with the margin there too
+                    work, old = work - 300, 0
                 left = (max(floor + 2 * coldcopy.reflink_overhead(back), back + old) if reflink
                         else floor + back + old)
                 cost = over if reflink else copy
-                need = {'home': work + left + (0 if split else cost)}
-                if split:
-                    need['backup'] = floor + cost
+                need = {'home': work + left + (0 if split == both else cost)}
+                if split == both:
+                    need['backups'] = floor + cost
+                if split == runtime:
+                    need['runtime'] = floor + 300 + 700 + space.ROLLBACK_MARGIN
                 self.fits_exactly(need, lambda: switch._disk(self.cfg, copy, 700, 300, runtime_bytes=700))
                 self.fits_exactly(need, lambda: switch._rollout_space_check(
                     self.cfg, fx.LIVE, False, has_migrations=True))
-                if split:  # the rehearsal and its restore, all on the backup disk
-                    need['backup'] = floor + 2 * copy + grow + copy + copy + grow + space.ROLLBACK_MARGIN
+                if split == runtime:  # a switch that began with no byte to spare: its way back fits, by the same sums
+                    # (the migration grew the database by all it may write)
+                    self.db.write_bytes(b'M' * (20000 + writes))
+                    self.fits_exactly({'home': back, 'runtime': 700 + space.ROLLBACK_MARGIN}, lambda: self.way_back(copy))
+                    self.db.write_bytes(b'A' * 20000)
+                if split == both:  # the rehearsal and its restore, all on the backup disk
+                    need['backups'] = floor + 2 * copy + grow + copy + copy + grow + space.ROLLBACK_MARGIN
                     self.fits_exactly(need, lambda: switch._rollout_space_check(
                         self.cfg, fx.LIVE, True, has_migrations=True))
+
+    def way_back(self, copy):
+        if why := space.way_back(self.cfg, 'copy', copy, 700):
+            raise journal.Refused(why)
+
+    def test_a_switch_or_rollout_without_room_for_the_way_back_names_what_restores_left(self):
+        kept = [self.data / f'{live.DATABASE}{coldcopy.ASIDE}2025010{n}T000000Z' for n in (1, 2)]
+        temp, mark = self.data / f'.{live.DATABASE}{coldcopy.RESTORE_TEMP}20250101T000000Z', \
+            self.data / coldcopy.RESTORE_MARK
+        for p in (*kept, temp):
+            p.write_bytes(b'K' * 2 * coldcopy.MB)
+        looks = {
+            'switch': lambda: switch._disk(self.cfg, 20100, 700, 300, runtime_bytes=700),
+            'last look': lambda: self.fail_with(switch._room_gone(self.cfg, {'room': lambda *_, **kw: switch._disk(
+                self.cfg, 20100, 0, 300, runtime_bytes=700, **kw)})),
+            'rollout': lambda: switch._rollout_space_check(self.cfg, fx.LIVE, False, has_migrations=True)}
+        for name, look in looks.items():
+            for record, full in ((None, 'home'), ('whole', 'home'), ('{', 'home'), (None, 'runtime')):
+                with self.subTest(name, record=record, full=full):
+                    self.split = ('runtime',)
+                    self.room = lambda path, full=full: 0 if self.disk(path) == full else 1 << 50
+                    mark.unlink(missing_ok=True)
+                    if record:
+                        mark.write_text(record if record == '{' else json.dumps(
+                            {'oldHome': [kept[0].name], 'copy': str(self.backups / 'x')}))
+                    with self.assertRaises(journal.Refused) as e:
+                        look()
+                    said, free = str(e.exception), kept[1:] if record == 'whole' else kept
+                    # no copy was read here: a temp file can be the last good one, so it is never to be removed
+                    self.assertNotIn('rm --', said)
+                    if full == 'runtime':
+                        self.assertNotIn(str(self.data), said)
+                    elif record == '{':
+                        self.assertIn(str(mark), said)
+                        self.assertNotIn('mv -n', said)
+                    else:
+                        self.assertIn(f'mv -n -- {shlex.join(map(str, [*free, temp]))} <', said)
+                        for p in (*kept, temp):
+                            self.assertIn(f'{p} (2.0 MB)', said)
+                        self.assertEqual('must stay until it is done: 2.0 MB: ' + str(kept[0]) in said, bool(record))
+
+    def fail_with(self, why):
+        raise journal.Refused(why)
+
+    def test_a_rollout_on_an_existing_copy_asks_for_what_its_restore_will_write(self):
+        source = self.source()
+        self.room = lambda _: 2 * space.ROLLBACK_MARGIN  # enough for clones, not for a rehearsal's plain restore too
+        for flag, fits in ((False, True), (True, False)):  # that copy's files have another no-copy-on-write flag
+            with self.subTest(flag=flag), mock.patch.object(
+                    coldcopy, 'supports_reflink', lambda src, _dst, flag=flag: not (flag and source in str(src))), \
+                    contextlib.nullcontext() if fits else self.assertRaisesRegex(journal.Refused, 'its restore|way back'):
+                self.floor = space.ROLLBACK_MARGIN
+                switch._rollout_space_check(self.cfg, fx.LIVE, True, existing_copy=source, has_migrations=True)
 
     def test_a_migration_counts_as_the_full_database_where_no_writes_are_counted(self):
         size = 50 * space.START

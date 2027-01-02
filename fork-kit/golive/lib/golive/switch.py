@@ -1373,7 +1373,7 @@ def _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=None, 
     copy_bytes = coldcopy._plan_total(cfg)
     db_bytes = live.database_bytes(cfg.home) or copy_bytes
     if reflink is None:
-        reflink = coldcopy.restores_by_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir)
+        reflink = coldcopy.restores_by_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir, existing_copy)
     try:
         keep_bytes = keptruntime.plan_keep(cfg, live_version, coldcopy.floor_bytes(cfg, cfg.state_dir)[0])
     except ValueError as e:

@@ -1500,6 +1500,21 @@ class Links(Base):
                 mock.patch.object(coldcopy, '_free_bytes', return_value=2 * db_bytes):  # below clone + 2*db + floor
             self.refused('needs', copy_dir=dest)
 
+    def test_the_restore_s_own_answer_says_whether_it_clones(self):
+        own = self.m.path('elsewhere/t3-copy')  # a copy outside the backup folder: the restore tries beside it
+        os.makedirs(os.path.dirname(own))
+        shutil.copytree(self.copy_dir, own)
+        asked = []
+
+        def answer(userdata, backup_dir, copy_dir=None):
+            asked.append((backup_dir, copy_dir))
+            return False
+        with mock.patch.object(coldcopy, 'supports_reflink', return_value=True), \
+                mock.patch.object(coldcopy, 'restores_by_reflink', answer), \
+                mock.patch.object(coldcopy, '_free_bytes', return_value=space.ROLLBACK_MARGIN):
+            self.refused('+ restore ', copy_dir=own)
+        self.assertEqual(asked, [(os.path.dirname(own), own)])
+
     def test_its_restore_keeps_the_whole_reserve_free(self):
         floor = coldcopy.floor_bytes(config.load(), self.m.backups)[0]
         with mock.patch.object(coldcopy, 'restore', side_effect=coldcopy.restore) as restore:

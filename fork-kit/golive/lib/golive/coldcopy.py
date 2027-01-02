@@ -1351,17 +1351,18 @@ def _restore_room(copy_dir, home, files, want, keep, prior, floor_bytes):
                       f'besides){held_note(home, prior)}')
 
 
-def held_note(home, prior):
+def held_note(home, prior, whole=True):
     """For every refusal for a restore's room: what earlier restores left in the home, its size and the step that clears
-    it; apart from that the kept files which the record `prior` of a restore stopped half-way names and must stay."""
+    it; apart from that the kept files which the record `prior` of a restore stopped half-way names and must stay.
+    whole: the copy was read and is good. Else a temp file may be the last good one: to be moved too, not removed."""
     userdata, kept = os.path.join(home, 'userdata'), kept_files(home)
     named = {os.path.join(userdata, n) for n in _record_names(prior)}
-    note = _room_note((), [k for k in kept if k[0] not in named])
+    temps = [(p, _size(p)) for p in (os.path.join(userdata, n) for n in _leftover_temps(userdata))]
+    note = _room_note((), [k for k in kept if k[0] not in named] + temps * (not whole))
     if named:
         note += ('; the record of the restore stopped half-way names these kept files (the old home, and what reruns '
                  f'kept): they must stay until it is done: {_sized([k for k in kept if k[0] in named])}')
-    temps = [(p, _size(p)) for p in (os.path.join(userdata, n) for n in _leftover_temps(userdata))]
-    if temps:
+    if temps and whole:
         note += (f'; {len(temps)} temp file(s) a stopped restore left, never the only copy of anything, hold '
                  f'{_sized(temps)}. To clear them: rm -- {shlex.join(p for p, _ in temps)}')
     return note
@@ -1387,16 +1388,6 @@ def _leftover_temps(userdata):
     home file it was being kept from is still there)."""
     return sorted(n for n in os.listdir(userdata) if n.startswith('.') and RESTORE_TEMP in n
                   and stat.S_ISREG(os.lstat(os.path.join(userdata, n)).st_mode))
-
-
-def clear_temps(userdata):
-    """Remove the leftover temp files (see _leftover_temps) of a home no T3 runs on; returns their names."""
-    cleaned = _leftover_temps(userdata)
-    for n in cleaned:
-        os.unlink(os.path.join(userdata, n))
-    if cleaned:
-        _syncfs(userdata)  # btrfs gives the space back only with its next commit
-    return cleaned
 
 
 def _to_keep(userdata, names, prior, files, want):
@@ -1517,7 +1508,11 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
         stale_kept = [n for n in _record_names(prior) if os.path.lexists(os.path.join(userdata, n))] if stale else []
         prior = None if stale else prior
         stamp, temps, kept, sums = _stamp(), {}, [], {}
-        cleaned = clear_temps(userdata)
+        cleaned = _leftover_temps(userdata)
+        for n in cleaned:
+            os.unlink(os.path.join(userdata, n))
+        if cleaned:
+            _syncfs(userdata)  # btrfs gives the space back only with its next commit
         keep, already = _to_keep(userdata, names, prior, files, want)  # nothing new in the others
         _restore_room(copy_dir, home, files, want, keep, prior, floor_bytes)
         made, left = [], [files[n]['bytes'] for n in want] + [_size(os.path.join(userdata, n)) for n in keep]
