@@ -74,9 +74,11 @@ object, so the list is exactly upstream's. Two upstream files hold the seam line
 `<ForkCalmHomeSettings />` on the General settings page. Upstream's keyboard jump shortcuts still
 count upstream's order.
 
-The phone sets roles in the same place, below the switch: **Thread roles** (one section per connected
-machine that has the setting, with the machine's name when there are several). Each row is a role:
-the assistant, then one orchestrator per project that is not archived (a scratch project gets none),
-then any other pointer (an archived or unknown project), so it can be removed. A row names the
-thread that holds it, or None, and the same mark as the web list when that thread cannot hold it now.
-NEWTEXT
+The phone lists the roles in the same place, below the switch: **Thread roles** (one section per
+connected machine that has the setting, with the machine's name when there are several), a row per
+pointer with the thread that holds it and the same mark as the web list when it cannot hold it now.
+Tapping a row offers Remove role, which clears that one pointer; the assistant T3 keeps and a machine
+whose settings this phone may not change only show. A role is given in one place, the thread's menu
+(**Role**, [server.threadRoles.md](server.threadRoles.md)): press and hold a thread row, or tap the
+thread's title. The list rules (`roleListEntries`) live in
+`@t3tools/client-runtime/state/thread-roles`, shared with the web Settings list.

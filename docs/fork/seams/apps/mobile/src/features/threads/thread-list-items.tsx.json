@@ -1,0 +1,10 @@
+{
+  "why": "A thread row's long-press menu gets the Role entry, the same as on the web (#3308; fork/calmSidebar/forkThreadRoleMenu.ts): one import, one hook call, the entry after Rename, its dependency and its pick.",
+  "added": [
+    "import * as ForkRoles from \"../../fork/calmSidebar/forkThreadRoleMenu\"; // Fork (thread roles)",
+    "const forkRole = ForkRoles.useForkRoleMenuActions(thread); // Fork (thread roles)",
+    "...forkRole, // Fork (thread roles)",
+    "forkRole, // Fork (thread roles)",
+    "if (ForkRoles.runIfForkRolePick(thread, nativeEvent.event)) return; // Fork (thread roles)"
+  ]
+}

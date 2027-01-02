@@ -1,0 +1,5 @@
+- Change: Role in a thread's menu works the same everywhere: the sidebar, the thread title, a thread pinned in the side panel and both mobile apps. A role that cannot be set is greyed out with the reason, a sub-orchestrator can work under any project's orchestrator, and replacing an orchestrator keeps its sub-orchestrators and gardener. The phone's Thread roles list only shows and removes roles now.
+- Why: The entry sat at the end of a long menu, was missing without a word for some threads and on phones, and the phone had a second, different way to set a role.
+- Setting: none
+- Default: always
+- PR: [#3308](https://github.com/scuttletoby/t3code/issues/3308)
