@@ -1432,19 +1432,19 @@ def watch():
     person = person_of(record)
     os.makedirs(RUN, 0o755, exist_ok=True)
     fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
-    known, roots, full = {}, {}, []  # by the number the kernel gives each watched folder
+    known, roots, full = {}, {}, set()  # by the number the kernel gives each watched folder
     # All programs of root share one allowance. Without any left, sshd lets nobody in and systemctl hangs: half stays free.
     most = int(text_of("/proc/sys/fs/inotify/max_user_watches") or 8192) // 2
 
     def add(folder, path, mask):
         if len(known) >= most:
-            full.append(path)
+            full.add(path)
             return -1
         number = libc.inotify_add_watch(fd, os.fsencode(it(folder)), mask | 0x01000000)  # IN_ONLYDIR
         if number >= 0:
             known[number] = path
         elif ctypes.get_errno() not in GONE:
-            full.append(path)
+            full.add(path)
         return number
 
     def round_of(path):
@@ -1498,7 +1498,8 @@ def watch():
         write(WATCHING, "a folder is not there"); sys.stderr.write("%s\n" % e)
         answer_to("test", [])  # refuses and stops Free time; the regular test starts this again when the folder is back
         return
-    write(WATCHING, "too many folders: %d are not watched" % len(full) if full else "yes")
+    told = lambda: write(WATCHING, "too many folders: %d are not watched" % len(full) if full else "yes")
+    told(); missed = len(full)
     fire = None
     with contextlib.suppress(OSError):
         fire = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_CLOEXEC, 12); fire.bind((0, 1 << 6))  # the group of nftables
@@ -1544,6 +1545,8 @@ def watch():
                 need["test"] = need["test"] or number in roots
             elif path and mask & (IN_CREATE | IN_MOVED_TO) and not COPY.match(name) and any(inside(path, top) for top in tops):
                 arrived(path, name)
+        if len(full) != missed:
+            told(); missed = len(full)
 
 
 # ---------------------------------------------------------------- who asks

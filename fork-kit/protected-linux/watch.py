@@ -78,5 +78,6 @@ program("test"); expect("the regular test starts the watcher again", sh("systemc
 most = open("/proc/sys/fs/inotify/max_user_watches").read().strip(); [os.makedirs(P2 + "/many/%d" % i) for i in range(300)]; sh("sysctl -q fs.inotify.max_user_watches=200; systemctl restart t3code-watch; sleep 3"); r = by_socket("check")
 taken = sh("cat /proc/$(systemctl show t3code-watch -p MainPID --value)/fdinfo/* | grep -c '^inotify wd'")[1]
 expect("too many folders to watch: said", good(r) and "watcher-off" in str(r), why(r)); expect("  and half of what root may watch stays free for everybody else", taken == "100", "%s of 200 taken" % taken)
+text = lambda: open("/run/t3code-protect/watching").read(); was = text(); os.makedirs(P2 + "/many/later"); t = until(lambda: text() != was, 10); expect("  a folder that arrives later is counted too", t is not None, [was, text()])
 sh("sysctl -q fs.inotify.max_user_watches=" + most)  # with too few nobody can sign in any more
 r = lab.undo(); expect("undo", good(r), why(r)); lab.finish()
