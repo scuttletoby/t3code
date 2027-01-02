@@ -661,6 +661,20 @@ class SlotCounting(Base):
         self.assertEqual(counts['north'], {'agents': 1, 'writers': 1})   # unknown kind counts as a writer
         self.assertEqual(counts[None], {'agents': 1, 'writers': 1})      # an environment no machine names
 
+    def test_a_child_woken_by_a_message_keeps_the_kind_of_its_newest_start(self):
+        """#2685: the message starts a new task in the same thread; no record of the thread: a writer, as before."""
+        f = sf.Filler(self.cfg, self.w)
+        os.makedirs(os.path.join(self.q, 'started'))
+        for name, rec in (('b', {'kind': 'lens', 'taskId': 't2', 'childThreadId': 'th', 'startedAt': '2026-12-02T00:00:00Z'}),
+                          ('a', {'kind': 'writer', 'taskId': 't1', 'childThreadId': 'th', 'startedAt': '2026-12-01T00:00:00Z'}),
+                          ('old', {'kind': 'lens', 'taskId': 't0', 'childThreadId': None})):
+            with open(os.path.join(self.q, 'started', name + '.json'), 'w') as fh:
+                json.dump(dict(rec, id=name), fh)
+        live = {'status': 'running', 'live': True, 'environmentId': None}
+        self.assertEqual(f.count([dict(live, taskId='sent', childThreadId='th')])['local'], {'agents': 1, 'writers': 0})
+        self.assertEqual(f.count([dict(live, taskId='x', childThreadId='other'), dict(live, taskId='y')])['local'],
+                         {'agents': 2, 'writers': 2})
+
     def test_children_already_running_take_their_slots(self):
         self.w.api.live = [{'taskId': f'x{i}', 'status': 'running', 'live': True, 'environmentId': None}
                            for i in range(3)]

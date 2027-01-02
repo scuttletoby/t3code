@@ -1435,6 +1435,16 @@ class TestJobs(unittest.TestCase):
         self.assertIn('without --kind is not enough', self.g.decide('heavy vitest run', self.tmp))
         self.assertIn('"test" script of', self.g.decide('npm test', self.tmp))
 
+    def test_a_playwright_run_is_a_bigger_job_of_its_own_kind(self):
+        """#2840: half a GB a worker; several runs at once took 4.8 GB in one agent's session."""
+        for cmd in ('playwright test', 'npx playwright test a.spec.ts --workers=1', 'pnpm exec playwright test',
+                    'pnpm playwright test'):
+            with self.subTest(cmd=cmd):
+                self.assertIn(f'`heavy --kind test.playwright --mb 2304 -- {cmd}`', self.g.decide(cmd, self.tmp) or '')
+        for cmd in ('npx playwright install chromium', 'playwright test --help',
+                    'heavy --kind test.playwright --mb 2304 -- npx playwright test'):
+            self.assertIsNone(self.g.decide(cmd, self.tmp), cmd)
+
     def test_a_test_run_already_in_a_heavy_job_passes_so_nothing_is_wrapped_twice(self):
         for cmd in ('heavy --kind test --mb 1024 -- vitest run a.test.ts', 'heavy --kind=test.unit pytest -q',
                     'heavy --kind test --step unit --wait 600 -- timeout 600 python3 -B tools/x.test.py',
@@ -1514,6 +1524,7 @@ class TypecheckJobs(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix='rule-guard-tests-')
         with open(os.path.join(cls.tmp, 'package.json'), 'w') as f:
             json.dump({'scripts': {'check': 'vp run --filter m typecheck && effect-tsgo vp check',
+                                   'check:changed': 'node scripts/check-changed.ts',
                                    'tc:job': 'heavy --kind typecheck -- tsc --noEmit', 'fmt': 'vp fmt'}}, f)
         with heavy_on_path(cls.tmp):
             cls.g = fx.load_hook('rule-guard', fx.machine_file(cls.tmp, {'ruleGuard': {'typecheckJobs': True}}))
@@ -1528,7 +1539,7 @@ class TypecheckJobs(unittest.TestCase):
                           'npx effect-tsgo tsc --noEmit -p tsconfig.json'),
                          ('npx tsc --noEmit', 'npx tsc --noEmit'), ('tsgo -p .', 'tsgo -p .'),
                          ('effect-tsgo tsc@next --build', 'effect-tsgo tsc@next --build'),
-                         ('vp lint src/a.ts', 'vp lint src/a.ts'), ('vp run check src/a.ts', 'vp run check src/a.ts'),
+                         ('vp lint src', 'vp lint src'), ('vp run check src/a.ts', 'vp run check src/a.ts'),
                          ('vp run --filter x typecheck', 'vp run --filter x typecheck'),
                          ('timeout 900 heavy --wait 60 -- effect-tsgo vp check a.ts', 'effect-tsgo vp check a.ts')):
             with self.subTest(cmd=cmd):
@@ -1537,6 +1548,19 @@ class TypecheckJobs(unittest.TestCase):
                 self.assertIn('typecheck job', why)
                 self.assertIn(f'`heavy --kind typecheck -- {run}`', why)
         self.assertIn('without --kind is not enough', self.g.decide('heavy tsc', self.tmp))
+
+    def test_a_lint_of_named_files_and_the_forks_lint_scripts_get_their_own_smaller_job(self):
+        """#2840: one file's lint (1.3 GB) must not reserve what the whole repo's check learned (6 GB)."""
+        for cmd, job in (('vp lint src/a.ts', 'typecheck.files --mb 1536'),
+                         ('npx effect-tsgo vp lint --quiet src/a.tsx b.ts', 'typecheck.files --mb 1536'),
+                         ('node scripts/lint-staged.ts a.ts', 'typecheck.files --mb 1536'),
+                         ('node scripts/check-changed.ts', 'typecheck.changed --mb 5248'),
+                         ('vp run check:changed', 'typecheck.changed --mb 5248')):
+            with self.subTest(cmd=cmd):
+                self.assertIn(f'`heavy --kind {job} -- {cmd}`', self.g.decide(cmd, self.tmp) or '')
+                self.assertIsNone(self.g.decide(f'heavy --kind {job} -- {cmd}', self.tmp))
+        for cmd in ('node --check scripts/check-changed.test.ts', 'cat scripts/check-changed.ts'):
+            self.assertIsNone(self.g.decide(cmd, self.tmp), cmd)
 
     def test_a_type_check_in_a_heavy_job_or_no_type_check_passes(self):
         for cmd in ('heavy --kind typecheck -- npx effect-tsgo tsc --noEmit', 'heavy --kind=test -- vp lint a.ts',
@@ -1601,6 +1625,19 @@ class RenderJobs(unittest.TestCase):
             'blender -b -P room.py -- --help')] + [   # behind `--`: the scene script's own argument
             ('X=1 blender -b a.blend -a', 'blender -b a.blend -a'),
             ('heavy --mb 900 -- blender -b a.blend -a', 'blender -b a.blend -a')])
+
+    def test_headless_chrome_is_a_small_job_and_a_custom_list_replaces_the_row(self):
+        """#2840: one page takes up to 0.5 GB, so its job is small; a loop of them in one session took 6 GB."""
+        for cmd in ('chromium --headless=new --screenshot=a.png a.html', '/opt/google/chrome/chrome --no-sandbox --headless a',
+                    'google-chrome-stable --headless --dump-dom a', '~/x/chrome-headless-shell --screenshot a.html'):
+            with self.subTest(cmd=cmd):
+                self.assertIn('`heavy --kind render.page --mb 640 -- ', self.g.decide(cmd, self.tmp) or '')
+        self.assertIsNotNone(self.g.decide('for i in 1 2; do chromium --headless --screenshot=$i.png a.html; done', self.tmp))
+        for cmd in ('chromium a.html', 'chromium --version', 'pkill chrome', 'conhost.exe --headless x',
+                    'heavy --kind render.page --mb 640 -- chromium --headless a.html'):
+            self.assertIsNone(self.g.decide(cmd, self.tmp), cmd)
+        with mock.patch.dict(self.g.SETTINGS, {'renderCommands': [{'words': ['blender', '-b']}]}):
+            self.assertIsNone(self.g.decide('chromium --headless a.html', self.tmp))
 
     def test_a_render_a_script_starts_is_refused_with_the_script_as_the_job(self):
         self.assert_refused([

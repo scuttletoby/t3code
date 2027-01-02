@@ -558,7 +558,7 @@ In a checkout: the files changed against REF (default the remote's default branc
 and age are printed), from its merge-base: commits, staged, unstaged and new files; deleted ones skipped) are
 formatted (vp fmt), then linted (vp lint), with the vp of the checkout's package.json `check` script, which CI runs:
 the words before its `vp check` come first (`effect-tsgo vp lint` where it is `effect-tsgo vp check`); the lint, which
-type checks where the lint config has typeAware, runs as a heavy job (heavy --kind typecheck) where the machine file's
+type checks where the lint config has typeAware, runs as a heavy job (heavy --kind typecheck.files) where the machine file's
 ruleGuard.typecheckJobs is on (never bare: without `heavy` on PATH it fails). Changes to catalog inputs also run
 node scripts/i18n-check.ts, including with --push. Then the fork checks behind most "Fork checks" reds run as that workflow
 runs them (.github/workflows/fork-checks.yml at REF, with REF's scripts): the schema check, the upstream-files check
@@ -1123,7 +1123,7 @@ def test_job(part='testJobs'):
     """The words before a test command (#1538): `heavy --kind K --mb N --` where the machine file's
     ruleGuard.testJobs is on (heavy works for this machine's agents), [] where it is off, None where it is on and no
     heavy is on PATH (the tests do not run: never bare). part='typecheckJobs': the same for vp's lint, which type
-    checks (`heavy --kind <typecheckKind> --`, no --mb: the kind's learned need)."""
+    checks: changed files only, so as rule-guard prices a lint of named files (config.LINT_FILES, #2840)."""
     from agent_guards import config
     settings, _problem = config.load('ruleGuard')
     if not settings[part]:
@@ -1132,7 +1132,7 @@ def test_job(part='testJobs'):
     if not heavy:
         return None
     if part == 'typecheckJobs':
-        return [heavy, '--kind', settings['typecheckKind'], '--']
+        return [heavy, '--kind', config.LINT_FILES['kind'], '--mb', str(config.LINT_FILES['mb']), '--']
     return [heavy, '--kind', settings['testKind'], '--mb', str(settings['testMb']), '--']
 
 
