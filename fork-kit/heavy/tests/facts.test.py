@@ -5115,6 +5115,39 @@ class Kinds(Case):
         self.assertEqual(d['queue'], {'running': 6, 'waiting': 0, 'agents': 0})
         self.assertEqual(d['memory']['owedMb'], 5 * (self.cost(self.JOB) - 10) + self.cost('job-test') - 10)
 
+    def test_an_admitted_plain_job_counts_once_before_during_and_after_its_scope_is_made(self):
+        # #3367: until systemd has made its scope, only the note its heavy holds says a plain job runs
+        hq = hf.kit_load.load('heavy_queue', 'lib/heavy_queue.py', hf.__file__)
+        queue, scope = os.path.join(self.m.queue, 'heavy.slice'), 'heavy-sh-0a1b2c3d.scope'
+        folder = f'{MANAGER}/heavy.slice/{scope}'
+
+        def ask():
+            d = self.facts('--mb', '64', '--fresh')[1]
+            return d['queue']['running'], d['memory']['owedMb']
+        whole = (1, self.cost(self.JOB))
+        self.assertEqual(ask(), (0, 0))
+        note = hq.Starting(queue, scope)
+        self.assertEqual(ask(), whole, 'no scope yet')
+        os.makedirs(self.m.root + folder)
+        self.assertEqual(ask(), whole, 'the scope has no memory.stat yet')
+        self.m.write(folder + '/memory.stat', f'anon {10 * MB}\nshmem 0\n')
+        self.assertEqual(ask(), (1, self.cost(self.JOB) - 10), 'the scope and the note: one job')
+        note.end()
+        note.end()
+        self.assertEqual(ask(), (1, self.cost(self.JOB) - 10))
+        self.assertEqual(os.listdir(queue), [])
+
+    def test_the_note_of_a_killed_heavy_counts_for_nothing_and_the_next_job_deletes_it(self):
+        hq = hf.kit_load.load('heavy_queue', 'lib/heavy_queue.py', hf.__file__)
+        queue = os.path.join(self.m.queue, 'heavy.slice')
+        for name in ('s-heavy-dead-0a1b2c3d.scope', 's-heavy-half-0a1b2c3d.scope.new'):     # killed while starting
+            open(os.path.join(queue, name), 'w').close()
+        self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['queue']['running'], 0)
+        one, two = (hq.Starting(queue, f'heavy-{n}-0a1b2c3d.scope') for n in ('one', 'two'))
+        self.assertEqual(sorted(os.listdir(queue)), ['s-heavy-one-0a1b2c3d.scope', 's-heavy-two-0a1b2c3d.scope'])
+        self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['queue']['running'], 2)
+        one.end(), two.end()
+
     def test_with_a_kind_the_rule_alone_decides_even_for_a_declared_size(self):
         # the queue asks `heavy facts --kind K --mb N`: free is exactly the rule's admit, with no stricter check of
         # its own. Free here is 12288 - 1639 = 10649; a build declaring 10700 does not fit it, but it is the first

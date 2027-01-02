@@ -154,7 +154,9 @@ nested heavy (the outer one holds the room). Anything but a clear "free" (busy, 
 answer) is not free. It is one check with `t3-capacity`'s (`lib/heavy_facts.py` `checked`), so a NOT OK holds 20 s
 for the same question in heavy too, whichever of them read it (below). Two waiters without `--kind` are admitted one
 at a time: each asks under the user's queue lock, and one told free keeps the lock until `heavy facts` can count
-its new scope (at most 5 s), so both never take the same room. While it runs, a job without `--kind` owes
+its new scope (at most 5 s), so both never take the same room. Until that scope is there, a note in the queue folder
+(`s-<scope>`, live while its heavy holds it) makes `heavy facts` count the job with its whole cost, so an agent start
+or `t3-capacity` asked in that moment does not take its room either (#3367). While it runs, a job without `--kind` owes
 `unknownKinds.job`'s whole cost (3072 MB with the shipped rule) less what it uses, and that debt refuses other
 callers: a wrapper that runs tests or builds passes its kind (`heavy --kind test ...`, a sub-kind like `test.unit`
 too), and its command does not gate itself on `t3-capacity` again (`until t3-capacity N; do sleep ...; done` inside

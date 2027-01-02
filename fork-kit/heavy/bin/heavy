@@ -1802,7 +1802,7 @@ def run_once(argv, cfg, job, attempt=0, call=None):
     grace = cfg['grace_seconds']
     unit = unit_name(argv[0], keep)
     env[b'HEAVY_SCOPE'] = unit.encode()
-    queue = ticket = sampler = child_mask = admission = None
+    queue = ticket = sampler = child_mask = admission = starting = None
     if not nested and not (job is not None and job['kind']):
         # #866: a job without --kind waits for the machine's capacity rule too (a queued one asks it in the queue)
         hq = queue_module()
@@ -1820,7 +1820,9 @@ def run_once(argv, cfg, job, attempt=0, call=None):
             try:
                 hq.capacity_wait(lambda: check(None, None)[:2], (job or {}).get('wait', DEFAULT_WAIT),
                                  settings['pollSeconds'], lock=admission)
+                starting = hq.Starting(admission.box.queue_dir, unit)
             except OSError as e:
+                admission.drop()
                 say(f'memory queue: {e}; not running {argv[0]}')
                 return 1
             except hq.GaveUp as e:
@@ -1929,7 +1931,8 @@ def run_once(argv, cfg, job, attempt=0, call=None):
     if admission is not None:
         def started(child):
             try:
-                scope_counted(admission.box, unit, child)
+                if scope_counted(admission.box, unit, child):
+                    starting.end()      # else it stays until the job ends: heavy facts counts the job once either way
             finally:
                 admission.drop()
     try:
@@ -1938,6 +1941,7 @@ def run_once(argv, cfg, job, attempt=0, call=None):
                          queued=(queue, ticket) if ticket and not keep and settings.get('restartableKinds') else None)
     finally:
         if admission is not None:
+            starting.end()
             admission.drop()
         if ticket is not None:
             hq.release(queue, ticket)
