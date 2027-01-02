@@ -636,7 +636,6 @@ export function buildThreadActionMenuItems(
           },
         ]
       : []),
-    ...ForkRoleMenu.threadRoleMenuItems(state.forkThreadRole), // Fork (calm sidebar)
     ...(state.hasCompletedRun && !state.isRunning
       ? [{ id: "mark-unread" as const, label: resolve(msg("Mark unread")), icon: "mail-open" }]
       : []),
@@ -695,6 +694,7 @@ export function buildThreadActionMenuItems(
           },
         ]
       : []),
+    ...ForkRoleMenu.threadRoleMenuItems(state.forkThreadRole), // Fork (calm sidebar)
     ...ForkHandoffMenu.handOffNowItems(state.forkHandoff, resolve), // Fork (HO5)
     ...ForkMcpMenu.mcpProfileMenuItems(state.forkMcpProfile), // Fork (MCP profile)
     ...ForkAccountRuleMenu.accountRuleMenuItems(state.forkAccountRule), // Fork (account order)
