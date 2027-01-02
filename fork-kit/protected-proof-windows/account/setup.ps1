@@ -49,6 +49,16 @@ public static class Lab {
       // Protected or not is said in the call itself: 0x20000000 takes rights from above, 0x80000000 does not.
       int info = 4 | ((d.ControlFlags & ControlFlags.DiscretionaryAclProtected) != 0 ? unchecked((int)0x80000000) : 0x20000000);
       if (SetFileSecurityW(p, info, b)) ok++; else bad++; } return "restored " + ok + " gone " + gone + " failed " + bad; }
+  // Clears rights of their own below the folder. What may not be changed (made by the free-time account) is replaced by a copy.
+  public static List<string> Fix(string root, string[] allowed) {
+    var said = new List<string>(); int cleared = 0;
+    for (int round = 0; round < 3; round++) { var bad = Scan(root, allowed); int n = 0;
+      foreach (var x in bad) { if (!x.StartsWith("open ")) continue; var p = x.Substring(5); if (p == root) { said.Add("the folder itself is open"); continue; } n++;
+        try { if (Directory.Exists(p)) { var d = new DirectorySecurity(); d.SetAccessRuleProtection(false, false); Directory.SetAccessControl(p, d); }
+              else { var f = new FileSecurity(); f.SetAccessRuleProtection(false, false); File.SetAccessControl(p, f); } cleared++; }
+        catch (UnauthorizedAccessException) { if (File.Exists(p)) { File.Copy(p, p + ".t3new"); File.Delete(p); File.Move(p + ".t3new", p); said.Add("replaced " + p); } else said.Add("cannot change " + p); } }
+      if (n == 0) break; }
+    said.Add("cleared " + cleared); return said; }
   static void Check(string p, bool dir, HashSet<string> ok, List<string> bad) {
     FileSystemSecurity s = dir ? (FileSystemSecurity)new DirectorySecurity(p, AccessControlSections.Access) : new FileSecurity(p, AccessControlSections.Access);
     foreach (FileSystemAccessRule r in s.GetAccessRules(true, true, typeof(SecurityIdentifier)))
@@ -59,6 +69,13 @@ public static class Lab {
 $Me = if ($env:LAB_PERSON_SID) { $env:LAB_PERSON_SID } else { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
 $Sys = "C:\Program Files\T3Protect"
 function FreeSid { (Get-LocalUser $Name -ErrorAction SilentlyContinue).SID.Value }
+function Close-Folder {
+    # The whole list is written, not changed: rights that carry no "inherited" mark would stay otherwise (seen on Windows 11).
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorSddlForm("D:P(D;OICI;FA;;;$(FreeSid))(A;OICI;FA;;;$Me)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", "Access")
+    [IO.Directory]::SetAccessControl($Folder, $acl)
+    [Lab]::Fix($Folder, @($Me, "S-1-5-18", "S-1-5-32-544"))
+}
 switch ($Action) {
   "install" {
     $bytes = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
@@ -103,9 +120,7 @@ Set-Content 'C:\ProgramData\T3Protect\stopped.txt' "left=`$(`$mine.Count) rounds
     New-Item -ItemType Directory -Force $Keep | Out-Null
     $save = Join-Path $Keep "before.txt"
     if (-not (Test-Path $save)) { [void][Lab]::Save($Folder, "$save.part"); Move-Item "$save.part" $save }
-    icacls $Folder /inheritance:r /grant:r "*${Me}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /deny "*$(FreeSid):(OI)(CI)F" /Q | Out-Null
-    # Files and folders with rights of their own stay open otherwise (also the ones Windows made without the "inherited" mark).
-    icacls "$Folder\*" /reset /T /C /L /Q | Out-Null
+    Close-Folder
   }
   "parents" {
     # The folders above: the free-time account may not rename or delete them, so nobody can put another folder in this place.
@@ -125,8 +140,7 @@ Set-Content 'C:\ProgramData\T3Protect\stopped.txt' "left=`$(`$mine.Count) rounds
   }
   "right" { [Lab]::Right($Folder, "SeBatchLogonRight", $true) }
   "scan" { @([Lab]::Scan($Folder, @($Me, "S-1-5-18", "S-1-5-32-544"))) | ForEach-Object { $_ } }
-  "repair" { foreach ($x in [Lab]::Scan($Folder, @($Me, "S-1-5-18", "S-1-5-32-544"))) { if ($x.StartsWith("open ")) { $f = $x.Substring(5); icacls $f /reset /Q 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0 -and (Test-Path -LiteralPath $f -PathType Leaf)) { [IO.File]::Copy($f, "$f.t3new"); [IO.File]::Delete($f); [IO.File]::Move("$f.t3new", $f); "replaced $f" } } } }
+  "repair" { Close-Folder } # never "reset" the folder itself: that opens it
   "unprotect" {
     $save = Join-Path $Keep "before.txt"
     icacls $Folder /reset /T /C /L /Q | Out-Null
