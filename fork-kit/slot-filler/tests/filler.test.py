@@ -1699,6 +1699,70 @@ class PerAccountCap(Base):
                 self.run_filler()
         self.assertEqual(self.started_ids(), ['w-False', 'w-True'])
 
+    def test_an_account_with_limit_0_is_closed_at_any_reading_and_for_every_provider(self):
+        """The usage guard's rule (t3_codex_usage.closed_problem, #3303): 0 is closed, not full."""
+        self.cfg['machines']['local']['providers'] = {'codex': ['codex_a', 'codex_b'], 'antigravity': 'antigravity'}
+        u = self.cfg['usage']
+        neon = [{'id': 'gemini-weekly', 'usedPercent': 0, 'resetsAt': '2026-11-25T00:00:00Z'}]
+        for account, provider, model, windows in (('claudeAgent', 'claude', 'claude-opus-5-5', None),
+                                                  ('codex_a', 'codex', 'test-model', None),
+                                                  ('antigravity', 'antigravity', 'gemini-4-neon', neon)):
+            for reading in ('fresh', 'stale', 'missing'):
+                with self.subTest(account=account, reading=reading):
+                    self.meter(account, 0, age_min=5 if reading == 'fresh' else 900, windows=windows)
+                    if reading == 'missing':
+                        os.unlink(os.path.join(self.caches, account + '.json'))
+                    u['maxUsedPercentByAccount'] = {account: 0}
+                    why = sf.Filler(self.cfg, self.w).usage('local', account, model, provider=provider)
+                    self.assertIn(f'{account} is closed for agents', why)
+                    u['maxUsedPercentByAccount'] = {}
+                    why = sf.Filler(self.cfg, self.w).usage('local', account, model, provider=provider)
+                    self.assertNotIn('closed', why or '')
+                    self.assertEqual(why is None, reading == 'fresh')
+        # The meter a linked machine's account maps to is the account; a Codex account is closed there by its own id.
+        u['maxUsedPercentByAccount'] = {'claude-north': 0, 'codex_a': 0}
+        north = sf.Filler(self.cfg, self.w)
+        self.assertIn('claude-north is closed', north.usage('north', 'claudeAgent', 'claude-opus-5-5'))
+        self.assertIn('codex_a is closed', north.usage('north', 'codex_a', 'test-model', provider='codex'))
+        # Codex reports no windows for some plans: no reading to be full, closed all the same, also for a reader
+        # that an older caller asks.
+        self.write('caches/codex_a.json', json.dumps({'usageLimits': {'unavailable': {'reason': 'unsupported'}}}))
+        for ask in (sf.t3_codex_usage.local_problem, lambda c, i, n: sf.t3_codex_usage.usage_problem(c, None, i, n)):
+            self.assertIn('codex_a is closed', ask(u, 'codex_a', NOW))
+
+    def test_a_project_limit_of_0_closes_the_account_for_its_items_and_100_opens_none(self):
+        self.meter('claudeAgent', 10)
+        self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib'}]
+        self.w.api.own = {'thread-lib': []}
+        project = {'name': 'lib', 'repos': ['example/lib'], 'maxUsedPercent': {'claudeAgent': 0}}
+        self.cfg['usage']['reserve'] = {'exemptProjects': [project]}
+        self.item('w-app', machines=['local'])
+        self.item('w-lib', machines=['local'], repo='example/lib', parentThreadId='thread-lib')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w-app'])
+        self.assertTrue(any('waiting w-lib' in l and 'claudeAgent is closed for agents' in l
+                            for l in self.log_lines()))
+        self.cfg['usage']['maxUsedPercentByAccount'] = {'claudeAgent': 0}
+        self.cfg['usage']['reserve'] = {'exemptProjects': [dict(project, maxUsedPercent=100)]}
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w-app'])
+
+    def test_a_start_that_stopped_half_way_is_only_looked_up_once_its_account_is_closed(self):
+        self.meter('claudeAgent', 10)
+        self.item('w1', machines=['local'])
+        with patch.object(self.w.api, 'start', side_effect=Crash()), self.assertRaises(Crash):
+            self.run_filler()
+        self.cfg['usage']['maxUsedPercentByAccount'] = {'claudeAgent': 0}
+        marker = os.path.join(self.state, 'inflight', 'w1.json')
+        intent = sf.read_json(marker)
+        for saved in (intent, {k: v for k, v in intent.items() if k != 'target'}):   # and a marker from before targets
+            with self.subTest(target='target' in saved):
+                self.w.api.starts.clear()
+                sf.write_json(marker, saved)
+                self.run_filler()
+                self.assertEqual([b.get('lookupOnly') for b in self.w.api.starts], [True])
+                self.assertEqual(self.started_ids(), [])
+
     def test_the_map_is_read_from_the_guard_config(self):
         guard = self.write('guard.json', json.dumps({'maxUsedPercent': 95, 'maxAgeMinutes': 90,
                                                      'cacheDir': self.caches,

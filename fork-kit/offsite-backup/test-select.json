@@ -6,8 +6,12 @@
   "inputs": [
     {
       "test": "fork-kit/offsite-backup/**",
-      "reads": ["fork-kit/offsite-backup/**", "fork-kit/common/machine_file.py"],
-      "why": "its own folder and the machine-file loader it uses"
+      "reads": [
+        "fork-kit/offsite-backup/**",
+        "fork-kit/common/machine_file.py",
+        "fork-kit/common/alert.py"
+      ],
+      "why": "its own folder and the machine-file loader and alert channel it uses"
     }
   ]
 }

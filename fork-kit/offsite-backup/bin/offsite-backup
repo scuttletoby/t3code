@@ -3,6 +3,8 @@
 -I: no environment variable, user site folder or current folder changes what Python loads. The code is loaded
 only from this file's real folder."""
 import os, sys
+if sys.argv[1:2] == ['login-check'] and sys.platform != 'linux':
+    sys.exit('offsite-backup: login-check runs on Linux only; the storage login was not checked')
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
 from offsitebackup import cli  # noqa: E402
 sys.exit(cli.main(sys.argv[1:]))

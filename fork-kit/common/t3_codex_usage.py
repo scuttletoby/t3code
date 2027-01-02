@@ -53,6 +53,19 @@ def _finite_number(value):
     return type(value) is int or (isinstance(value, float) and math.isfinite(value))
 
 
+def closed_problem(cfg, account, project_limit=None):
+    """Why `account` is closed for agents, else None: a used-percent limit of 0 means closed, for every provider. Ask
+    this before any usage reading: a closed account stays closed at 0% used and with a stale or missing reading.
+    `project_limit` is a project's own limit: its 0 closes the account for that project, no other value opens one."""
+    by_acct = cfg.get('maxUsedPercentByAccount')
+    limit = by_acct.get(account) if isinstance(by_acct, dict) else None
+    if limit is None:
+        limit = cfg.get('maxUsedPercent')
+    if any(_finite_number(v) and v == 0 for v in (limit, project_limit)):
+        return f'{account} is closed for agents in the usage config (limit 0)'
+    return None
+
+
 def _pacing_entry(cfg, meter):
     """Resolve effective pacing settings for `meter`, or None when pacing is not configured."""
     if not isinstance(cfg, dict):
@@ -343,6 +356,9 @@ def account_readings(cfg, now, home=Path('~/.t3')):
 def local_problem(cfg, instance, now, home=Path('~/.t3')):
     if not valid_instance_id(instance):
         return 'invalid Codex provider instance id'
+    closed = closed_problem(cfg, instance)
+    if closed:
+        return closed
     try:
         _stage('instance')
         raw = json.loads((cache_dir(cfg, home) / (instance + '.json')).read_text(encoding='utf-8'))
@@ -469,7 +485,7 @@ def usage_answer(cfg, env, instance, now, log=None):
 
 def usage_problem(cfg, env, instance, now):
     """One machine's own answer."""
-    return usage_answer(cfg, env, instance, now)[0]
+    return closed_problem(cfg, instance) or usage_answer(cfg, env, instance, now)[0]
 
 
 class SharedUsage:
@@ -485,6 +501,9 @@ class SharedUsage:
         return hold
 
     def problem(self, cfg, env, instance, now):
+        closed = closed_problem(cfg, instance)
+        if closed:
+            return closed
         local = cfg.get('localEnvironmentId')
         env = None if not env or env == local else env
         hold = self._ask(cfg, env, instance, now)
