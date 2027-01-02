@@ -8908,7 +8908,7 @@ class Filler:
                     + '; '.join(r['title'][:80] for r in rows)[:900]
                     + '. Their branches, files and threads stay. Each goes on by itself in its own thread after '
                     f'`slot-filler give-back {host}`: do not start them again.')
-            if self.tell(f'room-{rows[0]["taskId"]}', parent, text):
+            if self.tell(room_rid('room', rows[0]['taskId']), parent, text):
                 for r in rows:
                     r['told'] = True
                 self.save_room(host, room)
@@ -8930,7 +8930,7 @@ class Filler:
             if kid.get('status') == 'completed':
                 return None                                                 # it ended by itself before the stop
             ans = self.room_ask({'action': 'continue', 'parentThreadId': parent, 'taskId': old,
-                                 'requestId': f'room-{old}', 'message': ROOM_CONTINUE})
+                                 'requestId': room_rid('room', old), 'message': ROOM_CONTINUE})
             if ans.get('state') == 'continued' and ans.get('taskId'):
                 for n in os.listdir(self.started_dir) if os.path.isdir(self.started_dir) else ():
                     path = os.path.join(self.started_dir, n)
@@ -8942,10 +8942,11 @@ class Filler:
                 return None
             if ans.get('code') not in ('not_found', 'parent_missing'):
                 return str(ans.get('message') or ans.get('why') or ans.get('code'))[:200]
-        self.tell(f'room-lost-{old}', self.cfg['parentThreadId'],
-                  f'[slot filler] "{rec["title"]}", which make-room stopped on {host}, cannot go on: its parent thread '
-                  f'{parent} is gone. Its thread and worktree on {rec["machine"]} keep the work: queue it again there.')
-        return None
+        told = self.tell(room_rid('room-lost', old), self.cfg['parentThreadId'],
+                         f'[slot filler] "{rec["title"]}", which make-room stopped on {host}, cannot go on: its parent '
+                         f'thread {parent} is gone. Its thread and worktree on {rec["machine"]} keep the work: queue it '
+                         'again there.')
+        return None if told else 'its parent thread is gone, and nobody could be told yet'
 
     def give_back(self, host, room):
         """Undoes a make-room as far as it goes now, each step saved: [what is still open]. Every run tries that
@@ -9088,6 +9089,12 @@ ROOM_CONTINUE = ('You were stopped in the middle of your work because the people
                  'files, branch and worktree are as you left them. Commands and servers you had running are gone, and '
                  'the command that was running may have done only part of its work: check the state (git status, the '
                  'last steps) before you repeat anything.')
+
+
+def room_rid(prefix, task_id):
+    """The request id of a message about a stopped job: the same at every try, so T3 sends it once. A hash, because T3
+    takes letters, digits and . _ : - up to 128 characters, and its own task ids hold `%` and are longer."""
+    return f'{prefix}-{hashlib.sha256(task_id.encode()).hexdigest()[:32]}'
 
 
 @contextlib.contextmanager
