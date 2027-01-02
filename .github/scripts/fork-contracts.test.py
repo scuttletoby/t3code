@@ -653,6 +653,8 @@ OWN_SPARSE_CHECKOUT = {
         "fetch-depth 0 brings every branch and tag, which the scan's lookups read; the action fetches one ref",
     ("fork-tests.yml", "mobile_native_static_analysis"):
         "macOS: the runner image has no timeout or gtimeout, which the action needs",
+    ("fork-protected-mac.yml", "lab"): "macOS, as above",
+    ("fork-protected-mac.yml", "pipes"): "macOS, as above",
     ("fork-windows-tests.yml", "test"):
         "its steps are upstream's windows-tests.yml (fork-tests-drift.cjs --windows: names and pinned actions)",
 }

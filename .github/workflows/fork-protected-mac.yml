@@ -19,7 +19,7 @@ on:
       - apps/desktop/src/app/forkPipeProof.test.ts
   workflow_dispatch:
 
-# No token: the checkout is the public repository over plain git.
+# The token may do nothing: the checkout is the public repository.
 permissions: {}
 
 concurrency:
@@ -61,7 +61,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           sparse-checkout: native/protected-mac
 
@@ -83,7 +82,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           sparse-checkout: |
             /*
