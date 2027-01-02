@@ -212,7 +212,9 @@ Keep the configuration private, outside the checkout. For example, with invented
 - Claude includes project session JSONL, subagents, titles and supported tool results.
   Markdown documents directly in project memory folders are outside that inventory.
   A linked file is refused and counts as `unverified`. The files after it are still read.
-  Codex includes dated rollouts and flat archived rollouts. A move changes the restore
+  Codex includes dated rollouts and flat archived rollouts. It creates `archived_sessions`
+  when it archives its first session, so that folder may be absent until a scan has
+  seen a rollout below it. After that an absent folder fails. A move changes the restore
   path and retains a single identity. Compressed rollouts require temporary space
   for one decoded file and, on POSIX, the `zstd` executable. They restore as the original JSONL.
   A second UUID suffix identifies a separate file for the same session. Neon reads only UUID conversation databases
@@ -439,7 +441,7 @@ Register only real directories, including each separate profile in use.
 
 | Kind     | Root                                                                                              |
 | -------- | ------------------------------------------------------------------------------------------------- |
-| `codex`  | `~/.codex` (both `sessions` and `archived_sessions`)                                              |
+| `codex`  | `~/.codex` (`sessions`, and `archived_sessions` once Codex has made it)                           |
 | `claude` | `~/.claude/projects`                                                                              |
 | `neon`   | `~/.gemini/antigravity` and each `~/.t3/userdata/providers/antigravity/<profile>/antigravity-acp` |
 | `t3`     | `~/.t3/userdata` when running a local server. Map its instances in `accounts`.                    |

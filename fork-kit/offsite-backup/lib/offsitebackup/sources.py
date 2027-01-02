@@ -305,6 +305,12 @@ def collect(root, sub, scope, archive):
     except FileNotFoundError:
         if kind == "neon" and sub == "media_cas":
             return 0
+        # Codex creates this folder when it archives its first session.
+        if (kind, sub) == ("codex", "archived_sessions") and not any(
+            name[:4] == scope and item["path"].startswith(f"{sub}/")
+            for name, item in archive.latest.items()
+        ):
+            return 0
         raise
     if not stat.S_ISDIR(info.st_mode) or reparse(info):
         raise ValueError("link")

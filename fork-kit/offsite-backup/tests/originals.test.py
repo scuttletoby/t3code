@@ -519,6 +519,31 @@ class Archive(unittest.TestCase):
         self.claude("two")
         self.assertEqual(self.capture()["missing"], archived)
 
+    def test_codex_may_lack_its_archive_folder_until_an_item_was_seen_below_it(self):
+        codex = self.source("codex")
+        active = codex / "sessions/2025/01/01"
+        active.mkdir(parents=True)
+        path = active / f"rollout-2025-01-01T00-00-00-{ID}.jsonl"
+        path.write_text(json.dumps({"payload": {"id": ID}}) + "\n")
+        for scan in (self.capture, self.check):
+            self.assertFalse(vault.incomplete(scan()))
+        archived = codex / "archived_sessions"
+        archived.mkdir()
+        self.assertFalse(vault.incomplete(self.capture()))
+        # Another session stays active, so the scan is not empty.
+        other = ID.replace("1", "2")
+        (active / path.name.replace(ID, other)).write_text(json.dumps({"payload": {"id": other}}) + "\n")
+        path.rename(archived / path.name)
+        self.assertFalse(vault.incomplete(self.capture()))
+        archived.rename(codex / "offline")
+        for scan in (self.capture, self.check):
+            self.assertEqual(scan()["unverified"], 1)
+        (codex / "offline").rename(archived)
+        self.assertFalse(vault.incomplete(self.capture()))
+        # The folder with the active sessions is never optional.
+        (codex / "sessions").rename(codex / "offline")
+        self.assertEqual(self.capture()["unverified"], 1)
+
     def test_rollback_replacement_shrink_loss_and_retry(self):
         self.assertTrue(self.capture()["empty"])
         file = self.claude()
