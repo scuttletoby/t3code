@@ -2355,11 +2355,30 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(mb, 2688)                  # 2300 x 1.15 = 2645, rounded up to 128 MB
         self.assertIn('learned', how)
 
-    def test_one_high_run_among_many_low_ones_sets_the_reservation(self):
+    def test_one_outlier_leaves_the_booking_after_five_runs_and_a_repeated_size_stays(self):
+        """#2850: one 7592 MB run kept a check that uses about 1 GB at 8 GB for 20 runs. Queue.reservation uses the
+        machine's heavy.queue.booking; highest is the old rule."""
+        old = self.queue(booking='highest')
+        def booked(runs, step=None):
+            hq.record_peak(self.q, 'seed', 1)                       # makes the folder
+            with open(os.path.join(self.host.state, 'peaks.json'), 'w') as f:
+                json.dump({'v': 1, 'kinds': {'gradle': runs},
+                           'steps': {'gradle': {'s': {'runs': [[mb, 1] for mb in runs], 'at': 1}}}}, f)
+            return [q.reservation('gradle', 2048, step=step)[0] for q in (self.q, old)]
         hq = self.hq()
-        for peak in [1400] + [450] * 19:            # a median would learn 518 MB and let the 1400 MB run in short
-            hq.record_peak(self.q, 'gradle', peak)
-        self.assertEqual(hq.reservation('gradle', 1024, self.host.state)[0], 1664)
+        small, big = [1000] * 20, 3000
+        for step, low in ((None, 2048), ('s', 1152)):               # the kind's floor is its start value, a step has none
+            for name, runs, want in (
+                    ('the newest run counts at once: a need that grows is booked from the next run', small[:19] + [big], 3456),
+                    ('it is one of the last 5', small[:15] + [big] + small[:4], 3456),
+                    ('5 runs later it is gone', small[:14] + [big] + small[:5], low),
+                    ('2 of 20 runs are outliers too', [big, big] + small[:18], low),
+                    ('3 of 20 stay booked', [big] * 3 + small[:17], 3456),
+                    ('fewer than 10 runs: the highest, as before', [big] + small[:8], 3456),
+                    ('10 runs', [big] + small[:9], low)):
+                with self.subTest(name, step=step):
+                    self.assertEqual(booked(runs, step), [want, 3456])
+        self.assertIn('highest of the last 5 runs: 1000 MB', hq.reservation('gradle', 64, self.host.state, step='s')[1])
 
     def test_learning_never_goes_below_the_start_value(self):
         hq = self.hq()
@@ -2976,7 +2995,8 @@ class QueueTests(unittest.TestCase):
         cfg = hq.settings(path, os.getuid())
         self.assertEqual((cfg['headroomMb'], cfg['passLimitSeconds'], cfg['vmReserveMb']), (256, 300, 1024))
         for bad in ({'headroom': 1}, {'headroomMb': -1}, {'pollSeconds': 0}, {'headroomMb': True},
-                    {'firstKinds': 'wake'}, {'firstKinds': ['server.*']}, {'firstKinds': [1]}):
+                    {'firstKinds': 'wake'}, {'firstKinds': ['server.*']}, {'firstKinds': [1]},
+                    {'booking': 'median'}):
             with self.subTest(bad=bad), self.assertRaises(hq.Refused):
                 hq.settings(self.machine({'version': 1, 'heavy': {'queue': bad}}), os.getuid())
 
@@ -3586,8 +3606,13 @@ MUTATIONS = {
                                  'test_a_lock_held_by_a_stuck_process_ends_the_wait_on_time'),
     'learning never lowers the start value': ('if mb <= start_mb:', 'if mb == start_mb:',
                                               'test_learning_never_goes_below_the_start_value'),
-    'the highest peak, not a middle one': ('top = max(runs)', 'top = sorted(runs)[len(runs) // 2]',
-                                           'test_one_high_run_among_many_low_ones_sets_the_reservation'),
+    'the last runs count at once': ('recent = max(runs[-BOOK_RECENT:])', 'recent = 0',
+                                    'test_one_outlier_leaves_the_booking_after_five_runs_and_a_repeated_size_stays'),
+    'a size that comes back stays booked': ('usual = sorted(runs)[(BOOK_PERCENT * len(runs) + 99) // 100 - 1]', 'usual = 0',
+                                            'test_one_outlier_leaves_the_booking_after_five_runs_and_a_repeated_size_stays'),
+    'the old booking is one setting away': ("max_percent=learned_max_percent(), booking=self.cfg.get('booking', BOOKINGS[0]))",
+                                            'max_percent=learned_max_percent())',
+                                            'test_one_outlier_leaves_the_booking_after_five_runs_and_a_repeated_size_stays'),
     'stale temporary files': ('        _unlink(os.path.join(folder, name))\n', '        pass\n',
                               'test_temporary_files_of_killed_writers_are_removed'),
     'cache is not used memory': ('return (total if held is None else held) + swap', 'return total + swap',
