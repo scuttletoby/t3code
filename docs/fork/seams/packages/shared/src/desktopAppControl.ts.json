@@ -1,0 +1,10 @@
+{
+  "why": "The address names the app's state folder, where the app keeps the key it proves itself with, and hands on that proof (forkPipeProof.ts).",
+  "added": [
+    "export * from \"./forkPipeProof.ts\"; // Fork",
+    "/** Fork: where the app keeps the key it proves itself with (forkPipeProof.ts). */",
+    "readonly stateDir?: string;",
+    "stateDir: input.stateDir, // Fork",
+    "stateDir: input.stateDir, // Fork"
+  ]
+}

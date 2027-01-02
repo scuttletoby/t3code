@@ -6,6 +6,8 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "node:crypto";
 import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { answerPipeProof } from "@t3tools/shared/desktopAppControl"; // Fork
+import { tokenPipeKey } from "../fork/tokenPipeKey.ts"; // Fork
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FiberSet from "effect/FiberSet";
@@ -133,6 +135,7 @@ const acquireListener = Effect.gen(function* () {
       return;
     }
     sockets.add(socket);
+    answerPipeProof(socket, tokenPipeKey, { required: true }); // Fork
     socket.once("close", () => sockets.delete(socket));
     let transferred = false;
     runConnection(

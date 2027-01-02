@@ -1,0 +1,8 @@
+{
+  "why": "The token listener proves its key to each caller first and refuses one that does not ask (packages/shared/src/forkPipeProof.ts).",
+  "added": [
+    "import { answerPipeProof } from \"@t3tools/shared/desktopAppControl\"; // Fork",
+    "import { tokenPipeKey } from \"../fork/tokenPipeKey.ts\"; // Fork",
+    "answerPipeProof(socket, tokenPipeKey, { required: true }); // Fork"
+  ]
+}

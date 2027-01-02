@@ -1,0 +1,10 @@
+{
+  "why": "The app makes its key at the start and answers a caller's question with it before upstream's code reads the request (packages/shared/src/forkPipeProof.ts). A caller that asks nothing is served as before.",
+  "added": [
+    "answerPipeProof, // Fork",
+    "appPipeKey, // Fork",
+    "readonly stateDir?: string; // Fork",
+    "const pipeKey = await appPipeKey(input); // Fork: `t3 app` sends nothing before this is proved.",
+    "if (pipeKey !== undefined) answerPipeProof(socket, pipeKey, { required: false }); // Fork"
+  ]
+}
