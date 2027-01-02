@@ -3,10 +3,10 @@
 set -euo pipefail
 [ -n "${GITHUB_ACTIONS:-}" ] || { echo "hosted runner only"; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd); w=/mnt/lab; sudo mkdir -p $w; sudo chown "$USER" $w; cd $w; df -h / /mnt | cat
-sudo apt-get install -qq -y qemu-system-x86 qemu-utils ovmf ntfs-3g >/dev/null 2>&1 & apt=$!
-curl -sSLo node.zip https://nodejs.org/dist/v24.13.0/node-v24.13.0-win-x64.zip & 
+(sudo apt-get update -qq && sudo apt-get install -qq -y qemu-system-x86 qemu-utils ovmf ntfs-3g) > apt.log 2>&1 & apt=$!
+curl -sSfLo node.zip https://nodejs.org/dist/v24.13.0/node-v24.13.0-win-x64.zip & node=$!
 time curl -sSL --retry 3 -o base.vhdx 'https://go.microsoft.com/fwlink/p/?LinkID=2293215&clcid=0x409&culture=en-us&country=US'
-wait; wait $apt || true; sudo chmod 666 /dev/kvm; unzip -q node.zip; qemu-img create -q -f qcow2 -b base.vhdx -F vhdx disk.qcow2
+wait $apt || { tail -20 apt.log; exit 1; }; wait $node; sudo chmod 666 /dev/kvm; unzip -q node.zip; qemu-img create -q -f qcow2 -b base.vhdx -F vhdx disk.qcow2
 sudo modprobe nbd max_part=8
 mnt() { sudo qemu-nbd -c /dev/nbd0 disk.qcow2; sleep 2; sudo partprobe /dev/nbd0 || true; sleep 1; p=$(lsblk -nbo NAME,SIZE,FSTYPE -l /dev/nbd0 | awk '$3=="ntfs"{print $2,$1}' | sort -n | tail -1 | cut -d' ' -f2); sudo mkdir -p /mnt/win; sudo ntfs-3g "$@" /dev/"$p" /mnt/win; }
 umnt() { sync; sudo umount /mnt/win; sudo qemu-nbd -d /dev/nbd0 >/dev/null; }
