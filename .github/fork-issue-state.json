@@ -7,7 +7,7 @@
   },
   "machines": {
     "kinds": ["Windows PC", "Windows Server without a window", "Mac", "Linux"],
-    "from": 3422,
+    "from": 3440,
     "free": [
       "fork-ci/*",
       "evals/*",
