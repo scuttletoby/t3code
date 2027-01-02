@@ -5,7 +5,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { type ProtectedSide, ProviderInstanceId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -15,12 +15,14 @@ import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { makeDesk } from "./freeTimePass.ts";
 import type { ProtectedRecord, Protection } from "./protectedRecord.ts";
 import {
   gatedSpawner,
@@ -230,6 +232,45 @@ describe("git with a protected project", () => {
           assert.deepStrictEqual(yield* ran, []);
         }),
     ),
+  );
+
+  posix("in Free time git starts anywhere, but like everything there only with Work's pass", () =>
+    Effect.gen(function* () {
+      const side = yield* SubscriptionRef.make<ProtectedSide | undefined>(undefined);
+      let waits: string | undefined = "no pass yet";
+      return yield* inWorld(
+        () => ({
+          kind: "free-time",
+          desk: {
+            ...makeDesk({ publicKey: "", thumbprint: "" }),
+            refusal: Effect.sync(() => waits),
+          },
+          side,
+        }),
+        ({ root, at, run, ran }) =>
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            yield* fs.writeFileString(at("gh"), "#!/bin/sh\nexit 0\n");
+            yield* fs.chmod(at("gh"), 0o755);
+            const nothingStarts = Effect.gen(function* () {
+              assert.strictEqual(yield* run("git", ["status"], at("game")), waits);
+              assert.strictEqual(yield* run("git", ["clone", "x", "y"], root), waits);
+              assert.strictEqual(yield* run(at("gh"), ["pr", "list"], at("game")), waits);
+              assert.deepStrictEqual(yield* ran, []);
+            });
+            yield* nothingStarts;
+            assert.strictEqual(yield* run("git", ["--version"], at("game")), "exit 0");
+            assert.strictEqual(yield* run(at("gh"), ["api", "user"], root), "exit 0");
+
+            waits = undefined;
+            assert.strictEqual(yield* run("git", ["status"], at("game")), "exit 0");
+            assert.deepStrictEqual(yield* ran, ["game-fsmonitor"]);
+            // No answer from before counts when the pass has run out.
+            waits = "too old";
+            yield* nothingStarts;
+          }),
+      );
+    }),
   );
 
   posix("refreshes stay quiet, and a person's own action gets the sentence", () =>

@@ -134,6 +134,20 @@ const judge = Effect.fnUntraced(function* (record: ProtectedRecord) {
   if (record.kind === "none") return undefined;
   const files = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   const path = yield* Path.Path;
+  if (record.kind === "free-time") {
+    // The system keeps this account out of the protected projects, so any repository may name its
+    // programs; they are still agents' programs, and wait for Work's pass. Asked anew at each start.
+    return Effect.fn("ProtectedRepositories.freeTimeRefusal")(function* (
+      command: ChildProcess.StandardCommand,
+    ) {
+      const start = repositoryStart(command);
+      if (start === undefined || start.harmless) return undefined;
+      const waits = yield* record.desk.refusal;
+      if (waits === undefined || !HOST_TOOLS.has(start.program)) return waits;
+      const folder = path.resolve(command.options.cwd ?? process.cwd(), ...start.steps);
+      return (yield* settingsFolder(folder, start.gitDir)) === undefined ? undefined : waits;
+    }, Effect.provide(files));
+  }
   // T3 reads a repository with many short starts, and each look asks the system about the folder.
   const looked = yield* Cache.makeWith<string, Protection>(
     (folder) =>

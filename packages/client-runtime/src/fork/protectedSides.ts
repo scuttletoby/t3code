@@ -1,9 +1,7 @@
 /**
- * Fork: which machine is "Work" and which one is its "Free time". The agents of Free time own their
- * T3, so nothing it says about itself counts for it: only Work's own statement makes a machine Free
- * time, and a machine is called Work only when the one it names agrees. A machine that any other one
- * calls Free time never has its plain name. The word goes into the machine's name, so every question,
- * list and notice that shows the name carries it.
+ * Fork: names "Work" and its "Free time", whose agents own its T3: what it says for itself never counts.
+ * Only Work's word makes a machine Free time, and a machine is Work only when the one it names agrees.
+ * One that any other machine calls Free time never has its plain name, wherever the name is shown.
  */
 import type { EnvironmentId, ProtectedSide, ServerConfig } from "@t3tools/contracts";
 import * as Option from "effect/Option";

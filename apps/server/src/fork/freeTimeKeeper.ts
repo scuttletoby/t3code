@@ -180,46 +180,46 @@ const readKnown = Effect.gen(function* () {
  * so no name ever makes room for another. Written before it is told. Returns why `found` has no name:
  * then it gets no pass and no link.
  */
-const remember = Effect.fn("FreeTimeKeeper.remember")(
-  function* (
-    control: FreeTimeControl,
-    found?: FreeTimeEntry,
-  ): Effect.fn.Return<
-    ProtectedReason | undefined,
-    ServerSecretStore.SecretStoreError,
-    EnvironmentSigningKey | ServerSecretStore.ServerSecretStore
-  > {
-    const key = hostKeyThumbprint((yield* EnvironmentSigningKey).publicKey);
-    if (key === null) return yield* Effect.die("Work cannot read its own key");
-    const before = yield* SubscriptionRef.get(control.side);
-    // What was told counts, whatever happened to the file since.
-    const known = before?.side === "work" ? before.freeTime : yield* readKnown;
-    if (known === undefined) return { key: "free-time-list-unreadable" };
-    const isFound = (entry: FreeTimeEntry | undefined) =>
-      entry?.environmentId === found?.environmentId && entry?.key === found?.key;
-    if (found !== undefined && known.length >= KNOWN_MOST && !known.some(isFound)) {
-      return { key: "free-time-list-full", blanks: { count: String(KNOWN_MOST) } };
-    }
-    const entries =
-      found === undefined || isFound(known[0])
-        ? known
-        : [
-            { environmentId: found.environmentId, key: found.key },
-            ...known.filter((entry) => !isFound(entry)),
-          ];
-    if (entries !== known) {
-      yield* (yield* ServerSecretStore.ServerSecretStore).set(
-        KNOWN,
-        new TextEncoder().encode(encodeEntries(entries)),
-      );
-    }
-    if (before === undefined || entries !== known) {
-      yield* SubscriptionRef.set(control.side, { side: "work", key, freeTime: entries });
-    }
-    return undefined;
-  },
-  (remembered, control) => control.naming.withPermit(remembered),
-);
+const writeName = Effect.fn("FreeTimeKeeper.remember")(function* (
+  control: FreeTimeControl,
+  found?: FreeTimeEntry,
+): Effect.fn.Return<
+  ProtectedReason | undefined,
+  ServerSecretStore.SecretStoreError,
+  EnvironmentSigningKey | ServerSecretStore.ServerSecretStore
+> {
+  const key = hostKeyThumbprint((yield* EnvironmentSigningKey).publicKey);
+  if (key === null) return yield* Effect.die("Work cannot read its own key");
+  const before = yield* SubscriptionRef.get(control.side);
+  // What was told counts, whatever happened to the file since.
+  const known = before?.side === "work" ? before.freeTime : yield* readKnown;
+  if (known === undefined) return { key: "free-time-list-unreadable" };
+  const isFound = (entry: FreeTimeEntry | undefined) =>
+    entry?.environmentId === found?.environmentId && entry?.key === found?.key;
+  if (found !== undefined && known.length >= KNOWN_MOST && !known.some(isFound)) {
+    return { key: "free-time-list-full", blanks: { count: String(KNOWN_MOST) } };
+  }
+  const entries =
+    found === undefined || isFound(known[0])
+      ? known
+      : [
+          { environmentId: found.environmentId, key: found.key },
+          ...known.filter((entry) => !isFound(entry)),
+        ];
+  if (entries !== known) {
+    yield* (yield* ServerSecretStore.ServerSecretStore).set(
+      KNOWN,
+      new TextEncoder().encode(encodeEntries(entries)),
+    );
+  }
+  if (before === undefined || entries !== known) {
+    yield* SubscriptionRef.set(control.side, { side: "work", key, freeTime: entries });
+  }
+  return undefined;
+});
+
+const remember = (control: FreeTimeControl, found?: FreeTimeEntry) =>
+  control.naming.withPermit(writeName(control, found));
 
 /** Without a pass for now. A reason is logged when it is a new one, not at each try. */
 const wait = Effect.fn("FreeTimeKeeper.wait")(function* (

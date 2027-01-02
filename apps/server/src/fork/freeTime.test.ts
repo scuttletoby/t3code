@@ -217,32 +217,34 @@ describe("the order", () => {
     }),
   );
 
-  for (const [what, answer] of [
-    ["never answers", Effect.never],
-    ["ends with a fault", Effect.die("broken")],
-  ] as const) {
-    it.effect(`takes a test that ${what} for a bad one`, () =>
-      Effect.gen(function* () {
-        const { control, log, now, refusal, round } = yield* computer;
-        yield* round;
-        now.test = answer;
-        const ends = yield* Effect.forkChild(round);
-        yield* TestClock.adjust("1 minute");
-        assert.strictEqual(yield* Fiber.join(ends), "1 minute");
-        assert.deepStrictEqual(log, ["test", "start", "test", "stop"]);
-        assert.strictEqual(yield* refusal, "not running");
-        assert.deepStrictEqual(yield* Ref.get(control.state), {
-          state: "stopped",
-          reason: { key: "test-not-finished" },
-        });
-        // The next good test lets it run again.
-        now.test = undefined;
-        assert.strictEqual(yield* round, "10 minutes");
-        assert.isUndefined(yield* refusal);
-      }),
-    );
+  const noAnswers = [
+    { what: "never answers", answer: Effect.never },
+    { what: "ends with a fault", answer: Effect.die("broken") },
+  ];
+  it.effect.each(noAnswers)("takes a test that $what for a bad one", ({ answer }) =>
+    Effect.gen(function* () {
+      const { control, log, now, refusal, round } = yield* computer;
+      yield* round;
+      now.test = answer;
+      const ends = yield* Effect.forkChild(round);
+      yield* TestClock.adjust("1 minute");
+      assert.strictEqual(yield* Fiber.join(ends), "1 minute");
+      assert.deepStrictEqual(log, ["test", "start", "test", "stop"]);
+      assert.strictEqual(yield* refusal, "not running");
+      assert.deepStrictEqual(yield* Ref.get(control.state), {
+        state: "stopped",
+        reason: { key: "test-not-finished" },
+      });
+      // The next good test lets it run again.
+      now.test = undefined;
+      assert.strictEqual(yield* round, "10 minutes");
+      assert.isUndefined(yield* refusal);
+    }),
+  );
 
-    it.effect(`does not wait for a repair, a start or a stop that ${what}`, () =>
+  it.effect.each(noAnswers)(
+    "does not wait for a repair, a start or a stop that $what",
+    ({ answer }) =>
       Effect.gen(function* () {
         const { control, log, now, round } = yield* computer;
         now.start = answer;
@@ -265,8 +267,7 @@ describe("the order", () => {
           reason: OPEN,
         });
       }),
-    );
-  }
+  );
 
   it.effect("goes on testing when nobody can say any more that a file arrived", () =>
     Effect.gen(function* () {
@@ -470,8 +471,8 @@ describe("which one is Free time", () => {
       write: (text: string) => store.set("free-time-entries", new TextEncoder().encode(text)),
     };
   };
-  const named = (side: ProtectedSide | undefined) =>
-    side?.side === "work" ? side.freeTime.map(({ environmentId }) => `${environmentId}`) : [];
+  const named = (side: ProtectedSide | undefined): Array<string> =>
+    side?.side === "work" ? side.freeTime.map(({ environmentId }) => environmentId) : [];
 
   it.effect("stays Free time, however many others it shows afterwards", () =>
     Effect.gen(function* () {
