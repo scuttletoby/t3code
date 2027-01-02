@@ -272,7 +272,8 @@ async function inFolder(use: (base: string, root: string) => Promise<void>) {
     await NodeFSP.writeFile(NodePath.join(base, "secret"), "OUTSIDE TEXT");
     await use(base, NodePath.join(base, "project"));
   } finally {
-    await NodeFSP.rm(base, { recursive: true, force: true });
+    // Windows keeps a folder while a Git that was given up still ends in it.
+    await NodeFSP.rm(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 }
 
@@ -880,7 +881,8 @@ describe("Pi folder questions", () => {
       await NodeFSP.writeFile(NodePath.join(root, "own"), "own TEXT");
       const { call, batch, state, prompts } = await bridge(root);
       assert.deepEqual(await batch(["grep", { pattern: "TEXT" }]), ["own:1: own TEXT"]);
-      for (const name of ["linked", "odd\nown:1: name"]) {
+      // Windows has no line breaks in names.
+      for (const name of NodePath.sep === "\\" ? ["linked"] : ["linked", "odd\nown:1: name"]) {
         await NodeFSP.link(NodePath.join(base, "secret"), NodePath.join(root, name));
         assert.isTrue((await call("read", { path: name }))?.block);
         assert.match(prompts.at(-1)!, /hard link/);
@@ -940,6 +942,46 @@ describe("Pi folder questions", () => {
       }
     }
   });
+
+  // The case above is made up. Here the computer itself leads each name to the real file.
+  it("asks for the other names that this computer has for a path", () =>
+    inFolder(async (base, root) => {
+      const windows = NodePath.sep === "\\";
+      if (!windows && !root.startsWith("/private/")) return;
+      gitIn(root)("init", "-q");
+      await NodeFSP.writeFile(NodePath.join(root, "own"), "own TEXT");
+      const secret = NodePath.join(base, "secret");
+      const config = NodePath.join(root, ".git", "config");
+      const short = (path: string) =>
+        NodeChildProcess.spawnSync("cmd", ["/d", "/c", `for %I in ("${path}") do @echo %~sI`], {
+          encoding: "utf8",
+          windowsVerbatimArguments: true,
+        }).stdout.trim();
+      const plain = (path: string) =>
+        windows ? path.replaceAll("\\", "/") : path.replace("/private", "");
+      const spellings: ReadonlyArray<(path: string) => string> = [
+        plain,
+        (path) => path.toUpperCase(),
+        ...(windows
+          ? [
+              (path: string) => "\\\\?\\" + path,
+              (path: string) => `\\\\localhost\\${path[0]}$${path.slice(2)}`,
+              short,
+              (path: string) => path + "::$DATA",
+            ]
+          : [(path: string) => "/System/Volumes/Data" + path]),
+      ];
+      const { call, prompts } = await bridge(root);
+      for (const [index, spell] of spellings.entries()) {
+        // Without the limit this name gives the file.
+        for (const path of [secret, config]) await NodeFSP.access(spell(path));
+        assert.isTrue((await call("read", { path: spell(secret) }))?.block, `read ${index}`);
+        for (const tool of ["write", "edit"])
+          assert.isTrue((await call(tool, { path: spell(config) }))?.block, `${tool} ${index}`);
+      }
+      assert.equal(prompts.length, spellings.length * 3);
+      assert.isUndefined(await call("write", { path: plain(NodePath.join(root, "own")) }));
+    }));
 
   it.each(["approval-required", "auto-accept-edits", "auto", "full-access"])(
     "asks every time for both shells in %s",
@@ -1012,6 +1054,8 @@ describe("Pi folder questions", () => {
 });
 
 describe("Pi folder policy RPC", () => {
+  // As T3 writes it on this computer.
+  const sessionFile = NodePath.resolve(FAKE_SESSION_FILE);
   it.effect(
     "refuses unavailable confinement or an unreadable limit before starting or resuming Pi",
     () =>
@@ -1129,7 +1173,7 @@ describe("Pi folder policy RPC", () => {
       yield* fake.takeRequest("prompt");
       assert.lengthOf(launches, 2);
       assert.isTrue(isLimited(launches[1]));
-      assert.equal(fake.requestsOf("switch_session")[0]?.["sessionPath"], FAKE_SESSION_FILE);
+      assert.equal(fake.requestsOf("switch_session")[0]?.["sessionPath"], sessionFile);
       assert.isEmpty(before.requestsOf("prompt"));
     }).pipe(Effect.scoped, Effect.provide(AdapterHarness.testLayer())),
   );
@@ -1181,7 +1225,7 @@ describe("Pi folder policy RPC", () => {
         yield* fake.takeRequest("prompt").pipe(Effect.timeout("2 seconds"), TestClock.withLive);
         const switches = fake.requestsOf("switch_session");
         assert.lengthOf(switches, end === "failed" ? 2 : 1);
-        for (const { sessionPath } of switches) assert.equal(sessionPath, FAKE_SESSION_FILE);
+        for (const { sessionPath } of switches) assert.equal(sessionPath, sessionFile);
         assert.equal(isLimited(launches.at(-1)), limit === "ask" || end === "was cut off");
       }).pipe(Effect.scoped, Effect.provide(AdapterHarness.testLayer())),
   );

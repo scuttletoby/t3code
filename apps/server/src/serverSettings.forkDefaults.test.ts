@@ -20,6 +20,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   t3CodeOrchestrationInstructions,
@@ -266,9 +267,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork setting def
       const { fs, settingsPath, service, record, recorded, read } = yield* piLimit;
       // The record cannot be written, so the limit is not saved either.
       yield* fs.makeDirectory(NodePath.join(record, "in-the-way"), { recursive: true });
-      assert.isTrue(
-        Exit.isFailure(yield* Effect.exit(service.updateSettings({ piFolderLimit: "ask" }))),
-      );
+      // Windows tries a locked file again for a moment.
+      const save = TestClock.withLive(service.updateSettings({ piFolderLimit: "ask" }));
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(save)));
       assert.notInclude(
         yield* fs.readFileString(settingsPath).pipe(Effect.orElseSucceed(() => "")),
         "piFolderLimit",
