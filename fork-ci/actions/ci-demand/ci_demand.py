@@ -457,6 +457,13 @@ def job_final(j):
     return j.get('conclusion') == 'skipped' or not ran or ended and is_date(j.get('started_at'), needed=True)
 
 
+def maybe_queued(j):
+    """A cancelled check run of a batch with time between its start and its end. GitHub gives a job that was cancelled
+    while it waited for a runner a start too, so this time may all be waiting: only the REST job (its runner) tells."""
+    return 'runner_name' not in j and j.get('conclusion') == 'cancelled' and bool(
+        j.get('started_at') and j.get('completed_at')) and ts(j['completed_at']) > ts(j['started_at'])
+
+
 def close_jobs(body, run):
     """The jobs page `body` of `run` as it is counted and saved. Once the run has been completed for UNSETTLED_AGE
     (`updated_at`: never before its end), a job that is still not final gets the status RESULT_UNKNOWN and keeps
@@ -480,8 +487,8 @@ def saved_ok(body, kind):
     if kind == 'run':
         return body.get('status') == 'completed' and all(k in body for k in SAVED_FIELDS['workflow_runs'])
     field = 'jobs' if kind == 'checkruns' else kind
-    if kind == 'checkruns' and len(body[field]) < body['total_count']:
-        return False   # a batch page is one page: every check run of the run, or not saved
+    if kind == 'checkruns' and (len(body[field]) < body['total_count'] or any(map(maybe_queued, body[field]))):
+        return False   # a batch page is one page: every check run of the run, each known to have run or not
     if not body[field] and body['total_count'] > 0:
         return False
     for x in body[field]:
@@ -651,7 +658,7 @@ def batch_jobs(api, repo, runs, out):
     """--jobs batch: the jobs of many runs per GraphQL query (BATCH runs) into `out` (their tally), as check runs: their
     times and results, without queue time or runner. A run whose jobs page run_jobs saved is read from there. The runs
     it leaves for run_jobs: a re-run (a check run does not say its attempt), a run without `node_id`, one GraphQL does
-    not find, and one with more than PAGE jobs."""
+    not find, one with more than PAGE jobs, and one with a cancelled job that may never have run (maybe_queued)."""
     rest, todo = [], []
     for r in runs:
         if api.history and r['id'] in api.history.gaps:
@@ -692,7 +699,8 @@ def batch_key(repo, rid):
 
 def checkruns_page(node, rid):
     """One run's GraphQL node as a jobs page ({total_count, jobs}; a job without runner_name, labels and created_at),
-    or None when run_jobs must read it: not found, re-run since it was listed, or more check runs than one page."""
+    or None when run_jobs must read it: not found, re-run since it was listed, more check runs than one page, or a
+    cancelled one that may never have run (maybe_queued)."""
     if node is None:
         return None
     suite = node.get('checkSuite') if isinstance(node, dict) else None
@@ -711,7 +719,7 @@ def checkruns_page(node, rid):
         jobs.append({'id': c['databaseId'], 'run_attempt': 1, 'status': c['status'].lower(),
                      'conclusion': c['conclusion'].lower() if c.get('conclusion') else None,
                      'started_at': c.get('startedAt'), 'completed_at': c.get('completedAt')})
-    return {'total_count': runs['totalCount'], 'jobs': jobs}
+    return None if any(map(maybe_queued, jobs)) else {'total_count': runs['totalCount'], 'jobs': jobs}
 
 
 def pct(values, p):
@@ -761,7 +769,7 @@ def summarize(runs, tallies):
         day = r['created_at'][:10]
         d = days.setdefault(day, {'runs': 0, 'workflows': {}, 'completed': 0, 'cancelled': 0, 'failed': 0,
                                   'seconds': 0, 'waits': {}, 'never_started': 0, 'still_queued': 0,
-                                  'jobs_missing': 0, 'no_queue_time': 0, 'result_unknown': 0})
+                                  'jobs_missing': 0, 'jobs_read': 0, 'no_queue_time': 0, 'result_unknown': 0})
         d['runs'] += 1
         wf = os.path.basename(r.get('path') or '') or shown(r.get('name', '?'))
         d['workflows'][wf] = d['workflows'].get(wf, 0) + 1
@@ -773,6 +781,7 @@ def summarize(runs, tallies):
         if t is None:
             d['jobs_missing'] += r.get('conclusion') != 'skipped'
             continue
+        d['jobs_read'] += 1
         for k in ('seconds', 'never_started', 'still_queued', 'no_queue_time', 'result_unknown'):
             d[k] += t[k]
         for lab, values in t['waits'].items():
@@ -815,7 +824,8 @@ def report(days):
 
 def row(d):
     share = lambda n: round(100 * n / d['completed'], 1) if d['completed'] else None
-    return {'ci_hours': round(d['seconds'] / 3600, 2), 'runs': d['runs'], 'workflows': dict(sorted(d['workflows'].items())),
+    hours = None if d['jobs_missing'] and not d['jobs_read'] else round(d['seconds'] / 3600, 2)   # None: not known
+    return {'ci_hours': hours, 'runs': d['runs'], 'workflows': dict(sorted(d['workflows'].items())),
             'cancelled_pct': share(d['cancelled']), 'failed_pct': share(d['failed']),
             'queue_wait_s': {lab: wait_stats(v) for lab, v in sorted(d['waits'].items())},
             'never_started_jobs': d['never_started'], 'still_queued_jobs': d['still_queued'],
@@ -831,7 +841,8 @@ def fmt_s(s):
 def text(out):
     lines = []
     for day, r in out.items():
-        lines.append(f'{day}: {r["ci_hours"]} CI hours, {r["runs"]} runs, cancelled {r["cancelled_pct"]}%, '
+        hours = 'unknown' if r['ci_hours'] is None else r['ci_hours']
+        lines.append(f'{day}: {hours} CI hours, {r["runs"]} runs, cancelled {r["cancelled_pct"]}%, '
                      f'failed {r["failed_pct"]}%' + (f', {r["runs_without_jobs"]} runs without jobs (INCOMPLETE)'
                                                      if r['runs_without_jobs'] else ''))
         lines.append('  runs: ' + ', '.join(f'{shown(w)} {n}' for w, n in r['workflows'].items()))

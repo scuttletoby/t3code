@@ -13,6 +13,17 @@ nothing.
 
 ## After ci/v14
 
+### ci-demand: a job cancelled while it waited for a runner is no CI time in `--jobs batch` (#3091)
+
+GitHub gives such a job a start too, so batch mode counted its waiting as running. A run with a cancelled job that has
+time between its start and its end is now read by REST, one request each, inside the same limits. Batch pages already
+saved are refused by the same rule: until REST has read them, their runs are `runs without jobs` (exit 3) and a day with
+nothing else read has `ci_hours` `null`.
+
+**Upgrade**: a reader of `--json` must accept `ci_hours` `null`. With a ledger the old days are corrected by themselves,
+up to three older days on each `demand --days` pass. Without one, run `ci_demand.py --since DAY --until DAY` for them.
+Then make snapshots that are already `final` again with `scorecard.py --day DAY`.
+
 ### issue-state: a pull request says how it behaves on each kind of machine (#3374)
 
 With a new `machines` section beside `state` ([its keys](actions/issue-state/README.md#kinds-of-machines)), `check` wants

@@ -1064,13 +1064,14 @@ def gql(*nodes, cost=1, **headers):
     return ok({'data': {'rateLimit': {'cost': cost}, 'nodes': list(nodes)}}, **{**GQL, **headers})
 
 
-# The same jobs as the REST pages of testdata/two-days.json, as GraphQL sends them.
+# The same jobs as the REST pages of testdata/two-days.json, as GraphQL sends them: a cancelled job has a start, also
+# when it only waited.
 NODES = {
     101: node(101, check_run(1, 'SUCCESS', '2026-11-01T10:01:00Z', '2026-11-01T10:31:00Z'),
               check_run(2, 'SUCCESS', '2026-11-01T10:00:10Z', '2026-11-01T10:05:10Z'),
               check_run(3, 'SKIPPED', None, None)),
     102: node(102, check_run(4, 'CANCELLED', '2026-11-01T11:10:00Z', '2026-11-01T11:20:00Z'),
-              check_run(5, 'CANCELLED', None, '2026-11-01T11:20:00Z')),
+              check_run(5, 'CANCELLED', '2026-11-01T11:00:00Z', '2026-11-01T11:20:00Z')),   # it never got a runner
     201: node(201, check_run(6, 'SUCCESS', '2026-11-02T09:20:00Z', '2026-11-02T09:50:00Z')),
 }
 J104 = f'{R}/104/jobs?filter=all&per_page=100&page=1'
@@ -1100,9 +1101,16 @@ class Batch(Case):
             return [json.loads(line) for line in f]
 
     def test_one_query_reads_the_jobs_of_many_runs_with_the_same_hours(self):
+        rest = self.numbers()[1]['days']
+        shutil.rmtree(self.cache)
+        os.unlink(self.log)
         code, doc = self.numbers('--jobs', 'batch')
         self.assertEqual(code, 0, self.err)
-        self.assertEqual(sorted(c[-1] for c in self.calls()), sorted([DAY1, DAY2, J104, 'graphql']))
+        for day, r in rest.items():
+            self.assertEqual([doc['days'][day][k] for k in ('ci_hours', 'never_started_jobs')],
+                             [r[k] for k in ('ci_hours', 'never_started_jobs')], day)
+        # Run 102 has cancelled jobs: only REST says which of them had a runner.
+        self.assertEqual(sorted(c[-1] for c in self.calls()), sorted([DAY1, DAY2, J102, J104, 'graphql']))
         self.assertEqual([q['variables'] for q in self.queries()], [{'ids': ['WFR_101', 'WFR_102', 'WFR_201']}])
         query = self.queries()[0]['query']
         self.assertTrue(query.startswith('query(') and 'mutation' not in query)
@@ -1110,12 +1118,36 @@ class Batch(Case):
                          ['api', '--include', '--input', '-', 'graphql'])
         d1, d2 = doc['days']['2026-11-01'], doc['days']['2026-11-02']
         self.assertEqual((d1['ci_hours'], d2['ci_hours'], doc['days']['total']['ci_hours']), (2.75, 0.5, 3.25))
-        # Queue wait only from the re-run 104, read through REST; the 3 check runs that started have none.
-        self.assertEqual(d1['queue_wait_s'], {'self-hosted,build': {'n': 2, 'p50': 30.0, 'p90': 120.0, 'max': 120.0}})
-        self.assertEqual((d1['jobs_without_queue_time'], d2['jobs_without_queue_time']), (3, 1))
+        # Queue wait only from 102 and the re-run 104, read through REST; the check runs that started have none.
+        self.assertEqual(d1['queue_wait_s'], {'self-hosted,build': {'n': 3, 'p50': 120.0, 'p90': 600.0, 'max': 600.0}})
+        self.assertEqual((d1['jobs_without_queue_time'], d2['jobs_without_queue_time']), (2, 1))
         self.assertEqual((d1['never_started_jobs'], d1['runs_without_jobs'], doc['jobs']), (1, 0, 'batch'))
         code, out = self.run_main('--jobs', 'batch')
-        self.assertIn('  queue wait not known for 3 jobs (read in batches)', out)
+        self.assertIn('  queue wait not known for 2 jobs (read in batches)', out)
+
+    def test_a_saved_batch_page_with_a_cancelled_job_is_unknown_until_rest_reads_it(self):
+        # Pages an older version saved, when a start still meant "it ran": 102 would count 20 minutes of waiting.
+        self.numbers('--jobs', 'batch')
+        for name in os.listdir(self.cache):
+            with open(os.path.join(self.cache, name)) as f:
+                if '/jobs?' in json.load(f)['key']:
+                    os.unlink(os.path.join(self.cache, name))
+        api = M.Api(self.cache, 1, 1)
+        for rid in (102, 201):
+            runs = NODES[rid]['checkSuite']['checkRuns']['nodes']
+            api.save(M.batch_key('acme/widgets', rid), {'total_count': len(runs), 'jobs': [
+                {'id': c['databaseId'], 'run_attempt': 1, 'status': 'completed', 'conclusion': c['conclusion'].lower(),
+                 'started_at': c['startedAt'], 'completed_at': c['completedAt']} for c in runs]})
+        self.serve({**self.routes, 'graphql': [gql(NODES[101], NODES[102])]})
+        code, out = self.run_main('--jobs', 'batch', '--max-requests', '0')
+        self.assertEqual(code, 3)
+        self.assertIn('2026-11-01: unknown CI hours, 4 runs', out)   # nothing of the day is known: not 0 hours
+        self.assertIn('3 runs without jobs (INCOMPLETE)', out)
+        # The query and one REST read, then it stops; the next run reads only what is left.
+        code, doc = self.numbers('--jobs', 'batch', '--max-requests', '2')
+        self.assertEqual((code, doc['days']['2026-11-01']['runs_without_jobs']), (3, 1), self.err)
+        code, doc = self.numbers('--jobs', 'batch')
+        self.assertEqual((code, doc['days']['total']['ci_hours'], doc['requests']), (0, 3.25, 1), self.err)
 
     def test_runs_again_from_the_cache_without_a_request(self):
         self.assertEqual(self.numbers('--jobs', 'batch')[0], 0, self.err)
@@ -1145,13 +1177,13 @@ class Batch(Case):
             code, doc = self.numbers('--jobs', 'batch', '--max-requests', '3')
             self.assertEqual(code, 3)
             self.assertIn('--max-requests 3 reached', doc['incomplete'])
-            self.assertIn('acme/widgets INCOMPLETE (exit 3): --max-requests 3 reached; 2 runs without jobs', self.err)
-            self.assertEqual(doc['days']['2026-11-01']['runs_without_jobs'], 1)   # 104: its REST page comes after
-            self.serve({**self.routes, 'graphql': [gql(NODES[201])]})
+            self.assertIn('acme/widgets INCOMPLETE (exit 3): --max-requests 3 reached; 3 runs without jobs', self.err)
+            self.assertEqual(doc['days']['2026-11-01']['runs_without_jobs'], 2)   # 102, 104: REST comes after
+            self.serve({**self.routes, 'graphql': [gql(NODES[102], NODES[201])]})
             n = len(self.queries())
             code, doc = self.numbers('--jobs', 'batch')
         self.assertEqual((code, doc['days']['total']['ci_hours']), (0, 3.25), self.err)
-        self.assertEqual([q['variables']['ids'] for q in self.queries()[n:]], [['WFR_201']])
+        self.assertEqual([q['variables']['ids'] for q in self.queries()[n:]], [['WFR_102', 'WFR_201']])
 
     def test_a_rerun_an_unknown_run_and_a_big_run_are_read_through_rest(self):
         big = node(201, *[check_run(i, 'SUCCESS', '2026-11-02T09:20:00Z', '2026-11-02T09:21:00Z')
@@ -1195,7 +1227,8 @@ class Batch(Case):
             r['updated_at'] = '2026-11-03T12:00:00Z'   # 24 hours before NOW: not yet over the limit
         self.pages[J102]['jobs'][1].update(ends, started_at='2026-11-01T11:00:00Z')
         self.pages[J201]['jobs'][0]['status'] = 'in_progress'
-        nodes = [NODES[101], node(102, NODES[102]['checkSuite']['checkRuns']['nodes'][0], check_run(
+        nodes = [NODES[101], node(102, check_run(
+            4, 'FAILURE', '2026-11-01T11:10:00Z', '2026-11-01T11:20:00Z'), check_run(
             5, None, '2026-11-01T11:00:00Z', None, status='QUEUED')), node(201, check_run(
                 6, 'SUCCESS', '2026-11-02T09:20:00Z', '2026-11-02T09:50:00Z', status='IN_PROGRESS'))]
         self.serve({**{k: [ok(v)] for k, v in self.pages.items()},
@@ -1232,7 +1265,7 @@ class Batch(Case):
             core = json.load(f)
         with open(share_file + '.graphql') as f:
             graphql = json.load(f)
-        self.assertEqual((core['spent'], graphql), (3, {'v': 1, 'window': int(NOW) + 1800, 'spent': 7}))
+        self.assertEqual((core['spent'], graphql), (4, {'v': 1, 'window': int(NOW) + 1800, 'spent': 7}))
 
     def test_graphql_share_reached_waits_for_its_reset(self):
         self.serve({**self.routes, 'graphql': [gql(*NODES.values(), cost=500)]})   # 10% of 5000

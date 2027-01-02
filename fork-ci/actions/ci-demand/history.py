@@ -218,8 +218,11 @@ class History:
                     continue
                 kind = 'workflow_runs' if '?created=' in key else 'checkruns' if '?via=graphql' in key else (
                     'jobs' if '/jobs?' in key else 'run')
-                if (doc['v'] != demand.FORMAT or not 0 < saved <= time.time() + 60
-                        or not demand.page_ok(body, kind) or not demand.saved_ok(body, kind)):
+                if doc['v'] != demand.FORMAT or not 0 < saved <= time.time() + 60 or not demand.page_ok(body, kind):
+                    raise ValueError
+                if kind == 'checkruns' and any(map(demand.maybe_queued, body['jobs'])):
+                    continue   # an old batch page, not a damaged one: its run is open until `demand` reads it by REST
+                if not demand.saved_ok(body, kind):
                     raise ValueError
                 self.keep(key, body, saved, False)
             except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
@@ -264,6 +267,10 @@ class History:
                     if run['refresh']:
                         self.db.execute('INSERT OR REPLACE INTO ci_retry VALUES(?,?,?,?)',
                                         (self.repo, rid, day, max(run['attempts'], run['observed_attempt'])))
+                    # Jobs whose run time is not known yet are rows too: the ledger keeps a fuller bucket, which would
+                    # be the one that counted their waiting as run time.
+                    for metric in ('rows', 'jobs', 'cancelled', 'unknownRunTime') if run['maybe_queued'] else ():
+                        ledger.add(stats, metric, run['maybe_queued'])
                     for job in run['jobs'].values():
                         ledger.add(stats, 'rows')
                         ledger.add(stats, 'jobs')

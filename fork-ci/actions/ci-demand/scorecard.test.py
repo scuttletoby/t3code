@@ -119,8 +119,22 @@ class Scorecard(unittest.TestCase):
                 {'id': 2, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'skipped',
                  'started_at': t(10, 1), 'completed_at': t(10, 1, 30)},
                 {'id': 3, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'cancelled',
-                 'started_at': None, 'completed_at': t(10, 2)}]})
+                 'started_at': t(10, 1), 'completed_at': t(10, 2)}]})
+        # Job 3 was cancelled: GitHub gives it a start also when it only waited, so the minutes are not known yet.
         doc = self.card()
+        self.assertEqual((self.changes['1']['runner_minutes'], self.changes['1']['ci_runs_without_jobs']), (None, 1))
+        self.assertEqual((doc['ci']['runs'], doc['ci']['runner_minutes'], doc['final']), (1, None, False))
+        self.assertIn('runs_without_jobs', self.kinds(doc))
+        rest = {'run_attempt': 1, 'status': 'completed', 'labels': [], 'created_at': t(10, 1), 'started_at': t(10, 1)}
+        with mock.patch.object(ci_demand, 'now', lambda: NOW):
+            ci_demand.Api(self.cache, 1, 1).save(
+                'repos/acme/widgets/actions/runs/11/jobs?filter=all&per_page=100&page=1#attempt=1',
+                {'total_count': 3, 'jobs': [
+                    {**rest, 'id': 1, 'conclusion': 'success', 'runner_name': 'r', 'completed_at': t(10, 1, 12)},
+                    {**rest, 'id': 2, 'conclusion': 'skipped', 'runner_name': None, 'completed_at': t(10, 1, 30)},
+                    {**rest, 'id': 3, 'conclusion': 'cancelled', 'runner_name': None, 'completed_at': t(10, 2)}]})
+        doc = self.card()
+        self.assertTrue(doc['final'])
         self.assertEqual((self.changes['1']['runner_minutes'], self.changes['1']['ci_runs_without_jobs']), (12, 0))
         self.assertEqual(self.changes['1']['milestones']['green'], t(10, 2))
         self.assertEqual(doc['ci']['runner_minutes'], 12)

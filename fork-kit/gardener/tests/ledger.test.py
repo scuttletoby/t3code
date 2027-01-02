@@ -254,6 +254,46 @@ class CIHistoryTests(unittest.TestCase):
         self.assertEqual((stats['neverStarted'], stats['retries'], stats['waitedS'][1]), (1, 1, 3))
         self.assertNotIn('PRIVATE', str(list(self.history.pages())))
 
+    def test_an_old_batch_page_with_a_cancelled_job_reopens_its_day_until_rest_reads_it(self):
+        # An older version saved the page and counted the job's hour of waiting as running.
+        job = dict(id=9, run_attempt=1, status='completed', conclusion='cancelled',
+                   started_at='2026-11-01T00:00:00Z', completed_at='2026-11-01T01:00:00Z')
+        page = dict(total_count=1, jobs=[job])
+        cache = self.api.Api(self.cache, 1, 1)
+        cache.save(self.api.batch_key(self.repo, 42), page)
+        self.assertEqual(self.history.seed(self.cache), 0)   # an old page is no damaged one
+        shutil.rmtree(self.cache)
+        row = self.run_row(42, 1, conclusion='cancelled', node_id='WFR_42')
+        for day in range(1, 5):
+            self.history.keep(self.day(day), dict(total_count=int(day == 1), workflow_runs=[row][:day == 1]), 1)
+        self.history.keep(self.api.batch_key(self.repo, 42), page, 1)
+        stats = lambda: self.module.unpack(self.db.execute(
+            "SELECT stats FROM hour WHERE kind='day' ORDER BY hour").fetchone()[0])
+        status = lambda: self.db.execute('SELECT status FROM ci_day ORDER BY day').fetchone()[0]
+        ledger.replace_hour(self.db, self.repo, 'ci', _epoch('2026-11-01T00:00:00Z'), 'day',
+                            dict(rows=2, runs=1, jobs=1, seconds=[1, 3600, 3600, 3600, {}]), 1)
+        self.report()
+        self.assertEqual((status(), stats()['incomplete'], stats()['unknownRunTime'], stats().get('seconds')),
+                         ('open', 1, 1, None))
+        rest = dict(job, runner_name=None, labels=['pool'], created_at='2026-11-01T00:00:00Z')
+        calls = []
+
+        def get(api, key, kind):
+            calls.append(kind)
+            return dict(total_count=1, jobs=[rest]) if kind == 'jobs' else dict(
+                total_count=int(key == self.day(1)), workflow_runs=[row][:key == self.day(1)])
+        node = dict(databaseId=42, runAttempt=1, checkSuite=dict(checkRuns=dict(totalCount=1, nodes=[dict(
+            databaseId=9, status='COMPLETED', conclusion='CANCELLED', startedAt=job['started_at'],
+            completedAt=job['completed_at'])])))
+        args = ['--repo', self.repo, '--cache', self.cache, '--days', '1', '--jobs', 'batch']
+        with mock.patch.object(self.api.Api, 'get', get), mock.patch('sys.stdout'), \
+                mock.patch.object(self.api.Api, 'graphql', return_value=dict(nodes=[node])):
+            self.assertEqual(self.api.main(args, self.history), 0)
+        self.report()
+        self.assertEqual((status(), stats()['incomplete'], stats().get('seconds'), stats()['neverStarted']),
+                         ('complete', 0, None, 1))
+        self.assertEqual(calls.count('jobs'), 1)
+
     def test_batch_detail_repair_uses_the_shared_budget_once_and_survives_cache_expiry(self):
         config = self.root / 'config.json'
         config.write_text(json.dumps({'ciDemand': {'repo': self.repo, 'scorecard': {'project': 'widgets'}}}))
