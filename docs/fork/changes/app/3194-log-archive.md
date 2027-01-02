@@ -1,4 +1,4 @@
-- Change: The optional log archive seals trace and provider logs for a local collector. The kit provisions the receipt database and the writer retries an unavailable file every minute.
+- Change: The optional log archive seals trace and provider logs for a local collector. The kit provisions the receipt database and the writer retries an unavailable file every minute. A full or uncollected queue never stops rotation, and 30 minutes without a collector raise an owner alert (#3404).
 - Why: Preserve log ranges across rotation while keeping archive setup outside the shipped app and ordinary logging available during outages.
 - Setting: none
 - Default: off until the local collector provisions the log directory

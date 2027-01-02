@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as TestClock from "effect/testing/TestClock";
 import { expect } from "vite-plus/test";
+import { readLogArchiveAlarms } from "../fork/supervise/logArchiveAlarms.ts";
 import { makeEventNdjsonLogStore } from "./EventNdjsonLogger.ts";
 
 const fixture = Effect.gen(function* () {
@@ -270,32 +271,105 @@ it.layer(NodeServices.layer)("archive handoff", (it) => {
     }),
   );
 
+  it.effect("rotates and retires logs over a full queue, and raises the collector alarm", () =>
+    Effect.gen(function* () {
+      const { dir, queue, db } = yield* setup;
+      const logs = NodePath.join(dir, "provider");
+      NodeFS.mkdirSync(logs);
+      const base = NodePath.join(logs, "events.old.log");
+      NodeFS.writeFileSync(base, "legacy");
+      NodeFS.utimesSync(base, 1, 1);
+      yield* TestClock.adjust("30 days");
+      const filePath = NodePath.join(dir, "server.trace.ndjson");
+      // The live log is itself over the old 2 GiB limit (a sparse file, no disk use).
+      NodeFS.writeFileSync(filePath, "");
+      NodeFS.truncateSync(filePath, 3 * 2 ** 30);
+      using reader = db();
+      reader.exec(
+        "INSERT INTO receipts (stream,generation,kind,pin,lo,hi) VALUES ('busy',1,'trace','other',0,2147483648)",
+      );
+      const archive = (yield* openLogArchive(filePath, "trace"))!;
+      yield* Effect.forkChild(archive.pulse);
+      const sink = yield* makeAsyncRotatingFileSink({
+        filePath,
+        maxBytes: 2,
+        maxFiles: 1,
+        archive,
+      });
+      yield* sink.write("ab");
+      yield* sink.write("cd");
+      expect(NodeFS.readFileSync(filePath, "utf8")).toBe("cd");
+      const store = yield* makeEventNdjsonLogStore(NodePath.join(logs, "events.log"));
+      yield* store.close();
+      expect(NodeFS.existsSync(base)).toBe(false);
+      const pin = reader
+        .prepare("SELECT pin FROM receipts WHERE kind='provider' AND hi=6")
+        .get()!.pin;
+      expect(NodeFS.readFileSync(NodePath.join(queue, pin + ".pin"), "utf8")).toBe("legacy");
+      expect(reader.prepare("SELECT reason FROM gaps").all()).toEqual([]);
+
+      const alarms = () => readLogArchiveAlarms(dir, 0).map(({ kind, problem }) => kind + problem);
+      yield* TestClock.adjust("29 minutes");
+      expect(alarms()).toEqual([]);
+      yield* TestClock.adjust("1 minute");
+      expect(alarms()).toEqual(["traceuncollected"]);
+      reader.exec("UPDATE receipts SET ack=1");
+      yield* TestClock.adjust("1 minute");
+      expect(alarms()).toEqual([]);
+      archive.close();
+    }),
+  );
+
   it.effect(
-    "blocks pressure eviction before removing a legacy base then hands it off on restart",
+    "rotates after a bounded wait for receipts and seals the kept pins after a restart",
     () =>
       Effect.gen(function* () {
         const { dir, queue, db } = yield* setup;
-        const logs = NodePath.join(dir, "provider");
-        NodeFS.mkdirSync(logs);
-        const base = NodePath.join(logs, "events.old.log");
-        NodeFS.writeFileSync(base, "legacy");
-        NodeFS.utimesSync(base, 1, 1);
-        yield* TestClock.adjust("30 days");
-        const open = makeEventNdjsonLogStore(NodePath.join(logs, "events.log"));
-        const seed = (yield* openLogArchive(NodePath.join(dir, "server.trace.ndjson"), "trace"))!;
-        seed.close();
-        using reader = db();
-        reader.exec(
-          "INSERT INTO receipts (stream,generation,kind,pin,lo,hi) VALUES ('busy',1,'trace','other',0,2147483648)",
-        );
-        yield* (yield* open).close();
-        expect(NodeFS.existsSync(base)).toBe(true);
-        expect(reader.prepare("SELECT 1 FROM gaps WHERE reason='pressure'").get()).toBeDefined();
-        reader.exec("UPDATE receipts SET ack=1 WHERE stream='busy'");
-        yield* (yield* open).close();
-        expect(NodeFS.existsSync(base)).toBe(false);
-        const pin = reader.prepare("SELECT pin FROM receipts WHERE reason='evict'").get()!.pin;
-        expect(NodeFS.readFileSync(NodePath.join(queue, pin + ".pin"), "utf8")).toBe("legacy");
+        const filePath = NodePath.join(dir, "server.trace.ndjson");
+        const open = Effect.gen(function* () {
+          const archive = (yield* openLogArchive(filePath, "trace"))!;
+          yield* archive.adopt;
+          const sink = yield* makeAsyncRotatingFileSink({
+            filePath,
+            maxBytes: 2,
+            maxFiles: 1,
+            archive,
+          });
+          return { archive, sink };
+        });
+        const { archive, sink } = yield* open;
+        yield* sink.write("ab");
+        yield* sink.write("cd");
+        using lock = db();
+        lock.exec("BEGIN IMMEDIATE");
+        yield* sink.write("ef");
+        expect(NodeFS.readFileSync(filePath, "utf8")).toBe("cdef");
+        // Each name waits on its own: first the live log, then the oldest backup.
+        for (const text of ["gh", "ij", "kl"]) {
+          yield* TestClock.adjust("10 minutes");
+          yield* sink.write(text);
+        }
+        expect(NodeFS.readFileSync(filePath, "utf8")).toBe("kl");
+        expect(NodeFS.existsSync(NodePath.join(queue, "trace.outage"))).toBe(true);
+        archive.close();
+        lock.exec("ROLLBACK");
+
+        const again = yield* open;
+        again.archive.close();
+        const bytes = lock
+          .prepare("SELECT * FROM receipts WHERE hi>lo ORDER BY seq")
+          .all()
+          .map((r) =>
+            NodeFS.readFileSync(NodePath.join(queue, r.pin + ".pin"), "utf8").slice(
+              Number(r.lo),
+              Number(r.hi),
+            ),
+          );
+        expect([...bytes].sort().join("")).toBe("abcdefghijkl");
+        // Every pin without a log name got its last receipt, so the collector can let go of it.
+        for (const row of lock.prepare("SELECT id,reason FROM pins").all())
+          if (NodeFS.statSync(NodePath.join(queue, row.id + ".pin")).nlink === 1)
+            expect(row.reason).toBe("evict");
       }),
   );
 });
