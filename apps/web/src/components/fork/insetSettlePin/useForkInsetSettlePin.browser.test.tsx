@@ -10,7 +10,7 @@ import { expect, it, vi } from "vite-plus/test";
 import "~/index.css";
 import { act, render } from "../../../../test/render";
 import { MessagesTimeline } from "../../chat/MessagesTimeline";
-import { endDistance, recordEndDistances } from "./testEndDistance";
+import { endDistance, recordEndDistances } from "./endDistance.testkit";
 
 type TimelineProps = ComponentProps<typeof MessagesTimeline>;
 type Entry = TimelineProps["timelineEntries"][number];
