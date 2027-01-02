@@ -53,7 +53,8 @@ export function account(name, project, number) {
     must("sudo", ["chown", `${name}:${name}`, home]);
     must("sudo", ["chmod", "700", home]);
     const rights = "list,search,add_file,add_subdirectory,delete_child,read,write,append,execute,delete,readattr,writeattr,readextattr,writeextattr,readsecurity,file_inherit,directory_inherit";
-    for (const who of [name, me]) must("sudo", ["chmod", "-R", "+a", `user:${who} allow ${rights}`, project]);
+    // Never through a link: chmod changes what a link points to, so a plain -R opened the folder outside.
+    for (const who of [name, me]) must("sudo", ["find", project, "!", "-type", "l", "-exec", "chmod", "+a", `user:${who} allow ${rights}`, "{}", "+"]);
     // The account has to walk to the project, and only that.
     for (let up = path.dirname(project); up !== "/" && up !== "/Users"; up = path.dirname(up)) must("sudo", ["chmod", "+a", `user:${name} allow search`, up]);
   } else {

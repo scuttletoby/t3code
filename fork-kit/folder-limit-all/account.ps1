@@ -37,6 +37,12 @@ foreach ($drive in "C:\", "D:\") {
   $sd = New-Object Security.AccessControl.RawSecurityDescriptor $sddl; $raw = New-Object byte[] $sd.BinaryLength; $sd.GetBinaryForm($raw, 0)
   if (-not [Lab2.Raw]::SetFileSecurityW($drive, 4, $raw)) { throw "drive $drive" }
 }
+# The folders on the way to the project: pass through and look at the folder itself, never list it.
+for ($up = Split-Path $Project; $up -and $up.Length -gt 3; $up = Split-Path $up) {
+  $sddl = (Get-Acl $up).GetSecurityDescriptorSddlForm("Access") -replace '^(D:[A-Z]*)((\(D;[^)]*\))*)', ('$1$2' + "(A;;0x1200A0;;;$sid)")
+  $sd = New-Object Security.AccessControl.RawSecurityDescriptor $sddl; $raw = New-Object byte[] $sd.BinaryLength; $sd.GetBinaryForm($raw, 0)
+  if (-not [Lab2.Raw]::SetFileSecurityW($up, 4, $raw)) { throw "folder $up" }
+}
 foreach ($place in "C:\ProgramData", "C:\Users\Public", "C:\Windows\Temp", "C:\Windows\Tasks") { icacls $place /deny "*${sid}:(OI)(CI)(WD,AD,WEA,WA)" /C /Q | Out-Null }
 $a = New-ScheduledTaskAction -Execute $Node -Argument "`"$Here\start.mjs`" `"$Home_`"" -WorkingDirectory $Home_
 $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -MultipleInstances Queue -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries

@@ -31,7 +31,7 @@ function call(step, tools) {
   // Codex keeps these out of the list it sends, but takes the call.
   if (!tool && tools.some((x) => x.name === "exec_command")) {
     if (step.op === "mcp") return { name: "hit", namespace: "mcp__lab", args: {} };
-    if (step.op === "agent") return { name: "spawn_agent", namespace: "collaboration", args: { message: step.prompt, task_name: "lab_child" } };
+    if (step.op === "agent") return { name: "spawn_agent", namespace: "multi_agent_v1", args: { message: step.prompt, task_name: "lab_child" } };
   }
   if (!tool) return;
   const props = tool.schema?.properties ?? {};
