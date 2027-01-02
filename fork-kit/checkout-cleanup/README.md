@@ -124,23 +124,27 @@ follows each release; `--uninstall` removes the copy.
 
 ### Events from T3 Code
 
-The server sends nothing by default. To enable it, set **`T3_CHECKOUT_CLEANUP_COMMAND`** in the T3 server's
-environment and restart that server. Use a JSON array with the absolute path to Python and the arguments from
-the installer's command. Leave out `event` and the selectors. Adapt this example to the paths on the host.
+The server sends nothing by default. To enable it, set
+[`checkoutCleanupCommand`](../../docs/fork/settings/server.checkoutCleanupCommand.md) in the T3 server's `settings.json`
+(a server older than that setting reads the environment variable `T3_CHECKOUT_CLEANUP_COMMAND` instead). No restart is
+needed. Use the absolute path to Python and the arguments from the installer's command. Leave out `event` and the
+selectors. Adapt this example to the paths on the host.
 
 ```json
-[
-  "/usr/bin/python3",
-  "-I",
-  "-B",
-  "/opt/checkout-cleanup/bin/checkout-cleanup",
-  "--config",
-  "/etc/fork-kit.json"
-]
+{
+  "checkoutCleanupCommand": [
+    "/usr/bin/python3",
+    "-I",
+    "-B",
+    "/opt/checkout-cleanup/bin/checkout-cleanup",
+    "--config",
+    "/etc/fork-kit.json"
+  ]
+}
 ```
 
 Include the host's T3 database in `t3Databases`. Try the installer's command by hand with
-`--dry-run` to see its output before enabling it. Unset the variable and restart to switch it off. T3 runs the program
+`--dry-run` to see its output before enabling it. Set it to `[]` to switch it off. T3 runs the program
 without a shell from the server state directory. It appends `event` and repeats the following arguments as needed.
 
 | What T3 observes                            | Arguments                                                |

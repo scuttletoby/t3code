@@ -10,6 +10,7 @@ const WHOLE_ONLY = [
   "accountThreadRules",
   "armedSweep",
   "assistant",
+  "checkoutCleanupCommand",
   "handoff",
   "hiddenUsageWindows",
   "hostTools",

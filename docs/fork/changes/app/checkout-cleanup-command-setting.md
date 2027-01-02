@@ -1,0 +1,5 @@
+- Change: the checkout cleanup command is a setting. `server.checkoutCleanupCommand` replaces the environment variable `T3_CHECKOUT_CLEANUP_COMMAND`: T3 reads it for each batch of ended threads, tasks and pull requests, so switching it on or off needs no restart, and a go-live rehearsal always runs with it off.
+- Why: the desktop app starts its server with a fixed list of variables, so on a Mac the variable could not be set in a way that lasts through a restart of the machine.
+- Setting: `server.checkoutCleanupCommand`
+- Default: `[]` (off)
+- PR: [#3369](https://github.com/scuttletoby/t3code/pull/3369)

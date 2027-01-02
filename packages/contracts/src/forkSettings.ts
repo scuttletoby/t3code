@@ -80,6 +80,10 @@ import { ThreadRolesFromSettingsFile, ThreadRolesPatch } from "./threadRoles.ts"
 import { AssistantSettingsFromSettingsFile, AssistantSettingsPatch } from "./assistant.ts";
 import { ArmedSweepSettingsFromSettingsFile, ArmedSweepSettingsPatch } from "./forkArmedSweep.ts";
 import {
+  CheckoutCleanupCommand,
+  CheckoutCleanupCommandFromSettingsFile,
+} from "./forkCheckoutCleanup.ts";
+import {
   DEFAULT_ORCHESTRATOR_STATE_SETTINGS,
   OrchestratorStateSettingsFromSettingsFile,
   OrchestratorStateSettingsPatch,
@@ -122,6 +126,7 @@ import {
 export * from "./assistant.ts";
 export * from "./forkAccountThreadRules.ts";
 export * from "./forkArmedSweep.ts";
+export * from "./forkCheckoutCleanup.ts";
 export * from "./forkEnvironmentFileLinks.ts";
 export * from "./forkFeatures.ts";
 export * from "./forkFleetUsage.ts";
@@ -269,6 +274,10 @@ export const ForkServerSettingsFields = {
   ),
   /** A pull request a delegated child links is watched for its parent (issue 851); on for fresh installs. */
   childPullRequestWatch: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** Told which threads and pull requests ended, to remove their checkouts. Empty: off. */
+  checkoutCleanupCommand: CheckoutCleanupCommandFromSettingsFile.pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
   /** Commands whose output state_now and the handoff add under their names (issue 851); none. A bad value reads as none. */
   orchestratorState: OrchestratorStateSettingsFromSettingsFile.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_ORCHESTRATOR_STATE_SETTINGS)),
@@ -375,6 +384,7 @@ export const ForkServerSettingsPatchFields = {
   stopFinishedChildren: Schema.optionalKey(StopFinishedChildrenSettingsPatch),
   autoUnlinkFinishedPullRequests: Schema.optionalKey(Schema.Boolean),
   childPullRequestWatch: Schema.optionalKey(Schema.Boolean),
+  checkoutCleanupCommand: Schema.optionalKey(CheckoutCleanupCommand),
   /** Strict: a save refuses a bad source, a name listed twice or an unknown field. */
   orchestratorState: Schema.optionalKey(OrchestratorStateSettingsPatch),
   limitReportOnce: Schema.optionalKey(Schema.Boolean),
@@ -473,6 +483,7 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   stopFinishedChildren: "merge-fields",
   autoUnlinkFinishedPullRequests: "replace",
   childPullRequestWatch: "replace",
+  checkoutCleanupCommand: "replace",
   // One list: a save replaces it whole, so the strict check sees the value that is saved.
   orchestratorState: "replace",
   limitReportOnce: "replace",
