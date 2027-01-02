@@ -1092,6 +1092,8 @@ def wanted_from(rest):
                     wanted = json.load(f)
             except (OSError, ValueError) as e:
                 raise Impossible("The input cannot be read: %s" % type(e).__name__)
+            if not isinstance(wanted, dict) or any(not isinstance(wanted.get(k) or [], list) for k in ("projects", "leftOpen")):
+                raise Impossible("The input is not what T3 writes.")
         elif word == "--person":
             wanted["person"] = rest.pop(0)
         elif word == "--account":
@@ -1106,8 +1108,6 @@ def wanted_from(rest):
         if not pick or not pick[0]:
             raise Impossible("Say which account of T3 may see the project: --account codex/codex (the account's name in T3 and its provider).")
         wanted["projects"] = [{"path": p, "account": {"instanceId": pick[0], "driver": pick[2] or pick[0]}} for p in paths]
-    if not isinstance(wanted, dict):
-        raise Impossible("The input is not what T3 writes.")
     return wanted
 
 
@@ -1129,12 +1129,13 @@ def entries_from(wanted, person, rows):
     text = lambda x: isinstance(x, str) and x.strip() != ""
     for p in wanted.get("projects") or ():
         pick = p.get("account") if isinstance(p, dict) else None
-        if not isinstance(pick, dict) or not text(p.get("path")) or not text(pick.get("instanceId")) or not text(pick.get("driver")):
+        linked = p.get("linkedFolders") or [] if isinstance(p, dict) else []
+        if not isinstance(pick, dict) or not isinstance(linked, list) or not all(map(text, linked)) or not text(p.get("path")) or not text(pick.get("instanceId")) or not text(pick.get("driver")):
             raise Impossible("For each project its folder and the one account that may see it are needed.")
         place = lambda path: {"path": path, "number": folder_holds(path, person, rows)[0]}
         entry = {"folder": place(p["path"]), "account": {k: pick[k] for k in ("instanceId", "driver", "login") if k in pick}}
-        if p.get("linkedFolders"):
-            entry["linkedFolders"] = [place(path) for path in p["linkedFolders"]]
+        if linked:
+            entry["linkedFolders"] = [place(path) for path in linked]
         entries.append(entry)
     return entries
 

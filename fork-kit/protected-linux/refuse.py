@@ -30,14 +30,15 @@ for fs, make in (("vfat", "mkfs.vfat"), ("exfat", "mkfs.exfat"), ("ext4", "mkfs.
     else:
         lab.say("could not make " + fs, out[-100:])
     sh("umount /srv/d; rm -f /srv/d.img")
-code, out = sh("command -v exportfs || apt-get -qq -y install nfs-kernel-server; mkdir -p /srv/nfs/p /srv/nfs-seen && chown {0}: /srv/nfs/p && echo '/srv/nfs 127.0.0.1(rw,no_root_squash,insecure)' > /etc/exports && systemctl restart nfs-server && exportfs -ra && mount -t nfs 127.0.0.1:/srv/nfs /srv/nfs-seen".format(PERSON))
+must("command -v exportfs || apt-get -qq -y install nfs-kernel-server"); before = traces()  # the package makes accounts of its own
+code, out = sh("mkdir -p /srv/nfs/p /srv/nfs-seen && chown {0}: /srv/nfs/p && echo '/srv/nfs 127.0.0.1(rw,no_root_squash,insecure)' > /etc/exports && systemctl restart nfs-server && exportfs -ra && mount -t nfs 127.0.0.1:/srv/nfs /srv/nfs-seen".format(PERSON))
 if code == 0:
     refused("a network drive (NFS)", "/srv/nfs-seen/p", "folder-not-local", "network drive"); sh("umount /srv/nfs-seen; systemctl stop nfs-server")
 else:
     lab.say("could not make NFS", out[-100:])
 r = program("setup", "--input", wanted(P, person="root")); expect("the person is the administrator", "built-in-administrator" in str(r) and traces() == before, why(r))
 r = program("setup", "--input", wanted(P, person="nobody-there")); expect("no such person", "no account" in str(r) and traces() == before, why(r))
-for text in ("", "[]", "{}", '{"projects":[{}]}', '{"projects":[{"path":5,"account":{}}]}', "x"):
+for text in ("", "[]", "{}", '{"projects":[{}]}', '{"projects":[{"path":5,"account":{}}]}', '{"projects":5}', '{"projects":["x"]}', '{"projects":[{"path":"/x","account":"codex"}]}', '{"projects":[{"path":"/x","account":{"instanceId":"codex","driver":"codex"},"linkedFolders":"/y"}]}', "x"):
     put("/srv/wanted.json", text, 0o600); r = program("setup", "--input", "/srv/wanted.json", "--person", PERSON); expect("input %r" % text, not r.get("done") and "error" not in r and traces() == before, why(r))
 release = open("/etc/os-release").read(); real = os.path.realpath("/etc/os-release")
 for title, text, key in (("a system nobody tested", 'ID=mintlike\nPRETTY_NAME="Mintlike 1"\n', "system-not-proven"), ("a newer version of a tested system", 'ID=ubuntu\nVERSION_ID="99.04"\nPRETTY_NAME="Ubuntu 99.04"\n', "version-not-proven"), ("no name at all", "", "system-not-proven")):
