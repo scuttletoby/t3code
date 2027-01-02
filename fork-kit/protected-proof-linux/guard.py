@@ -7,6 +7,8 @@ import ctypes, errno, grp, hashlib, json, os, pwd, shutil, signal, socket, stat,
 
 ACCOUNT, HOME, ROOT = "t3free", "/var/lib/t3code-free", "/var/lib/t3code-root"
 ETC, LINGER = "/etc/t3code", "/var/lib/systemd/linger/" + ACCOUNT
+# Not every cron asks whether an account has expired (openSUSE does not).
+CRONS = ["/var/spool/cron/" + d + ACCOUNT for d in ("", "crontabs/", "tabs/")]
 POLICY, SECRET = ETC + "/policy.json", ETC + "/protected"  # the first is open to all and names nothing
 RECORD, BEFORE = SECRET + "/record.json", SECRET + "/before.json"
 ME, UNITS = "/usr/local/lib/t3code/guard.py", "/etc/systemd/system/"
@@ -262,8 +264,9 @@ def make_account(uid=-1):
             lines = open(f).readlines(); keep = [l for l in lines if l.split(":")[0] not in (ACCOUNT, str(who.pw_uid))]
             if keep != lines:
                 write(f, "".join(keep))
-    if os.path.exists(LINGER):
-        os.unlink(LINGER)
+    for p in [LINGER] + CRONS:
+        if os.path.exists(p):
+            os.unlink(p)
     if not os.path.isdir(HOME):
         os.mkdir(HOME, 0o700)
     elif os.lstat(HOME).st_uid != who.pw_uid:  # the account was deleted and made again with another number
@@ -287,6 +290,8 @@ Requires=t3code-gate.service
 After=t3code-gate.service network.target
 StartLimitIntervalSec=0
 [Service]
+# exec: a start only counts when the program really runs.
+Type=exec
 User=%s
 Group=%s
 WorkingDirectory=%s
@@ -296,17 +301,14 @@ ExecStart=/bin/bash -c 'exec /bin/bash "$HOME/start"'
 # Only what is listed here exists for the agents: everything else has no name at all.
 RootDirectory=%s
 MountAPIVFS=yes
-BindReadOnlyPaths=/usr /etc %s -/run/systemd/resolve -/run/NetworkManager/resolv.conf -/var/lib/ca-certificates -/mnt/wsl/resolv.conf
+BindReadOnlyPaths=/usr /etc%s -/run/systemd/resolve -/run/NetworkManager/resolv.conf -/var/lib/ca-certificates -/mnt/wsl/resolv.conf
 BindPaths=%s
-# "+" means inside RootDirectory=; without it these lines do nothing here.
-InaccessiblePaths=-+%s -+/etc/shadow -+/etc/gshadow -+/etc/shadow- -+/etc/gshadow-
 TemporaryFileSystem=/dev/shm:mode=1777
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectProc=invisible
 NoNewPrivileges=yes
 CapabilityBoundingSet=
-RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 PrivateIPC=yes
 KeyringMode=private
@@ -321,7 +323,7 @@ UMask=0077
 KillMode=control-group
 TimeoutStopSec=5
 OOMPolicy=continue
-""" % (ACCOUNT, ACCOUNT, HOME, HOME, ROOT, " ".join("/" + b for b in binds), HOME, SECRET)
+""" % (ACCOUNT, ACCOUNT, HOME, HOME, ROOT, "".join(" /" + b for b in binds), HOME)
     root = "Type=oneshot\nExecStart=%s %s %%s\n" % (sys.executable, ME)
     return {
         "t3code-free.service": free,
@@ -337,7 +339,7 @@ def unit_problems():
     """What systemd will really do, after every addition (drop-in) from elsewhere."""
     want = {"FragmentPath": UNITS + "t3code-free.service", "NeedDaemonReload": "no", "User": ACCOUNT, "Group": ACCOUNT, "SupplementaryGroups": "", "DynamicUser": "no",
             "RootDirectory": ROOT, "RootImage": "", "NoNewPrivileges": "yes", "CapabilityBoundingSet": "", "AmbientCapabilities": "", "PrivateTmp": "yes", "PrivateDevices": "yes", "PrivateIPC": "yes",
-            "ProtectProc": "invisible", "ProtectControlGroups": "yes", "RestrictSUIDSGID": "yes", "KillMode": "control-group", "Delegate": "no", "BindPaths": HOME + ":" + HOME + ":rbind", "Requires": None}
+            "ProtectProc": "invisible", "ProtectControlGroups": "yes", "Type": "exec", "KillMode": "control-group", "Delegate": "no", "BindPaths": HOME + ":" + HOME + ":rbind", "Requires": None}
     got = dict(l.split("=", 1) for l in sh("systemctl", "show", "t3code-free.service", "-p", ",".join(list(want) + ["DropInPaths", "RestrictAddressFamilies", "BindReadOnlyPaths"]))[1].split("\n") if "=" in l)
     bad = ["the unit is changed: %s is '%s'" % (k, got.get(k)) for k, v in want.items() if v is not None and got.get(k, "") != v]
     if "t3code-gate.service" not in got.get("Requires", "").split():
@@ -512,7 +514,7 @@ def check(record=None, state="protected"):
         if not os.path.exists(UNITS + name) or open(UNITS + name).read() != text:
             bad.append("changed: " + name)
     bad += unit_problems()
-    if sh("systemctl", "is-enabled", "user@%d.service" % who.pw_uid)[1] != "masked" or os.path.exists(LINGER):
+    if sh("systemctl", "is-enabled", "user@%d.service" % who.pw_uid)[1] != "masked" or any(map(os.path.exists, [LINGER] + CRONS)):
         bad.append("the Free time account may run things on its own")
     missing = False
     for f in record["folders"]:

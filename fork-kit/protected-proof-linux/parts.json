@@ -14,5 +14,10 @@
  {"name": "vm fedora-44", "os": "ubuntu-24.04", "run": "vm https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2 doors,life,work,boot"},
  {"name": "vm opensuse-tumbleweed", "os": "ubuntu-24.04", "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 doors,life,work,boot"},
  {"name": "vm arch", "os": "ubuntu-24.04", "run": "vm https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2 doors,life,work,boot"},
- {"name": "vm almalinux-9", "os": "ubuntu-24.04", "run": "vm https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2 doors,life,work,boot"}
+ {"name": "vm almalinux-9", "os": "ubuntu-24.04", "run": "vm https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2 doors,life,work,boot"},
+ {"name": "work ubuntu-24.04-arm", "os": "ubuntu-24.04-arm", "run": "host work agents"},
+ {"name": "refuse ubuntu-20.04", "os": "ubuntu-24.04", "run": "vm https://cloud-images.ubuntu.com/focal/current/focal-server-cloudimg-amd64.img refuse"},
+ {"name": "refuse almalinux-8", "os": "ubuntu-24.04", "run": "vm https://repo.almalinux.org/almalinux/8/cloud/x86_64/images/AlmaLinux-8-GenericCloud-latest.x86_64.qcow2 refuse"},
+ {"name": "refuse alpine", "os": "ubuntu-24.04", "run": "vm https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/cloud/nocloud_alpine-3.23.4-x86_64-bios-cloudinit-r0.qcow2 refuse"},
+ {"name": "wsl", "os": "windows-2025", "run": "wsl"}
 ]

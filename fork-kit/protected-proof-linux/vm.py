@@ -78,7 +78,7 @@ if "boot" in parts:
             failed.append(title)
     lab = PY + " -c \"import sys;sys.path.insert(0,'/root/lab');import lab;%s\""
     SETUP = "setup --person lab-person /home/lab-person/work/Quiet-Otter /srv/games/Quiet-Otter"
-    vin(lab % "lab.person()")
+    vin("loginctl disable-linger lab-person"); vin(lab % "lab.person()")
     # Lab only: ask systemd to start Free time at every start, so a start without a good test would show.
     ask = "mkdir -p /etc/systemd/system/multi-user.target.wants && ln -sf ../t3code-free.service /etc/systemd/system/multi-user.target.wants/ && systemctl daemon-reload"
     state = "cat /proc/sys/kernel/random/boot_id | cut -c1-8; systemctl is-active t3code-free; test -e /var/lib/t3code-free/was-here && echo AGENTS-RAN"

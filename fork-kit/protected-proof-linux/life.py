@@ -70,6 +70,7 @@ cases = [
     ("the account gets extra numbers (subuid)", "echo t3free:900000:65536 >> /etc/subuid", ""),
     ("the unit file is changed", "sed -i s/NoNewPrivileges=yes/NoNewPrivileges=no/ /etc/systemd/system/t3code-free.service && systemctl daemon-reload", ""),
     ("its own user manager is allowed again", "systemctl unmask user@%d" % uid, ""),
+    ("the account has a cron job", "echo '* * * * * true' | crontab -u t3free -", ""),
     ("the account was deleted", "userdel t3free", "setup"),
     ("something is added to the unit (drop-in)", "mkdir -p {0} && printf '[Service]\\nNoNewPrivileges=no\\n' > {0}/x.conf && systemctl daemon-reload".format(DROP), "rm -r %s; systemctl daemon-reload" % DROP),
     ("the unit gets a hole through a distribution-wide addition", "mkdir -p /etc/systemd/system/service.d && printf '[Service]\\nBindReadOnlyPaths=/srv\\n' > /etc/systemd/system/service.d/x.conf && systemctl daemon-reload", "rm -r /etc/systemd/system/service.d; systemctl daemon-reload"),
