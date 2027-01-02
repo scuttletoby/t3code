@@ -8,7 +8,7 @@ rows the test writes. RedCheck breaks each refusal in a copy of the code and sho
 
   python3 -I -B fork-kit/cleaner/tests/clones.test.py
 """
-import json, os, shutil, sqlite3, sys, time, unittest
+import json, os, shutil, sqlite3, subprocess, sys, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -234,20 +234,40 @@ class Clones(Case):
                 os.unlink(companion)
                 os.unlink(path)
 
-    def test_build_output_still_checks_credentials_in_nested_caches(self):
+    def test_names_in_caches_and_of_links_in_build_output_do_not_count(self):
+        """Packages ship such names and installers link them. A cache in build output is a cache, and so is
+        everything in a cache. A real credential file beside them in build output still counts."""
+        caches = ('.pytest_cache/pkg', 'build/.pytest_cache/pkg', '.pytest_cache/build/pkg')
+        names = ('cacert.pem', '.env', 'passwords.json')
+        cases = [(folder, name, link) for folder in caches for name, link in (*((n, False) for n in names), ('js-tokens', True))]
+        cases += [('build/pkg', name, True) for name in (*names, 'js-tokens')]
         clone = self.loose()
-        self.file(os.path.join(clone, 'build', 'pkg', '.pytest_cache', 'id_rsa'))
-        for pattern in ('build/', 'build/pkg/.pytest_cache/', 'build/pkg/.pytest_cache/*'):
-            with self.subTest(pattern=pattern):
-                self.file(os.path.join(clone, '.git', 'info', 'exclude'), pattern + '\n')
-                self.idle(clone)
-                self.assertKept(self.plan(self.clones_cfg(regenerable=['build'])), clone, 'ignored files', 'build')
+        cfg = self.clones_cfg(regenerable=['build'])
+        for folder, name, link in cases:
+            path = os.path.join(self.mkdir(clone, *folder.split('/')), name)
+            if link:
+                os.symlink('elsewhere', path)
+            else:
+                self.file(path)
+            for pattern in (folder.split('/')[0] + '/', folder + '/*'):
+                with self.subTest(folder=folder, name=name, link=link, pattern=pattern):
+                    self.file(os.path.join(clone, '.git', 'info', 'exclude'), pattern + '\n')
+                    status = self.git(clone, 'status', '--porcelain', '--ignored=matching').splitlines()
+                    self.assertIn('!! ' + (pattern if pattern.endswith('/') else f'{folder}/{name}'), status)
+                    self.idle(clone)
+                    self.assertDeletes(self.plan(cfg), clone)
+                    if folder == 'build/pkg':
+                        secret = self.file(os.path.join(clone, folder, 'server.pem'))
+                        self.idle(clone)
+                        self.assertKept(self.plan(cfg), clone, 'ignored files', 'build')
+                        os.unlink(secret)
+            os.unlink(path)
 
     def test_ignored_cache_contents_are_checked_before_removal(self):
         cases = (
-            ('.pytest_cache/', 'pkg/output.pyc', 'pkg/.netrc', False),
+            ('build/', 'pkg/output.pyc', 'pkg/.netrc', False),
             ('.pytest_cache/', 'pkg/output.pyc', 'pkg/unreadable', True),
-            ('.pytest_cache/pkg/*', 'pkg/output.pyc', 'pkg/.netrc', False),
+            ('build/pkg/*', 'pkg/output.pyc', 'pkg/.netrc', False),
             ('.pytest_cache/pkg/*', 'pkg/output.pyc', 'pkg/unreadable', True),
             ('build/*', 'one\ntwo/entry', 'one\rtwo/.netrc', False),
             ('build/*/*', 'one\ntwo/entry', 'one\rtwo/entry', True),
@@ -317,6 +337,37 @@ class Clones(Case):
         self.assertEqual(code, 0, lines)                        # kept for what they are: no error
         for path in (clone, tree, empty, plain, loose_file, os.path.join(self.work, 'link')):
             self.assertTrue(os.path.lexists(path), path)
+
+    def test_a_worktree_with_a_line_break_in_its_path_keeps_the_clone(self):
+        """Its index, HEAD and reflog are in the clone. Git prints the path as it is, and the worktree is outside
+        every root, so only git's list names it. An older Git cannot give that list: no answer keeps."""
+        for index, mark in enumerate(('\r', '\u2028', '\n\n')):
+            clone = self.loose(f'fix-{index}')
+            cfg = self.clones_cfg()
+            item = self.assertDeletes(self.plan(cfg), clone)
+            self.worktree(clone, f'lin{mark}ked', f'linked-{index}', into=self.mkdir('elsewhere'))
+            self.idle(clone)
+            with self.subTest(mark=mark, stage='plan'):
+                self.assertKept(self.plan(cfg), clone, 'worktrees hang off it', f'lin{mark}ked')
+            with self.subTest(mark=mark, stage='recheck'):
+                self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
+                self.assertEqual(item.done, 'refused')
+                self.assertEqual(self.c.engine.read_journal(cfg), [])
+                self.assertTrue(os.path.isfile(os.path.join(clone, '.git', 'index')))
+
+        clone = self.loose('plain')
+        item = self.assertDeletes(self.plan(cfg), clone)
+        real = self.c.facts._run
+
+        def old_git(argv, *args, **options):
+            if 'worktree' in argv and '-z' in argv:
+                return subprocess.CompletedProcess(argv, 129, '', "error: unknown switch `z'\n")
+            return real(argv, *args, **options)
+        with mock.patch.object(self.c.facts, '_run', old_git):
+            self.assertKept(self.plan(cfg), clone, 'could not read', 'worktree: exit 129')
+            self.delete_all(cfg, self.facts(cfg), [item])
+        self.assertEqual(item.done, 'refused')
+        self.assertTrue(os.path.isdir(clone))
 
     def test_no_remote_or_no_github_remote_keeps_it(self):
         alone = self.mkdir('work', 'alone')

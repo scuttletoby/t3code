@@ -402,6 +402,8 @@ class Case(unittest.TestCase):
     def installed_packages(self, tree):
         self.file(os.path.join(tree, 'node_modules', 'js-tokens', 'index.js'))
         self.file(os.path.join(tree, 'node_modules', '.pnpm', 'js-tokens@4.0.0', 'package.json'), '{}')
+        self.file(os.path.join(tree, 'node_modules', 'certs', 'cacert.pem'))
+        os.symlink('../js-tokens@4.0.0', os.path.join(self.mkdir(tree, 'node_modules', '.pnpm', 'node_modules'), 'js-tokens'))
 
     def commit(self, tree, name='work.txt', text=None):
         self.file(os.path.join(tree, name), text or f'{name} {next(_count)}\n')

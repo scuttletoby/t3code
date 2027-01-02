@@ -101,11 +101,21 @@ def matches(name, globs):
 
 
 DATA_SUFFIXES = ('', '.conf', '.ini', '.json', '.properties', '.toml', '.txt', '.yaml', '.yml')
+CACHE = 'cache'  # `output` inside a built-in cache folder (REGENERABLE), at any depth
+
+
+def output_below(name, output):
+    """How names inside the ignored folder `name` are judged, when `output` says how `name` itself was."""
+    return CACHE if output == CACHE or name in REGENERABLE else output
 
 
 def protected_output(name, mode, output):
+    # Packages ship names such as `cacert.pem`, and installers link them: a name in a cache says nothing. A link
+    # holds no data, so its name does not count in build output either.
+    if output == CACHE or (output and stat.S_ISLNK(mode)):
+        return False
     # Package names and build artifacts describe what they handle. Keep the broader word check for
-    # possible local data (including extensionless files) and links even inside build output.
+    # possible local data (including extensionless files) even inside build output.
     if output and (
         stat.S_ISDIR(mode) or (stat.S_ISREG(mode) and os.path.splitext(name)[1].lower() not in DATA_SUFFIXES)
     ):
@@ -567,7 +577,7 @@ def _check(cfg, facts, path, kind, look, orphans, folders, ignored_dirs):
 
     # A credential-looking directory needs proof for every entry under it, including ignored files.
     gits, counted, credentials = [], set(), {}
-    # None outside a collapsed ignored folder, True for build output, False for generated hooks.
+    # None outside a collapsed ignored folder, True for build output, False for generated hooks, CACHE in a cache.
     stack = [(path, kind == 'path', True, None, False, None)]
     while stack:
         here, names, plain, checkout, sensitive, output = stack.pop()
@@ -628,7 +638,8 @@ def _check(cfg, facts, path, kind, look, orphans, folders, ignored_dirs):
             is_git = plain and entry.name == '.git'
             if stat.S_ISDIR(est.st_mode):
                 quiet = is_git or entry.name in REGENERABLE
-                stack.append((entry.path, names and not quiet, plain and not is_git, checkout, protected, output))
+                below = None if output is None else output_below(entry.name, output)
+                stack.append((entry.path, names and not quiet, plain and not is_git, checkout, protected, below))
 
     for where, paths in credentials.items():
         try:

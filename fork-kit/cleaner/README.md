@@ -470,6 +470,9 @@ named separately in `worktrees.repos[].clones`. The cleaner keeps the private an
 follows chains of `objects/info/alternates`. Paths needed along the way count too, including directories
 before `..` and intermediate links to a checkout. Linked Git metadata and unreadable or ambiguous
 dependencies keep the clone. A missing root is allowed.
+Git's own worktree list is read NUL-delimited (`git worktree list --porcelain -z`, Git 2.36 or newer), so a line
+break in a path cannot hide a worktree. An older Git gives no answer, which keeps every checkout and branch that
+needs the list (`could not read`).
 Borrowers outside this inventory can go unseen. Working files go first and `.git` last.
 
 ### `docker`
@@ -1185,13 +1188,17 @@ fails for a key that is not placed there). Three keys take a refusal away. `push
 only for a branch whose HEAD GitHub's default branch holds right now; every other refusal still holds. `layered` (a cold or dedupe folder may be
 on a filesystem that is not local: an overlay, FUSE or a share) is a yes or no, false by default. `regenerable` takes plain folder names
 only: no `/` and no wildcard, so `["*"]` is refused and can never take the `ignored files` refusal away. A name
-frees an ignored folder of that name and its contents, never a file of that name. The same checks apply to built-in caches, whether
-Git lists a directory or its contents. Unreadable entries keep the checkout. The folder itself and its
-parents still get the full credential name check. Inside it, package folders and generated files such as
-reports and compiler output can have names containing `token`, `secret`, `credential`, `password` or `passwd`.
-Those words still keep the checkout for extensionless files and common data files (`.conf`, `.ini`, `.json`,
-`.properties`, `.toml`, `.txt`, `.yaml`, `.yml`), including generated ones. Specific credential names such as
-`.env`, `.env.*`, `*.pem`, `id_rsa*` and `.netrc` always keep it at any depth. Only list folders you can rebuild.
+frees an ignored folder of that name and its contents, never a file of that name. The answer is the same whether
+Git lists a directory or its contents. Unreadable entries keep the checkout. The folder itself and its parents
+still get the full credential name check. Inside the built-in caches (`node_modules`, `__pycache__`,
+`.pytest_cache`), at any depth and also within a listed folder, names do not count: packages ship files such as
+`cacert.pem`, and installers link packages such as `js-tokens`. Never keep a credential there. Inside a listed
+folder the name of a symbolic link does not count either, since a link holds no data. There, package folders and
+generated files such as reports and compiler output can have names containing `token`, `secret`, `credential`,
+`password` or `passwd`. Those words still keep the checkout for extensionless files and common data files
+(`.conf`, `.ini`, `.json`, `.properties`, `.toml`, `.txt`, `.yaml`, `.yml`), including generated ones. Specific
+credential names such as `.env`, `.env.*`, `*.pem`, `id_rsa*` and `.netrc` keep it at any depth of a listed
+folder, outside a built-in cache. Only list folders you can rebuild.
 
 GitHub is read with the `gh` command of the user the cleaner runs as.
 

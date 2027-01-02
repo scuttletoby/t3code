@@ -1191,8 +1191,7 @@ def regenerable(repo, path, name, ignored_dirs):
     for part in folders:
         if guard.protected_output(part, stat.S_IFDIR, output):
             return False
-        if part in repo.regenerable:
-            output = True
+        output = guard.output_below(part, output or part in repo.regenerable)
     full = os.path.join(path, *parts)
     try:
         parent = _open_parent(full)

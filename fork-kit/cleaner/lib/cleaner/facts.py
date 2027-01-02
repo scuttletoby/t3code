@@ -876,12 +876,13 @@ def git_code(cwd, *args, bare=False):
 
 
 def worktree_list(cwd, bare=False):
-    """`git worktree list --porcelain` as a list of dicts; the first is the main worktree. A flag without a value
-    (bare, detached, locked) holds ''."""
+    """`git worktree list --porcelain -z` as a list of dicts; the first is the main worktree. A flag without a value
+    (bare, detached, locked) holds ''. NUL-delimited, since a path may hold any line break. Git before 2.36 has no
+    `-z` there and fails: Unreadable, which keeps."""
     entries = []
-    for block in git(cwd, 'worktree', 'list', '--porcelain', bare=bare).split('\n\n'):
+    for block in git(cwd, 'worktree', 'list', '--porcelain', '-z', bare=bare).split('\0\0'):
         entry = {}
-        for line in block.splitlines():
+        for line in block.split('\0'):
             key, _, value = line.partition(' ')
             entry[key] = value
         if 'worktree' in entry:
@@ -969,7 +970,7 @@ def _read_place(place):
         listed = True
         for name in names:
             try:
-                with open(os.path.join(admin, name, 'gitdir'), errors='surrogateescape') as f:
+                with open(os.path.join(admin, name, 'gitdir'), errors='surrogateescape', newline='') as f:
                     named = f.read().strip()
             except (FileNotFoundError, NotADirectoryError):
                 continue
