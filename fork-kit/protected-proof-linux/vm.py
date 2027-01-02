@@ -143,25 +143,36 @@ if "again" in parts:
     if good < 10:
         failed.append("again")
 if "hunt" in parts:
-    # The exact order of the restart that failed: linger switched on again, its own service written, sync, reboot. Then only looking.
-    print(vin(PY + " -c \"import sys;sys.path.insert(0,'/root/lab');import lab;lab.person();print(lab.setup())\"")[1])
-    vin("mkdir -p /var/log/journal; systemd-tmpfiles --create --prefix /var/log/journal; systemctl restart systemd-journald; printf 'sleep 9999' > /var/lib/t3code-free/start; chown t3free /var/lib/t3code-free/start")
-    print(vin("systemctl --version | head -1; findmnt -no SOURCE,FSTYPE,OPTIONS /var; systemctl cat systemd-logind user@.service sshd | grep -E '^(After|Before|Wants|Requires)'")[1])
+    # The order of the restart that failed: the person has no manager at all, then linger on, its service, sync and reboot at once.
+    print(vin("ls -ld /var/log/journal; systemctl --version | head -1; findmnt -no SOURCE,FSTYPE,OPTIONS /var; getenforce; ls -ldZ /var/lib/systemd/linger")[1], flush=True)
+    print(vin(PY + " -c \"import sys;sys.path.insert(0,'/root/lab');import lab;lab.person();print(lab.setup())\"")[1], flush=True)
+    vin("printf 'sleep 9999' > /var/lib/t3code-free/start; chown t3free /var/lib/t3code-free/start")
     boot_id = lambda: vin("cat /proc/sys/kernel/random/boot_id", 10)[1]
+    def again(cmd):
+        """Only a new start counts: the old one still answers while it ends."""
+        old = boot_id(); vin(cmd + "; sync; reboot", 20); began = time.time()
+        while time.time() - began < 240:
+            new = vin("cat /proc/sys/kernel/random/boot_id", 10)
+            if new[0] == 0 and new[1] != old:
+                return
+            time.sleep(0.3)
+        print("LAB BROKE: no new start", flush=True); sys.exit(1)
     bad = 0
-    for n in range(40):
-        old = boot_id()
-        vin("loginctl disable-linger lab-person; sleep 1; loginctl enable-linger lab-person; d=/home/lab-person/.config/systemd/user; mkdir -p $d/default.target.wants; printf '[Service]\\nType=oneshot\\nExecStart=%s /srv/ask.py start\\n' > $d/work.service; ln -sf ../work.service $d/default.target.wants/; chown -R lab-person /home/lab-person/.config; sync; reboot" % PY, 20)
-        time.sleep(8); up(); first = boot_id(); began = time.time(); live = False; other = first == old
-        while time.time() - began < 90 and not live:
+    for n in range(30):
+        again("loginctl disable-linger lab-person; rm -rf /home/lab-person/.config/systemd")
+        gone = vin("loginctl list-users --no-legend; ls /run/user")[1]
+        again("loginctl enable-linger lab-person; d=/home/lab-person/.config/systemd/user; mkdir -p $d/default.target.wants; printf '[Service]\\nType=oneshot\\nExecStart=%s /srv/ask.py start\\n' > $d/work.service; ln -sf ../work.service $d/default.target.wants/; chown -R lab-person /home/lab-person/.config" % PY)
+        began = time.time(); live = False
+        while time.time() - began < 60 and not live:
             live = vin("systemctl is-active t3code-free", 10)[1] == "active"; time.sleep(0.5)
         took = time.time() - began
-        print("| restart %d | %s | %.1f s after ssh answered | first answer from the %s start |" % (n + 1, "started" if live else "**NOT STARTED**", took, "OLD" if other else "new"), flush=True)
-        if not live or took > 5 or other:
+        print("| restart %d | %s | %.1f s after ssh answered |" % (n + 1, "started" if live else "**NOT STARTED**", took), flush=True)
+        if not live or took > 5:
             bad += 1
-            if bad < 6:
-                print(vin("cat /proc/sys/kernel/random/boot_id; uptime; ls -l /var/lib/systemd/linger; systemctl list-jobs --no-pager; systemctl status user@$(id -u lab-person) systemd-logind --no-pager -n 15; journalctl -b --no-pager -o short-monotonic | grep -vE 'kernel: (ACPI|pci|acpi)' | tail -250")[1][-24000:], flush=True)
-                print("---- the start before", vin("journalctl -b -1 --no-pager -o short-monotonic | tail -40")[1][-4000:], flush=True)
-    print("## late or not started: %d of 40" % bad)
+            if bad < 5:
+                print("before: %s" % gone.replace("\n", " "), flush=True)
+                print(vin("journalctl --list-boots --no-pager | tail -3; ls -lZ /var/lib/systemd/linger; ls -laR /home/lab-person/.config/systemd; systemctl list-jobs --no-pager; u=$(id -u lab-person); systemctl status user@$u user-runtime-dir@$u systemd-logind --no-pager -n 20; echo ---- this start; journalctl -b --no-pager -o short-monotonic | grep -vE ' kernel: ' | tail -260")[1][-26000:], flush=True)
+                print("---- the start before", vin("journalctl -b -1 --no-pager -o short-monotonic | grep -vE ' kernel: ' | tail -70")[1][-7000:], flush=True)
+    print("## late or not started: %d of 30" % bad, flush=True)
 power_cut()
 print("## not as wanted: %s" % failed); sys.exit(1 if failed else 0)

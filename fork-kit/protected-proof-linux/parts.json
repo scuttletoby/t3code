@@ -1,41 +1,41 @@
 [
  {
-  "name": "hunt openSUSE 1",
+  "name": "hunt2 openSUSE 1",
   "os": "ubuntu-24.04",
   "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 hunt"
  },
  {
-  "name": "hunt openSUSE 2",
+  "name": "hunt2 openSUSE 2",
   "os": "ubuntu-24.04",
   "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 hunt"
  },
  {
-  "name": "hunt openSUSE 3",
+  "name": "hunt2 openSUSE 3",
   "os": "ubuntu-24.04",
   "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 hunt"
  },
  {
-  "name": "hunt openSUSE 4",
+  "name": "hunt2 openSUSE 4",
   "os": "ubuntu-24.04",
   "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 hunt"
  },
  {
-  "name": "hunt openSUSE 5",
+  "name": "hunt2 openSUSE 5",
   "os": "ubuntu-24.04",
   "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 hunt"
  },
  {
-  "name": "hunt openSUSE 6",
+  "name": "hunt2 openSUSE 6",
   "os": "ubuntu-24.04",
   "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 hunt"
  },
  {
-  "name": "hunt openSUSE 7",
+  "name": "hunt2 openSUSE 7",
   "os": "ubuntu-24.04",
   "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 hunt"
  },
  {
-  "name": "hunt openSUSE 8",
+  "name": "hunt2 openSUSE 8",
   "os": "ubuntu-24.04",
   "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 hunt"
  }
