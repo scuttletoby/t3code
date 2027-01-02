@@ -19343,10 +19343,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               turnItemRunId: latest.id,
             },
           );
-          if (
-            usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId) &&
-            !(selectedRun !== undefined && forkQueueGate?.sentAnyway(selectedRun)) // Fork
-          ) {
+          const sentAnyway = selectedRun !== undefined && forkQueueGate?.sentAnyway(selectedRun); // Fork
+          if (!sentAnyway && usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId)) {
             return yield* new OrchestratorDispatchError({
               commandId: command.commandId,
               commandType: command.type,

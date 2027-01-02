@@ -11,6 +11,7 @@ import { useThreadRouteRef } from "~/hooks/useThreadRouteTarget";
 import { cn } from "~/lib/utils";
 import { useQuietThreadProjection } from "~/state/entities";
 import { useUpdatePause } from "../fork/updatePause/useForkUpdatePauseItems";
+import { ForkUsageHoldNote, type ForkUsageHold } from "../fork/usageHold/ForkUsageHoldNote";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
   awaitingDelivery,
@@ -57,12 +58,17 @@ function useDeliveryContext(entry: QueuedThreadRun | undefined): QueuedDeliveryC
 export function ForkQueuedDeliveryNote({
   entry,
   sending,
-}: {
+  note = null,
+  activeRunId = null,
+  canAct = false,
+  canSend = false,
+}: Partial<ForkUsageHold> & {
   readonly entry: QueuedThreadRun | undefined;
   readonly sending: boolean;
 }) {
   const context = useDeliveryContext(entry);
   const messages = useMessages();
+  const environmentId = useThreadRouteRef()?.environmentId;
   if (sending || entry === undefined) {
     return (
       <span role="status" className="me-1 text-xs text-foreground">
@@ -70,6 +76,9 @@ export function ForkQueuedDeliveryNote({
       </span>
     );
   }
+  // The first row that waits for its account's usage.
+  if (note !== null && environmentId !== undefined)
+    return <ForkUsageHoldNote {...{ note, environmentId, activeRunId, canAct, canSend }} />;
   // Below the row whose note names the account and the reset (ForkUsageHoldNote.tsx).
   if (waitsForUsage(entry)) {
     return (

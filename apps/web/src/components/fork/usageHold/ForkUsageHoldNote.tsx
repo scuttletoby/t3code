@@ -1,7 +1,8 @@
 /**
  * Fork (issue 3116): the note under the first queued message that waits for its account's usage: which
- * account, until when, and *Switch account*, *Send anyway*, *Cancel*. QueuedRunsControl shows it.
+ * account, until when, and *Switch account*, *Send anyway*, *Cancel*. As in the phone apps.
  */
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   usageHoldAccounts,
@@ -11,16 +12,18 @@ import {
   usageHoldText,
 } from "@t3tools/client-runtime/fork/usage-hold";
 import {
+  type AtomCommandResult,
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type { ProviderInstanceId, ScopedThreadRef } from "@t3tools/contracts";
-import type { TimestampFormat } from "@t3tools/contracts/settings";
+import type { EnvironmentId, ProviderInstanceId, RunId } from "@t3tools/contracts";
+import { AsyncResult } from "effect/reactivity";
 import { HourglassIcon } from "lucide-react";
-import { useMessages } from "gt-react";
+import { msg, useMessages } from "gt-react";
 import { useState } from "react";
 
 import { useComposerDraftStore } from "../../../composerDraftStore";
+import { useClientSettings } from "../../../hooks/useSettings";
 import { useEnvironmentProviders } from "../../../state/environments";
 import { threadEnvironment } from "../../../state/threads";
 import { useAtomCommand } from "../../../state/use-atom-command";
@@ -29,50 +32,78 @@ import { Button } from "../../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../../ui/menu";
 import { toastManager } from "../../ui/toast";
 
-export function ForkUsageHoldNote(props: {
-  readonly note: UsageHoldNote;
-  readonly threadRef: ScopedThreadRef;
-  readonly timestampFormat: TimestampFormat;
-  /** False for a person who only watches the thread. */
+export interface ForkUsageHold {
+  readonly note: UsageHoldNote | null;
+  readonly activeRunId: RunId | null;
+  /** False for a person who only watches the thread, and while the message is being edited. */
   readonly canAct: boolean;
   readonly canSend: boolean;
-  readonly busy: boolean;
-  readonly onSend: () => void;
-  readonly onCancel: () => void;
+}
+
+export function ForkUsageHoldNote({
+  note,
+  environmentId,
+  activeRunId,
+  canAct,
+  canSend,
+}: ForkUsageHold & {
+  readonly note: UsageHoldNote;
+  readonly environmentId: EnvironmentId;
 }) {
-  const { note, threadRef } = props;
   const messages = useMessages();
   const labels = usageHoldLabels(messages);
-  const providers = useEnvironmentProviders().get(threadRef.environmentId);
-  const edit = useAtomCommand(threadEnvironment.editQueuedRun, { reportFailure: false });
-  const [switching, setSwitching] = useState(false);
-  const busy = props.busy || switching;
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const providers = useEnvironmentProviders().get(environmentId);
+  const silent = { reportFailure: false };
+  const edit = useAtomCommand(threadEnvironment.editQueuedRun, silent);
+  const start = useAtomCommand(threadEnvironment.resumeThreadQueue, silent);
+  const promote = useAtomCommand(threadEnvironment.promoteQueuedRun, silent);
+  const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun, silent);
+  const [busy, setBusy] = useState(false);
   const accounts = usageHoldAccounts(note, providers);
+  const { id: runId, threadId } = note.first.run;
 
+  const act = async (title: string, run: () => Promise<AtomCommandResult<unknown, unknown>>) => {
+    setBusy(true);
+    const result = await run();
+    setBusy(false);
+    if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
+    toastManager.add({
+      type: "error",
+      title,
+      description: errorDisplayMessage(squashAtomCommandFailure(result), messages) ?? undefined,
+    });
+  };
   const switchTo = async (instanceId: ProviderInstanceId) => {
-    setSwitching(true);
     const edits = usageHoldSwitch(note, instanceId);
     // The composer goes along, so what is typed next goes to the same account.
     useComposerDraftStore
       .getState()
-      .setModelSelection(threadRef, edits[0]?.modelSelection, { explicit: true });
-    for (const input of edits) {
-      const result = await edit({
-        environmentId: threadRef.environmentId,
-        input: { threadId: threadRef.threadId, ...input },
+      .setModelSelection(scopeThreadRef(environmentId, threadId), edits[0]?.modelSelection, {
+        explicit: true,
       });
-      if (result._tag === "Success") continue;
-      if (!isAtomCommandInterrupted(result)) {
-        toastManager.add({
-          type: "error",
-          title: labels.failed,
-          description: errorDisplayMessage(squashAtomCommandFailure(result), messages) ?? undefined,
-        });
+    await act(labels.failed, async () => {
+      let result: AtomCommandResult<unknown, unknown> = AsyncResult.success(undefined);
+      for (const input of edits) {
+        result = await edit({ environmentId, input: { threadId, ...input } });
+        if (result._tag === "Failure") break;
       }
-      break;
-    }
-    setSwitching(false);
+      return result;
+    });
   };
+  const send = () =>
+    act(messages(msg("Could not send queued message")), () =>
+      activeRunId === null
+        ? start({ environmentId, input: { threadId, runId } })
+        : promote({
+            environmentId,
+            input: { threadId, queuedRunId: runId, targetRunId: activeRunId },
+          }),
+    );
+  const remove = () =>
+    act(messages(msg("An error occurred.")), () =>
+      cancel({ environmentId, input: { threadId, runId } }),
+    );
 
   return (
     <div
@@ -86,7 +117,7 @@ export function ForkUsageHoldNote(props: {
           note,
           formatUpcomingTimestamp(
             note.hold.resetsAt,
-            props.timestampFormat,
+            timestampFormat,
             undefined,
             undefined,
             messages,
@@ -94,7 +125,7 @@ export function ForkUsageHoldNote(props: {
           messages,
         )}
       </p>
-      {props.canAct ? (
+      {canAct ? (
         <div className="flex flex-wrap items-center gap-1 ps-4">
           {accounts.length > 0 ? (
             <Menu>
@@ -110,15 +141,10 @@ export function ForkUsageHoldNote(props: {
               </MenuPopup>
             </Menu>
           ) : null}
-          <Button
-            size="xs"
-            variant="ghost"
-            disabled={busy || !props.canSend}
-            onClick={props.onSend}
-          >
+          <Button size="xs" variant="ghost" disabled={busy || !canSend} onClick={() => void send()}>
             {labels.sendAnyway}
           </Button>
-          <Button size="xs" variant="ghost" disabled={busy} onClick={props.onCancel}>
+          <Button size="xs" variant="ghost" disabled={busy} onClick={() => void remove()}>
             {labels.cancel}
           </Button>
         </div>

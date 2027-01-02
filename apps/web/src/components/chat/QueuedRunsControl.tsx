@@ -69,7 +69,6 @@ import { FoldedMessageHeader, useScheduledTaskTitle } from "./TimelineUserMessag
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
 import { ForkQueuedDeliveryNote } from "./forkQueuedDeliveryNote"; // Fork (steer in)
 import { usageHoldNote } from "@t3tools/client-runtime/fork/usage-hold"; // Fork (usage hold)
-import { ForkUsageHoldNote } from "../fork/usageHold/ForkUsageHoldNote"; // Fork (usage hold)
 
 export interface EditQueuedRunRequest {
   readonly runId: RunId;
@@ -355,7 +354,14 @@ export function QueuedRunsControl({
           const sending = sendingId !== null && sendingId === item.runId;
           const entry = queued[item.serverIndex ?? -1];
           const isEditing = item.runId !== null && item.runId === props.editingRunId;
-          const heldRow = usageHold !== null && usageHold.first === entry; // Fork: its note has the actions
+          // Fork (usage hold): the first waiting row's note has the actions.
+          const canSendRow = canSendRun(item.startsOwnTurn, item.stopBlocksPromotion);
+          const held = usageHold?.first === entry && {
+            note: usageHold,
+            activeRunId: activeRun?.id ?? null,
+            canAct: props.canOperateThread && !isEditing,
+            canSend: canSendRow && busyRunId === null,
+          }; // Fork (usage hold)
           // The server decides on the agent's text, and a goal command can stop the turn.
           const sentText = { text: item.message?.text ?? item.text, attachments: item.attachments };
           const movesCommandFirst = isSlashCommand(sentText) && parseGoalCommand(sentText) === null;
@@ -411,9 +417,7 @@ export function QueuedRunsControl({
                     )}
                   </span>
                 ) : null}
-                {!heldRow &&
-                canSendRun(item.startsOwnTurn, item.stopBlocksPromotion) &&
-                !isEditing ? (
+                {canSendRow && !held && !isEditing ? (
                   <>
                     <SharedTooltipTrigger
                       render={<span className="flex shrink-0" />}
@@ -546,21 +550,7 @@ export function QueuedRunsControl({
                   </>
                 )}
               </QueuedMessage>
-              {heldRow && !sending ? (
-                <ForkUsageHoldNote
-                  note={usageHold}
-                  threadRef={scopeThreadRef(props.environmentId, props.threadId)}
-                  timestampFormat={props.timestampFormat}
-                  canAct={props.canOperateThread && !isEditing}
-                  canSend={canSendRun(item.startsOwnTurn, item.stopBlocksPromotion)}
-                  busy={busyRunId !== null}
-                  onSend={() => void sendQueuedMessage(usageHold.first.run.id)}
-                  onCancel={() => void remove(usageHold.first.run.id)}
-                />
-              ) : null}
-              {!handoffWait && (!heldRow || sending) && (
-                <ForkQueuedDeliveryNote entry={entry} sending={sending} />
-              )}
+              {!handoffWait && <ForkQueuedDeliveryNote entry={entry} sending={sending} {...held} />}
             </li>
           );
         })}

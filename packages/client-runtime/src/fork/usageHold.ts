@@ -46,19 +46,18 @@ export function usageHoldNote<Queued extends Entry>(
   };
 }
 
-/** `time` is the reset as the app writes times. */
+/** Why it waits and what happens then. `time` is the reset as the app writes times. */
 export const usageHoldText = (
   { hold, waiting }: Pick<UsageHoldNote<Entry>, "hold" | "waiting">,
   time: string,
   resolve: Resolve,
 ) =>
-  waiting.length > 1
-    ? resolve(
-        msg`${{ count: waiting.length }} messages not sent yet. ${{ account: hold.name }} is out of usage until ${{ time }}. They will be sent then.`,
-      )
-    : resolve(
-        msg`Not sent yet. ${{ account: hold.name }} is out of usage until ${{ time }}. It will be sent then.`,
-      );
+  [
+    resolve(msg`${{ account: hold.name }} is out of usage until ${{ time }}.`),
+    waiting.length > 1
+      ? resolve(msg("These messages are not sent yet. They will be sent then."))
+      : resolve(msg("This message is not sent yet. It will be sent then.")),
+  ].join(" ");
 
 export const usageHoldLabels = (resolve: Resolve) => ({
   switchAccount: resolve(msg("Switch account")),

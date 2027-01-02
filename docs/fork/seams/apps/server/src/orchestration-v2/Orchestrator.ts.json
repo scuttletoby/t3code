@@ -248,9 +248,7 @@
     "yield* childWakes.reopenAtStart(threadDispatch.withLock, reopenUnreadDelegatedSteers);",
     "forkQueueGate?.startsPastLimit(queuedRun) !== true && // Fork: issue 3116",
     "!(failureClass === \"usage_limit\" && forkQueueGate?.startsPastLimit(queuedRun)) && // Fork",
-    "if (",
-    "usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId) &&",
-    "!(selectedRun !== undefined && forkQueueGate?.sentAnyway(selectedRun)) // Fork",
-    ") {"
+    "const sentAnyway = selectedRun !== undefined && forkQueueGate?.sentAnyway(selectedRun); // Fork",
+    "if (!sentAnyway && usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId)) {"
   ]
 }

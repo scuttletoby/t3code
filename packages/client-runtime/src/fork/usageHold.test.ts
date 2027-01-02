@@ -40,7 +40,7 @@ describe("the note of a message that waits for usage", () => {
       })),
     );
     expect(usageHoldText(note, "14:30", mSource)).toBe(
-      "3 messages not sent yet. Codex 1 is out of usage until 14:30. They will be sent then.",
+      "Codex 1 is out of usage until 14:30. These messages are not sent yet. They will be sent then.",
     );
   });
 

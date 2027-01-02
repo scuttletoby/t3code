@@ -428,10 +428,8 @@ const run = Effect.fn("Story.run")(function* (
         return;
       }
       // Fork: see Step.act.
-      case "Act": {
-        yield* step.run;
-        return yield* settle;
-      }
+      case "Act":
+        return yield* Effect.andThen(step.run, settle);
       case "ResumeQueuedRuns": {
         yield* orchestrator.resumeQueuedRuns.pipe(
           Effect.mapError((cause) => new StepFailed({ message: cause.message })),

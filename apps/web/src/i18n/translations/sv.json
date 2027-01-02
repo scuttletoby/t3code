@@ -465,21 +465,9 @@
   "e904762129dd1de6": ["Använd högst ", ["max"], " tecken."],
   "171d2bd28d10fcc1": "Det finns redan en vy med det här namnet.",
   "fef9e6c7e62340b5": "En övervakad uppgift kan pausa tills du svarar på en fråga.",
-  "f0051767402560a6": [
-    ["count"],
-    " meddelanden är inte skickade än. ",
-    ["account"],
-    " har slut på användning till ",
-    ["time"],
-    ". De skickas då."
-  ],
-  "3a92fdf2adbc3ecf": [
-    "Inte skickat än. ",
-    ["account"],
-    " har slut på användning till ",
-    ["time"],
-    ". Det skickas då."
-  ],
+  "85763292411f761e": [["account"], " har slut på användning till ", ["time"], "."],
+  "31bd5c3727b8b831": "De här meddelandena är inte skickade än. De skickas då.",
+  "ced6378dab22abb7": "Det här meddelandet är inte skickat än. Det skickas då.",
   "17d92bc7d0d96b75": "Byt konto",
   "6613dec18998c6c2": "Skicka ändå",
   "e72bf3694ce42fdd": "är lika med",

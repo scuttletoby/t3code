@@ -491,22 +491,9 @@
   "e904762129dd1de6": ["Użyj maksymalnie ", ["max"], " znaków."],
   "171d2bd28d10fcc1": "Widok o tej nazwie już istnieje.",
   "fef9e6c7e62340b5": "Nadzorowane zadanie może zostać wstrzymane do czasu udzielenia odpowiedzi na pytanie.",
-  "f0051767402560a6": [
-    "Niewysłane wiadomości: ",
-    ["count"],
-    ". ",
-    ["account"],
-    " nie ma dostępnego limitu do ",
-    ["time"],
-    ". Zostaną wtedy wysłane."
-  ],
-  "3a92fdf2adbc3ecf": [
-    "Jeszcze nie wysłano. ",
-    ["account"],
-    " nie ma dostępnego limitu do ",
-    ["time"],
-    ". Wiadomość zostanie wtedy wysłana."
-  ],
+  "85763292411f761e": [["account"], " nie ma dostępnego limitu do: ", ["time"], "."],
+  "31bd5c3727b8b831": "Te wiadomości nie zostały jeszcze wysłane. Zostaną wtedy wysłane.",
+  "ced6378dab22abb7": "Ta wiadomość nie została jeszcze wysłana. Zostanie wtedy wysłana.",
   "17d92bc7d0d96b75": "Zmień konto",
   "6613dec18998c6c2": "Wyślij mimo to",
   "e72bf3694ce42fdd": "równa się",

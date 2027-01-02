@@ -4897,21 +4897,9 @@
   "e904762129dd1de6": ["Use ", ["max"], " characters or fewer."],
   "171d2bd28d10fcc1": "A view with this name already exists.",
   "fef9e6c7e62340b5": "A supervised task may pause until you answer a question.",
-  "f0051767402560a6": [
-    ["count"],
-    " messages not sent yet. ",
-    ["account"],
-    " is out of usage until ",
-    ["time"],
-    ". They will be sent then."
-  ],
-  "3a92fdf2adbc3ecf": [
-    "Not sent yet. ",
-    ["account"],
-    " is out of usage until ",
-    ["time"],
-    ". It will be sent then."
-  ],
+  "85763292411f761e": [["account"], " is out of usage until ", ["time"], "."],
+  "31bd5c3727b8b831": "These messages are not sent yet. They will be sent then.",
+  "ced6378dab22abb7": "This message is not sent yet. It will be sent then.",
   "17d92bc7d0d96b75": "Switch account",
   "6613dec18998c6c2": "Send anyway",
   "8b208b812f0b175b": "Waits for the same account",

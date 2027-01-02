@@ -4993,21 +4993,9 @@
   "e904762129dd1de6": ["Usa ", ["max"], " caracteres como máximo."],
   "171d2bd28d10fcc1": "Ya existe una vista con este nombre.",
   "fef9e6c7e62340b5": "Una tarea supervisada puede quedar en pausa hasta que respondas a una pregunta.",
-  "f0051767402560a6": [
-    ["count"],
-    " mensajes sin enviar. ",
-    ["account"],
-    " no tiene uso disponible hasta ",
-    ["time"],
-    ". Se enviarán entonces."
-  ],
-  "3a92fdf2adbc3ecf": [
-    "Aún no enviado. ",
-    ["account"],
-    " no tiene uso disponible hasta ",
-    ["time"],
-    ". Se enviará entonces."
-  ],
+  "85763292411f761e": [["account"], " no tiene uso disponible hasta: ", ["time"], "."],
+  "31bd5c3727b8b831": "Estos mensajes aún no se han enviado. Se enviarán entonces.",
+  "ced6378dab22abb7": "Este mensaje aún no se ha enviado. Se enviará entonces.",
   "17d92bc7d0d96b75": "Cambiar de cuenta",
   "6613dec18998c6c2": "Enviar de todos modos",
   "8b208b812f0b175b": "Espera a la misma cuenta",
