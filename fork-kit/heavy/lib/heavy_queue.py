@@ -2050,6 +2050,51 @@ def release(queue, t):
         queue.trace(t, 'end', ran=t.state == 'admitted')
 
 
+class Starting:
+    """#3367: a job without --kind that was admitted but whose scope is not there yet. It has no ticket, and systemd-run
+    takes a moment (seconds on a busy machine) to make the scope, so until then `heavy facts` told every asker outside
+    the queue lock (an agent start, t3-capacity) that no job ran. The note's name, s-<scope>, says which scope is
+    coming; it is live while this heavy holds its flock (heavy_facts.starting), so one that was killed counts for
+    nothing and the next job deletes it. Made only under the queue lock."""
+
+    def __init__(self, queue_dir, scope):
+        for name in os.listdir(queue_dir):
+            if name.startswith('s-'):
+                _drop_dead(os.path.join(queue_dir, name))
+        self.path = os.path.join(queue_dir, f's-{scope}')
+        new = self.path + '.new'            # a reader sees the note only once it is held
+        self.fd = os.open(new, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.rename(new, self.path)
+        except BaseException:
+            _unlink(new)
+            self.end()
+            raise
+
+    def end(self):
+        """The scope can be counted, or the job has ended. Again: nothing."""
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            _unlink(self.path)
+            os.close(fd)
+
+
+def _drop_dead(path):
+    """Delete a Starting note nobody holds any more (only under the queue lock)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        _unlink(path)
+    except OSError:
+        pass                                # held: that job is still starting
+    finally:
+        os.close(fd)
+
+
 def _unlink(path):
     try:
         os.unlink(path)
