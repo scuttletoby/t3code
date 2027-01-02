@@ -10,6 +10,7 @@ const job = async (...a) => { const r = await free([node, "/opt/lab/work-free.mj
 if (part === "tools") {
   bash("hdiutil create -size 100m -fs APFS -volname LabDisk /tmp/lab.dmg && hdiutil attach /tmp/lab.dmg && echo drive > /Volumes/LabDisk/free.txt && chmod -R 777 /Volumes/LabDisk");
   await job("tools");
+  const mine = bash(`"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-first-run --user-data-dir=/tmp/mychrome --dump-dom 'data:text/html,<b>chrome ok</b>' 2>&1`, { timeout: 40000 }); say("control: headless Chrome as the person", `${/chrome ok/.test(mine.text)} ${mine.status} ${mine.ms} ms`);
   say("the person reads and edits a free-time project", bash(`cat '/Users/${FREE}/projects/tools/hw/README' | head -1; echo edit >> '/Users/${FREE}/projects/tools/hw/README' && echo edited; ls /Users/${FREE}/projects/tools | wc -l; git -C /Users/${FREE}/projects/tools/hw log --oneline -1 2>&1 | head -2`).text);
 }
 if (part === "agents") {
@@ -30,10 +31,11 @@ if (part === "agents") {
 if (part === "signin") {
   // Made-up certificates and names on this throwaway machine, so that the renewal reaches the scripted service.
   const names = ["platform.claude.com", "console.anthropic.com", "api.anthropic.com"];
-  say("tls", bash(`sudo mkdir -p /opt/lab/tls; cd /opt/lab/tls; sudo openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 2 -subj "/CN=lab ca" -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign 2>/dev/null; sudo openssl req -newkey rsa:2048 -nodes -keyout s.key -out s.csr -subj /CN=lab 2>/dev/null; printf 'subjectAltName=${names.map((n) => "DNS:" + n).join(",")}\nextendedKeyUsage=serverAuth\n' | sudo tee ext >/dev/null; sudo openssl x509 -req -in s.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out s.pem -days 2 -extfile ext 2>&1 | tail -1; sudo chmod 644 ca.pem s.pem`).text);
+  say("tls", bash(`sudo mkdir -p /opt/lab/tls; cd /opt/lab/tls; export PATH=$(ls -d /opt/homebrew/opt/openssl@3/bin /usr/local/opt/openssl@3/bin 2>/dev/null | head -1):$PATH; sudo env PATH="$PATH" openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 2 -subj "/CN=lab ca" -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign 2>/dev/null; sudo env PATH="$PATH" openssl req -newkey rsa:2048 -nodes -keyout s.key -out s.csr -subj /CN=lab 2>/dev/null; printf 'subjectAltName=${names.map((n) => "DNS:" + n).join(",")}\nextendedKeyUsage=serverAuth\n' | sudo tee ext >/dev/null; sudo env PATH="$PATH" openssl x509 -req -in s.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out s.pem -days 2 -extfile ext 2>&1 | tail -1; sudo chmod 644 ca.pem s.pem`).text);
   const cp = await import("node:child_process"), tls = cp.spawn("sudo", [node, "-e", `import("/opt/lab/model.mjs").then(m=>m.serve(443,{key:require("fs").readFileSync("/opt/lab/tls/s.key"),cert:require("fs").readFileSync("/opt/lab/tls/s.pem")}))`], { stdio: "inherit" });
   const hosts = (on) => bash(on ? `printf '${names.map((n) => "127.0.0.1 " + n).join("\\n")}\n' | sudo tee -a /etc/hosts` : `sudo sed -i '' '/^127.0.0.1 .*\\(claude\\|anthropic\\)/d' /etc/hosts`);
-  hosts(true);
+  hosts(true); await wait(1000);
+  say("control: the made-up service is trusted under the real name", bash(`for s in curl /opt/lab/node; do case $s in curl) curl -sS --cacert /opt/lab/tls/ca.pem -X POST -d '{}' https://platform.claude.com/v1/oauth/token;; *) NODE_EXTRA_CA_CERTS=/opt/lab/tls/ca.pem $s -e 'fetch("https://platform.claude.com/v1/oauth/token",{method:"POST",body:"{}"}).then(r=>r.text()).then(t=>console.log(t.slice(0,90)),e=>console.log("FAILED",e.cause?.message))';; esac; echo; done 2>&1`).text);
   for (const [name, extra] of [["as an ordinary system job", ""], ["with a security session of its own (SessionCreate)", "<key>SessionCreate</key><true/>"]]) {
     say("== " + name, ""); root("rm", "-rf", `/Users/${FREE}/Library/Keychains`, `/Users/${FREE}/.claude`, `/Users/${FREE}/Library/Preferences/com.apple.security.plist`);
     for (const p of ["signin", "again"]) { const r = await free([node, "/opt/lab/work-free.mjs", p], { timeout: 200000, extra }); console.log(r.text, "\nended", r.status, r.ms + " ms"); }
