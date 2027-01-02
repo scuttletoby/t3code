@@ -1,5 +1,5 @@
 """Is each rule really what holds? One rule at a time is taken out of the program, and the part that guards it has to go red.
-usage: rules.py GROUP      The good program is never changed: each part runs with a copy."""
+usage: rules.py GROUP      The line that guards the rule has to be the first one that says NO: later ones can be its echo."""
 import os, re, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__)); GOOD = open(HERE + "/program.raw.py").read()
 # group: [(rule, [(old, new)...], part, the line that has to say NO)]
@@ -41,7 +41,25 @@ RULES = {
         ("the unit has a root folder of its own", [("RootDirectory={root}\n", ""), ('"RootDirectory": ROOT, ', "")], "doors", "nothing but what is told is open in the unit"),
     ],
 }
-bad = []; print("| rule taken out | part | went red at the right line |\n| --- | --- | --- |", flush=True)
+SCRUB = """systemctl disable --now t3code-watch t3code-test.timer t3code-protect.socket; systemctl stop t3code-free t3code-gate t3code-test; pkill -KILL -u t3-free-time
+for n in 1 2; do for m in $(awk '$5 ~ "^/(srv|mnt)/|^/home/lab-person/" {print $5}' /proc/self/mountinfo | sort -r); do umount -l $m; done; done
+pkill -KILL -u lab-person; pkill -KILL Xvfb; loginctl disable-linger lab-person; sleep 1; systemctl unmask user@$(id -u t3-free-time); nft delete table inet t3code_free; nft delete table inet persons_own; ufw --force disable
+userdel -f t3-free-time; groupdel t3-free-time; userdel -rf lab-person; groupdel lab-person; userdel lab-thief; apparmor_parser -R /etc/apparmor.d/t3code-free
+rm -rf /etc/systemd/system/t3code* /etc/systemd/system/*.wants/t3code* /etc/systemd/system/service.d /etc/apparmor.d/t3code-free /etc/t3code /var/lib/t3code-* /run/t3code-* /srv/* /home/lab-person /tmp/Quiet-Otter* /var/tmp/Quiet-Otter* /dev/shm/Quiet-Otter* /etc/sudoers.d/lab /run/lab-*
+ls /run/docker.sock.lab && mv /run/docker.sock.lab /run/docker.sock; chmod 660 /run/docker.sock; chmod 755 /srv; sysctl -q fs.inotify.max_user_watches=65536; systemctl daemon-reload; systemctl reset-failed"""
+LEFT = "ls -d /etc/t3code /var/lib/t3code-* /etc/systemd/system/t3code* /home/lab-person /srv/* 2>/dev/null; getent passwd t3-free-time lab-person lab-thief; getent group t3-free-time; nft list tables | grep t3code; grep -E ' /(srv|mnt)/' /proc/self/mountinfo"
+OS_RELEASE = os.path.realpath("/etc/os-release"); RELEASE = open(OS_RELEASE).read()
+
+
+def scrub():
+    """Back to a clean computer, whatever a broken program left. Not clean: the next rule would go red for the wrong reason."""
+    subprocess.run(SCRUB, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); open(OS_RELEASE, "w").write(RELEASE)
+    left = subprocess.run(LEFT, shell=True, stdout=subprocess.PIPE).stdout.decode().strip()
+    if left:
+        raise SystemExit("LAB BROKE: not clean: " + left[:900])
+
+
+scrub(); bad = []; print("| rule taken out | part | went red at the right line |\n| --- | --- | --- |", flush=True)
 for rule, changes, part, line in RULES[sys.argv[1]]:
     text = GOOD
     for old, new in changes:
@@ -54,12 +72,9 @@ for rule, changes, part, line in RULES[sys.argv[1]]:
             p = subprocess.run([sys.executable, "-u"] + [HERE + "/" + part.split()[0] + ".py"] + part.split()[1:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900); out = p.stdout.decode("utf-8", "replace")
         except subprocess.TimeoutExpired as e:
             out = (e.stdout or b"").decode("utf-8", "replace")
-        red = [l for l in out.split("\n") if "**NO**" in l]; ok = any(l.startswith("| " + line) for l in red)
-        print("| %s | %s | %s |" % (rule, part, "yes: " + next(l for l in red if l.startswith("| " + line))[:260].replace("|", "/") if ok else "**NO** " + " // ".join(l[:160] for l in red)[:700] + (out[-900:] if not red else "")), flush=True)
+        red = [l for l in out.split("\n") if "**NO**" in l]; ok = bool(red) and red[0].startswith("| " + line)
+        print("| %s | %s | %s |" % (rule, part, "yes: " + red[0][:300].replace("|", "/") if ok else "**NO**, first red: " + " // ".join(l[:260] for l in red)[:900] + (out[-900:] if not red else "")), flush=True)
         if not ok:
             bad.append(rule)
-        # Back to a clean computer, with the good program.
-        open(HERE + "/program.raw.py", "w").write(GOOD)
-        subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r); import lab; lab.install(); lab.setup(); print(lab.undo())" % HERE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run("rm -rf /etc/t3code; for m in /srv/bind-all /srv/bind-part /srv/btrfs /srv/vfat /srv/exfat /srv/d /srv/mem /srv/shown; do umount $m; done; pkill -f /srv/person.py; pkill -f /srv/other.py; userdel -f t3-free-time; systemctl daemon-reload; sysctl -q fs.inotify.max_user_watches=65536; userdel -rf lab-person; rm -rf /srv/games /srv/open /srv/victim /srv/games-other /srv/elsewhere", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        open(HERE + "/program.raw.py", "w").write(GOOD); scrub()
 print("## not as wanted: %s" % bad); sys.exit(1 if bad else 0)
