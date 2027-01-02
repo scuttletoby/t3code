@@ -138,7 +138,9 @@ const askLinuxPart = (door: string) =>
       if (text.length > LONGEST_RECORD) socket.destroy(new Error("too long"));
     });
     socket.on("error", (error: NodeJS.ErrnoException) =>
-      resume(Effect.succeed({ notAllowed: error.syscall === "connect" && error.code === "EACCES" })),
+      resume(
+        Effect.succeed({ notAllowed: error.syscall === "connect" && error.code === "EACCES" }),
+      ),
     );
     socket.on("end", () => resume(Effect.succeed({ text })));
     return Effect.sync(() => socket.destroy());

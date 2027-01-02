@@ -53,37 +53,39 @@ it.live("knows the account T3 runs in and the system's version", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live("takes only the system's own no at the Linux part's door for another account's record", () =>
-  Effect.gen(function* () {
-    if ((yield* HostProcess.Platform) === "win32" || process.geteuid?.() === 0) return;
-    const fs = yield* FileSystem.FileSystem;
-    const door = `${yield* fs.makeTempDirectoryScoped()}/door.sock`;
-    // No part here, or a door this account cannot even see.
-    assert.isFalse(yield* linuxRecordKeptBack(door));
-    let answer = '{"record":{"version":1}}';
-    const server = NodeNet.createServer((socket) => {
-      socket.on("error", () => undefined);
-      socket.on("data", () => socket.end(answer));
-    });
-    yield* Effect.acquireRelease(
-      Effect.callback<void>((resume) => {
-        server.listen(door, () => resume(Effect.void));
-      }),
-      () => Effect.sync(() => server.close()),
-    );
-    assert.strictEqual(yield* askLinuxRecord(door), '{"version":1}');
-    assert.isFalse(yield* linuxRecordKeptBack(door));
-    answer = "";
-    assert.isUndefined(yield* askLinuxRecord(door));
-    assert.isFalse(yield* linuxRecordKeptBack(door));
+it.live(
+  "takes only the system's own no at the Linux part's door for another account's record",
+  () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32" || process.geteuid?.() === 0) return;
+      const fs = yield* FileSystem.FileSystem;
+      const door = `${yield* fs.makeTempDirectoryScoped()}/door.sock`;
+      // No part here, or a door this account cannot even see.
+      assert.isFalse(yield* linuxRecordKeptBack(door));
+      let answer = '{"record":{"version":1}}';
+      const server = NodeNet.createServer((socket) => {
+        socket.on("error", () => undefined);
+        socket.on("data", () => socket.end(answer));
+      });
+      yield* Effect.acquireRelease(
+        Effect.callback<void>((resume) => {
+          server.listen(door, () => resume(Effect.void));
+        }),
+        () => Effect.sync(() => server.close()),
+      );
+      assert.strictEqual(yield* askLinuxRecord(door), '{"version":1}');
+      assert.isFalse(yield* linuxRecordKeptBack(door));
+      answer = "";
+      assert.isUndefined(yield* askLinuxRecord(door));
+      assert.isFalse(yield* linuxRecordKeptBack(door));
 
-    yield* fs.chmod(door, 0);
-    assert.isTrue(yield* linuxRecordKeptBack(door));
-    assert.isUndefined(yield* askLinuxRecord(door));
+      yield* fs.chmod(door, 0);
+      assert.isTrue(yield* linuxRecordKeptBack(door));
+      assert.isUndefined(yield* askLinuxRecord(door));
 
-    // A file where the door should be, which nobody listens behind.
-    yield* fs.remove(door);
-    yield* fs.writeFileString(door, "");
-    assert.isFalse(yield* linuxRecordKeptBack(door));
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      // A file where the door should be, which nobody listens behind.
+      yield* fs.remove(door);
+      yield* fs.writeFileString(door, "");
+      assert.isFalse(yield* linuxRecordKeptBack(door));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
