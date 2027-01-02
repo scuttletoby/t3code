@@ -81,6 +81,7 @@ export function ForkLineagePinnedRows(props: {
             // The sidebar does not list these threads, so their role is changed here.
             onContextMenu={(event) => {
               event.preventDefault();
+              event.stopPropagation(); // The details card around it has a right-click menu of its own.
               void openThreadRoleMenu(
                 { environmentId, threadId: thread.id },
                 { x: event.clientX, y: event.clientY },
