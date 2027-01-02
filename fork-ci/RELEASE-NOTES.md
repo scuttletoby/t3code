@@ -13,6 +13,13 @@ nothing.
 
 ## After ci/v14
 
+### issue-state: a pull request says how it behaves on each kind of machine (#3374)
+
+With a new `machines` section beside `state` ([its keys](actions/issue-state/README.md#kinds-of-machines)), `check` wants
+a `## Machines` section in the body of a pull request that changes more than documentation, tests and CI: per kind
+`works:` and the proof, or `refuses:` and the sentence the person sees. Without that section nothing changes. Set `from`
+above the newest open pull request.
+
 ### gradle-cache: two publishes at once, or a moved release, never lock two contents of one version (#2918, #2919)
 
 `publish` lists the releases again after its uploads and refuses before it writes the lock when another publish has
