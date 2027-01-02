@@ -49,7 +49,7 @@ const otherAccount = (instanceId: ProviderInstanceId, account: ProtectedAccount)
   `This project is protected: only the account ${account.instanceId} may receive its text. Nothing was sent to ${instanceId}.`;
 
 /** Why `instanceId` may not start on this computer, or undefined. */
-export const blockedInstanceReason = (
+const blockedInstanceReason = (
   record: ProtectedRecord,
   instanceId: ProviderInstanceId,
 ): string | undefined =>

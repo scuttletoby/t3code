@@ -81,7 +81,7 @@ const subjectsIn = (log: string) =>
 const list = (lines: ReadonlyArray<string>) => lines.map((line) => `- ${line}`).join("\n");
 
 /** Every text from what T3 already has here. It sends nothing and cannot fail. */
-export const plainText: ProviderTextGeneration = {
+const plainText: ProviderTextGeneration = {
   generateThreadTitle: (input) =>
     Effect.succeed({
       // A title that is there stays: the start of the prompt would be worse.
