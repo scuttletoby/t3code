@@ -1,4 +1,4 @@
-import { BrowseSubjects, SubjectList, useSubject } from "./fork/subjects/navigation";
+import { BrowseSubjects, SubjectList, useResultRow, useSubject } from "./fork/subjects/navigation";
 import {
   lazy,
   Suspense,
@@ -152,6 +152,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const navigate = useNavigate();
   const preloadSection = useSettingsSectionPrefetch();
   const subject = useSubject(pathname);
+  const resultRow = useResultRow();
   const currentHash = useLocation({ select: (location) => location.hash });
   const activePath = SETTINGS_DETAIL_PAGE_PARENTS[pathname] ?? pathname;
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -446,6 +447,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                             {m(SETTINGS_SECTION_LABELS[item.to])}
                           </span>
                         }
+                        {...(subject && resultRow(item))}
                       />
                     </SidebarMenuButton>
                   </SidebarMenuItem>

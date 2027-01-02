@@ -2,6 +2,7 @@ import { DEFAULT_CLIENT_SETTINGS, type ClientSettings } from "@t3tools/contracts
 import type { ComponentType } from "react";
 import { SettingsScopeContext, useSettingsScope } from "../SettingsScopeContext";
 import { resolveSettingsScope } from "../settingsScope";
+import { RestoreTarget } from "./subjects/RestoreTarget";
 
 const extras = {
   calmSidebarEnabled: "Calm sidebar",
@@ -37,7 +38,9 @@ export function onDevice<Props extends object>(Component: ComponentType<Props>) 
     const current = useSettingsScope();
     return (
       <SettingsScopeContext value={{ ...current, ...deviceOnlyScope }}>
-        <Component {...props} />
+        <RestoreTarget>
+          <Component {...props} />
+        </RestoreTarget>
       </SettingsScopeContext>
     );
   };
