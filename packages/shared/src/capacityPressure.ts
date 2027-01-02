@@ -32,6 +32,8 @@ export interface PressureState {
   readonly elevatedSeenMs?: number | null;
   /** First calm read after that stall sample; `null` or absent: none yet. */
   readonly stallOverMs?: number | null;
+  /** The last read of the wait from "elevated" to "ok"; absent (an older state): no stall is forgiven. */
+  readonly waitReadMs?: number | null;
 }
 
 export interface PressureRule {
@@ -312,20 +314,24 @@ export function nextPressure(
       ? { level: "elevated", calmSinceMs: null }
       : { ...normal, idleSinceMs };
   }
+  const confirmMs = rule.elevatedConfirmSeconds * 1000;
   const seen = previous.elevatedSeenMs;
+  // Reads far apart cannot tell one stall from many: then none is forgiven.
+  const close =
+    isFiniteNumber(nowMs) &&
+    isFiniteNumber(previous.waitReadMs) &&
+    previous.waitReadMs <= nowMs &&
+    nowMs - previous.waitReadMs <= confirmMs / 2;
   if (raw.level === "elevated" || !raw.calm) {
-    const since = previous.calmSinceMs;
-    // PSI avg10 keeps one short stall above the calm lines for about 10 s. In a wait that runs, that
-    // is one sample. Any other reason, a later stall or a clock that went back restarts the wait.
+    // PSI avg10 keeps one short stall above the calm lines for about 10 s: one sample of a running wait.
     return raw.stallOnly === true &&
-      isFiniteNumber(nowMs) &&
-      isFiniteNumber(since) &&
-      since <= nowMs &&
-      (!isFiniteNumber(seen) ||
-        (seen <= nowMs && nowMs < seen + rule.elevatedConfirmSeconds * 1000))
+      close &&
+      isFiniteNumber(previous.calmSinceMs) &&
+      (!isFiniteNumber(seen) || (seen <= nowMs && nowMs < seen + confirmMs))
       ? {
           level: "elevated",
-          calmSinceMs: since,
+          calmSinceMs: previous.calmSinceMs,
+          waitReadMs: nowMs,
           elevatedSeenMs: isFiniteNumber(seen) ? seen : nowMs,
         }
       : { level: "elevated", calmSinceMs: null };
@@ -340,17 +346,21 @@ export function nextPressure(
           : null;
     return { level: previous.level, calmSinceMs: since };
   }
+  if (!isFiniteNumber(nowMs)) return stepDown("ok", rule.elevatedClearSeconds);
+  if (!isFiniteNumber(seen)) {
+    const next = stepDown("ok", rule.elevatedClearSeconds);
+    return next.level === "ok" ? next : { ...next, waitReadMs: nowMs };
+  }
+  if (!close || seen > nowMs) return { level: "elevated", calmSinceMs: nowMs, waitReadMs: nowMs };
+  // After a forgiven stall, calm must last `elevatedConfirmSeconds` too.
+  const stallOverMs = isFiniteNumber(previous.stallOverMs) ? previous.stallOverMs : nowMs;
   const next = stepDown("ok", rule.elevatedClearSeconds);
-  if (!isFiniteNumber(seen) || !isFiniteNumber(nowMs) || next.calmSinceMs === nowMs) return next;
-  // A stall seen in this wait stays noted, and calm must last `elevatedConfirmSeconds` after it too:
-  // one calm read between two stalls of a machine that is asked rarely proves nothing.
-  const over = previous.stallOverMs;
-  const stallOverMs = isFiniteNumber(over) && seen <= over && over <= nowMs ? over : nowMs;
-  return next.level === "ok" && nowMs - stallOverMs >= rule.elevatedConfirmSeconds * 1000
+  return next.level === "ok" && nowMs - stallOverMs >= confirmMs
     ? next
     : {
         level: "elevated",
         calmSinceMs: previous.calmSinceMs,
+        waitReadMs: nowMs,
         elevatedSeenMs: seen,
         stallOverMs,
       };

@@ -280,30 +280,33 @@ def next_pressure(prule, raw, previous, now_ms, idle=False):
                 return {'level': 'elevated', 'calmSinceMs': None}
             normal['idleSinceMs'] = since
         return normal
-    seen, confirm = previous.get('elevatedSeenMs'), prule['elevatedConfirmSeconds'] * 1000
+    confirm = prule['elevatedConfirmSeconds'] * 1000
+    seen, read, since = (previous.get(k) for k in ('elevatedSeenMs', 'waitReadMs', 'calmSinceMs'))
+    # Reads far apart cannot tell one stall from many: then none is forgiven.
+    close = is_num(now_ms) and is_num(read) and 0 <= now_ms - read <= confirm / 2
     if level == 'elevated' or not calm:
-        # PSI avg10 keeps one short stall above the calm lines for about 10 s. In a wait that runs, that is one
-        # sample. Any other reason, a later stall or a clock that went back restarts the wait.
-        since = previous.get('calmSinceMs')
-        if (stall_only and is_num(now_ms) and is_num(since) and since <= now_ms
-                and (not is_num(seen) or seen <= now_ms < seen + confirm)):
-            return {'level': 'elevated', 'calmSinceMs': since, 'elevatedSeenMs': seen if is_num(seen) else now_ms}
+        # PSI avg10 keeps one short stall above the calm lines for about 10 s: one sample of a running wait.
+        if stall_only and close and is_num(since) and (not is_num(seen) or seen <= now_ms < seen + confirm):
+            return {'level': 'elevated', 'calmSinceMs': since, 'waitReadMs': now_ms,
+                    'elevatedSeenMs': seen if is_num(seen) else now_ms}
         return {'level': 'elevated', 'calmSinceMs': None}
     if not trend_known:       # an unknown swap trend starts or keeps the wait but never ends it
-        since = previous.get('calmSinceMs')
         if not (is_num(since) and (not is_num(now_ms) or since <= now_ms)):
             since = now_ms if is_num(now_ms) else None
         return {'level': previous['level'], 'calmSinceMs': since}
     after = step_down('ok', prule['elevatedClearSeconds'])
-    if not is_num(seen) or not is_num(now_ms) or after['calmSinceMs'] == now_ms:
+    if not is_num(now_ms):
         return after
-    # A stall seen in this wait stays noted, and calm must last elevatedConfirmSeconds after it too: one calm read
-    # between two stalls of a machine that is asked rarely proves nothing.
+    if not is_num(seen):
+        return after if after['level'] == 'ok' else dict(after, waitReadMs=now_ms)
+    if not close or seen > now_ms:
+        return {'level': 'elevated', 'calmSinceMs': now_ms, 'waitReadMs': now_ms}
+    # After a forgiven stall, calm must last elevatedConfirmSeconds too.
     over = previous.get('stallOverMs')
-    over = over if is_num(over) and seen <= over <= now_ms else now_ms
+    over = over if is_num(over) else now_ms
     if after['level'] == 'ok' and now_ms - over >= confirm:
         return after
-    return {'level': 'elevated', 'calmSinceMs': previous.get('calmSinceMs'), 'elevatedSeenMs': seen,
+    return {'level': 'elevated', 'calmSinceMs': since, 'waitReadMs': now_ms, 'elevatedSeenMs': seen,
             'stallOverMs': over}
 
 
@@ -694,6 +697,6 @@ def run_vector(rule, vectors, vector):
     d = decision(rule, facts, vector['ask'], *args)
     return {'admit': d['admit'], 'reason': d['reason'], 'level': d['level'],
             'calmSinceMs': d['pressure']['calmSinceMs'], 'elevatedSeenMs': d['pressure'].get('elevatedSeenMs'),
-            'stallOverMs': d['pressure'].get('stallOverMs'),
+            'stallOverMs': d['pressure'].get('stallOverMs'), 'waitReadMs': d['pressure'].get('waitReadMs'),
             'freeMb': d['freeMb'], 'marginMb': d['marginMb'],
             'owedMb': d['owedMb'], 'reservedMb': d['reservedMb'], 'costMb': d['costMb']}

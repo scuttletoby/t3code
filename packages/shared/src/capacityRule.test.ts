@@ -237,7 +237,12 @@ describe("capacity rule", () => {
       previous: { level: "elevated", calmSinceMs: null, swapFreeMb: 4096 },
       nowMs: 5_000,
     });
-    expect(first.pressure).toEqual({ level: "elevated", calmSinceMs: 5_000, swapFreeMb: 4096 });
+    expect(first.pressure).toEqual({
+      level: "elevated",
+      calmSinceMs: 5_000,
+      waitReadMs: 5_000,
+      swapFreeMb: 4096,
+    });
     // The log says what keeps the level up: this calm read holds the earlier level.
     expect(first.signals).toEqual(["held: calm 0 s of 60 s"]);
     const second = capacityDecision(CAPACITY_RULE, {
@@ -293,7 +298,9 @@ describe("capacity rule", () => {
   });
 
   it("real pressure is still refused, whatever its rhythm and however often it is asked (#2778)", () => {
-    for (const every of [1, 7, 60]) {
+    // Every 0.5, 3.5, 12.5 and 20.5 s. (A caller whose asks keep step with the stalls sees only the
+    // calm between them, with or without this rule.)
+    for (const every of [1, 7, 25, 41]) {
       // A steady 2 %, and a stall every 10, 20 and 30 s.
       expect(levels(600, () => 10, every)).not.toContain("ok");
       for (const period of [10, 20, 30])

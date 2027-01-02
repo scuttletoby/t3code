@@ -145,11 +145,12 @@ The first job can then use its existing floor. All groups step from `elevated` t
 `elevatedClearSeconds` of readings under the `calm` limits. One short stall does not restart that wait (#2778):
 avg10 keeps 300 ms of stall above the calm lines for about 10 s, so a machine with one a minute and plenty of memory
 stayed `elevated` for good. The first reading in a running wait that is not calm because of PSI alone (under the
-severe line, available memory and swap calm) is noted in `elevatedSeenMs`; readings within `elevatedConfirmSeconds`
+severe line, available memory and swap calm), at most half of `elevatedConfirmSeconds` after the reading before it
+(`waitReadMs`; readings further apart cannot tell one stall from many), is noted in `elevatedSeenMs`; readings within `elevatedConfirmSeconds`
 of it are the same sample. The step to `ok` then also needs `elevatedConfirmSeconds` of calm after it
 (`stallOverMs`: its first calm reading). A later stall in the same wait, or any other reason, restarts the wait at
 once, so steady or frequent stalls keep the level. The caller keeps `{level, calmSinceMs, swapFreeMb,
-elevatedSeenMs, stallOverMs, idleSinceMs}` between reads, one per box it asks for (the level includes that box's PSI); a kept state without
+elevatedSeenMs, stallOverMs, waitReadMs, idleSinceMs}` between reads, one per box it asks for (the level includes that box's PSI); a kept state without
 `elevatedSeenMs` (an older caller's) has none pending; no previous state means the raw level; no
 clock means no step down; a clock that went back restarts the wait.
 

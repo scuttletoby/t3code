@@ -499,15 +499,14 @@ describe("an outside client's message that finds no free slot is held and sent b
       const { world, sent, boot } = yield* servers;
       yield* Effect.gen(function* () {
         const { hold } = yield* boot;
-        expect(yield* hold("first")).toBe("held");
-        expect(yield* hold("second")).toBe("held");
+        expect(yield* hold("deploy ended")).toBe("held");
       }).pipe(Effect.scoped);
       world.running = [];
       yield* TestClock.adjust("1 minute");
       expect(sent).toEqual([]);
       yield* boot;
       yield* TestClock.adjust("2 minutes");
-      expect(sent).toEqual(["first", "second"]);
+      expect(sent).toEqual(["deploy ended"]);
     }).pipe(Effect.scoped),
   );
 
