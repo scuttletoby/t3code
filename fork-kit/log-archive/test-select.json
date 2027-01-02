@@ -1,5 +1,8 @@
 {
-  "tests": ["fork-kit/log-archive/tests/archive.test.py", "fork-kit/log-archive/tests/install.test.py"],
+  "tests": [
+    "fork-kit/log-archive/tests/archive.test.py",
+    "fork-kit/log-archive/tests/install.test.py"
+  ],
   "inputs": [
     {
       "test": "fork-kit/log-archive/**",
