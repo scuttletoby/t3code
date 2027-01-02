@@ -131,6 +131,7 @@ FIXTURES = (
     ('.github/scripts/fork-tests-drift.test.cjs', 'apps/web/', 'an input value of its fixture workflow'),
     ('.github/scripts/fork-vitest-gc-check.test.cjs', 'package.json', 'a file of its temporary workspace'),
     ('.github/scripts/fork-vitest-gc-check.test.cjs', 'apps/web/', 'a folder of its temporary workspace'),
+    ('fork-ci/actions/issue-state/issue_state.test.py', 'glob:.github/*', 'a pattern machines.py matches path names with'),
     ('fork-ci/actions/docs-scope/docs-scope.test.py', 'README.md', 'a file of its temporary repository'),
     ('fork-ci/actions/docs-scope/docs-scope.test.py', 'glob:docs/**', 'a glob of its fixture registry'),
     ('fork-ci/actions/job-changed/job-changed.test.py', 'docs/README.md', 'a file of its temporary repository'),
