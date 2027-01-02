@@ -8,18 +8,11 @@ It is `heavy-install install-user`: the new copy is checked and started beside t
 Linux (root installs heavy there) and Windows (heavy does not run there) are refused. Exit 0 done, 2 refused or an error.
 """
 import argparse, os, re, sys
-from importlib.machinery import SourceFileLoader
-from importlib.util import module_from_spec, spec_from_loader
 
 sys.dont_write_bytecode = True
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-
-
-def installer():
-    loader = SourceFileLoader('heavy_install', os.path.join(KIT, 'sbin', 'heavy-install'))
-    module = module_from_spec(spec_from_loader('heavy_install', loader))
-    loader.exec_module(module)
-    return module
+sys.path.insert(0, os.path.join(KIT, 'lib'))
+import kit_load  # noqa: E402
 
 
 def main(argv):
@@ -29,7 +22,8 @@ def main(argv):
     if not sha:
         named = re.search(r'-([0-9a-f]{40})\Z', os.path.basename(os.path.dirname(os.path.dirname(KIT))))
         sha = named.group(1) if named else ''         # '': refused below, after the platform
-    return 2 if installer().main(['install-user', '--source', KIT, '--sha', sha]) else 0
+    installer = kit_load.load('heavy_install', 'sbin/heavy-install', __file__)
+    return 2 if installer.main(['install-user', '--source', KIT, '--sha', sha]) else 0
 
 
 if __name__ == '__main__':
