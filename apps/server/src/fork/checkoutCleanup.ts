@@ -16,6 +16,7 @@ import { forkParked } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { threadPullRequestKeyOf } from "../sourceControl/threadPullRequests.ts";
 import { isDelegatedTask, isEndedTask } from "./delegatedResults/delegatedResults.ts";
+import { startRefusal } from "./protectedGate.ts";
 
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -119,6 +120,14 @@ export const layer = Layer.effectDiscard(
       pending.clear();
       size = 0;
       const [program, ...prefix] = yield* readCommand;
+      // It runs git in every checkout, as the person.
+      const closed = program && (yield* startRefusal(settings, undefined));
+      if (closed) {
+        overflow = false;
+        if (!warned) yield* Effect.logWarning(`checkout-cleanup not run: ${closed}`);
+        warned = true;
+        return;
+      }
       if (program === undefined) {
         overflow = false;
         warned = false;

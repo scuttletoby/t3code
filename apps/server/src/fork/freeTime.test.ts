@@ -27,7 +27,6 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -70,11 +69,7 @@ import { startRefusal } from "./protectedGate.ts";
 import { withProtectedRecord } from "./protectedPolicy.ts";
 import { protectedRecordOf, type ProtectedRecord } from "./protectedRecord.ts";
 import { protectedText } from "./protectedText.ts";
-import {
-  LINUX_RECORD_FILE,
-  type ProtectedSystem,
-  ProtectedSystemForTests,
-} from "./protectedSystem.ts";
+import { type ProtectedSystem, ProtectedSystemForTests } from "./protectedSystem.ts";
 
 const WORK = EnvironmentId.make("env-work");
 const FREE = EnvironmentId.make("env-free");
@@ -399,7 +394,9 @@ describe.each(HOSTS)("a T3 that was started as Free time on $kind", (host) => {
     readonly account?: string;
     readonly allPowerful?: boolean;
     readonly recorded?: boolean;
-    readonly recordReadable?: boolean;
+    /** Linux: whether the system said that this account may not ask for the record. */
+    readonly keptBack?: boolean;
+    readonly unfinished?: boolean;
     readonly value?: string;
   }) =>
     Effect.gen(function* () {
@@ -423,7 +420,8 @@ describe.each(HOSTS)("a T3 that was started as Free time on $kind", (host) => {
       const system: ProtectedSystem = {
         kind: host.kind,
         recordPath: managedPolicyPath(host.platform),
-        recordFile: linux ? LINUX_RECORD_FILE : undefined,
+        askRecord: linux ? Effect.undefined : undefined,
+        recordKeptBack: linux ? Effect.succeed(options.keptBack ?? true) : undefined,
         refusal: Effect.undefined,
         identityProvenBy: undefined,
         version: Effect.undefined,
@@ -441,15 +439,13 @@ describe.each(HOSTS)("a T3 that was started as Free time on $kind", (host) => {
           : {
               schemaVersion: 1,
               organization: PROTECTED_RECORD_ORGANIZATION,
-              protectedProjects: linux ? { version: 1, recordedElsewhere: true } : record,
+              protectedProjects: options.unfinished
+                ? { version: 1, setup: "unfinished" }
+                : linux
+                  ? { version: 1 }
+                  : record,
             },
       );
-      const refused = PlatformError.systemError({
-        _tag: "PermissionDenied",
-        module: "FileSystem",
-        method: "readFile",
-        pathOrDescriptor: LINUX_RECORD_FILE,
-      });
       const judged = yield* withProtectedRecord(policy, host.platform).pipe(
         Effect.provideService(ProtectedSystemForTests, system),
         Effect.provide(
@@ -460,12 +456,7 @@ describe.each(HOSTS)("a T3 that was started as Free time on $kind", (host) => {
                 [FREE_TIME_OF]: options.value ?? startValueOf(workKey.publicKey),
               }),
             ),
-            FileSystem.layerNoop({
-              readFile: () =>
-                options.recordReadable === true
-                  ? Effect.succeed(new Uint8Array())
-                  : Effect.fail(refused),
-            }),
+            FileSystem.layerNoop({}),
           ),
         ),
       );
@@ -502,7 +493,8 @@ describe.each(HOSTS)("a T3 that was started as Free time on $kind", (host) => {
         "no key": { value: "nonsense" },
         "an administrator": { allPowerful: true },
         // In the person's own account the word would open the gate for every project.
-        "the person's account": { account: "person", recordReadable: true },
+        "the person's account": { account: "person", keptBack: false },
+        "a setup that was cut off": { unfinished: true },
       };
       for (const [name, options] of Object.entries(cases)) {
         assert.strictEqual((yield* recordAt(options)).kind, "unreadable", name);

@@ -2,6 +2,8 @@
  * Fork: the record of protected projects as every system reads it, and the gate in front of what T3
  * starts. That nothing starts beside the gate is workAdmission.startPaths.test.ts.
  */
+import * as NodeNet from "node:net";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -19,7 +21,9 @@ import {
 } from "@t3tools/contracts";
 import { managedPolicyPath, readManagedPolicyFile } from "@t3tools/shared/managedPolicyFile";
 import { PtyAdapter } from "@t3tools/shared/PtyAdapter";
+import * as ByteSize from "effect/ByteSize";
 import * as Deferred from "effect/Deferred";
+import * as Option from "effect/Option";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -38,13 +42,14 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProtectedGate from "./protectedGate.ts";
 import { windowsPolicyInWsl, withProtectedRecord } from "./protectedPolicy.ts";
-import { PROVEN_HOSTS, type ProvenHost } from "./protectedProven.ts";
+import { PROVEN_HOSTS, provenHost, type ProvenHost } from "./protectedProven.ts";
 import { type ProtectedRecord, protectedRecordOf } from "./protectedRecord.ts";
 import { recordOfPicks, settingsWithRecord } from "./protectedRecord.testkit.ts";
 import {
   type ProtectedCheck,
-  LINUX_RECORD_FILE,
+  askLinuxRecord,
   linuxRefusal,
+  linuxVersion,
   macRefusal,
   type ProtectedSystem,
   ProtectedSystemForTests,
@@ -93,7 +98,9 @@ const recordOn = (host: Host): ProtectedProjectsRecord => ({
   ],
 });
 
-const NOTICE = { version: 1, recordedElsewhere: true } as const;
+/** Exactly what the Linux part writes, and what every part writes first. */
+const NOTICE = { version: 1 } as const;
+const UNFINISHED = { version: 1, setup: "unfinished" } as const;
 
 /** One machine, and what this case changes about it. */
 interface Machine {
@@ -105,7 +112,7 @@ interface Machine {
   readonly folders?: Readonly<Record<string, typeof NUMBER>>;
   readonly proven?: ReadonlyArray<ProvenHost>;
   readonly source?: string;
-  /** Linux keeps the record in a file of its own. */
+  /** What the Linux part answers when it is asked for the record. */
   readonly recordText?: string;
 }
 
@@ -114,7 +121,10 @@ const readOn = (host: Host, machine: Machine = {}) => {
   const system: ProtectedSystem = {
     kind: host.kind,
     recordPath: managedPolicyPath(host.platform),
-    recordFile: host.kind === "linux" ? LINUX_RECORD_FILE : undefined,
+    askRecord:
+      host.kind === "linux"
+        ? Effect.sync(() => machine.recordText ?? JSON.stringify(record))
+        : undefined,
     refusal: Effect.undefined,
     identityProvenBy: "https://github.com/example/actions/runs/2",
     version: Effect.succeed({ system: "Tested OS", version: "1.0", processor: "x64" }),
@@ -147,10 +157,7 @@ const readOn = (host: Host, machine: Machine = {}) => {
       Layer.mergeAll(
         NodeServices.layer,
         FileSystem.layerNoop({
-          readFileString: (path) =>
-            path === LINUX_RECORD_FILE
-              ? Effect.succeed(machine.recordText ?? JSON.stringify(record))
-              : Effect.fail(notFound(path)),
+          readFileString: (path) => Effect.fail(notFound(path)),
           realPath: (path) =>
             folders[path] === undefined ? Effect.fail(notFound(path)) : Effect.succeed(path),
         }),
@@ -456,7 +463,7 @@ describe("the record's file", () => {
   );
 
   it.effect(
-    "on Linux it is a file of its own, and the policy everybody reads names no folder",
+    "on Linux the system part hands it out, and the policy everybody reads names no folder",
     () =>
       Effect.gen(function* () {
         const [, , , host] = HOSTS;
@@ -466,7 +473,7 @@ describe("the record's file", () => {
           { recordText: JSON.stringify(recordOn(host)).slice(0, 100) },
           { recordText: JSON.stringify({ ...recordOn(host), version: 2 }) },
           { recordText: JSON.stringify({ ...recordOn(host), extra: true }) },
-          { system: { recordFile: "/not/there" } },
+          { system: { askRecord: Effect.undefined } },
         ] satisfies ReadonlyArray<Machine>) {
           const reason = yield* refusalOf(yield* readOn(host, machine), host.folder);
           assert.include(reason, "T3 cannot read the record", JSON.stringify(machine));
@@ -474,6 +481,64 @@ describe("the record's file", () => {
         const onWindows = yield* readOn(HOSTS[0], { document: { protectedProjects: NOTICE } });
         assert.include(yield* refusalOf(onWindows, HOSTS[0].folder), "T3 cannot read the record");
       }),
+  );
+
+  it.effect("names the two short forms, and nothing else beside the version", () =>
+    Effect.gen(function* () {
+      for (const key of [NOTICE, UNFINISHED])
+        assert.deepStrictEqual((yield* read(document(key)))?.protectedProjects, key);
+      for (const key of [
+        { version: 2 },
+        { version: 1, setup: "done" },
+        { ...good, setup: "unfinished" },
+      ])
+        assert.strictEqual(
+          (yield* Effect.flip(read(document(key))))._tag,
+          "ManagedPolicyFileError",
+        );
+    }),
+  );
+
+  it.effect.each(HOSTS)("refuses on $kind while a setup is not finished", (host) =>
+    Effect.gen(function* () {
+      const record = yield* readOn(host, { document: { protectedProjects: UNFINISHED } });
+      assert.deepStrictEqual(record.kind === "unreadable" ? record.because : record.kind, {
+        key: "setup-not-finished",
+      });
+    }),
+  );
+
+  it.live("is asked of the Linux part over its socket, and no good answer is no record", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const folder = yield* fs.makeTempDirectoryScoped({ prefix: "t3-door-" });
+      const asked: Array<string> = [];
+      let answer = "";
+      const door = `${folder}/door`;
+      assert.isUndefined(yield* askLinuxRecord(door));
+      const server = NodeNet.createServer((socket) => {
+        socket.once("data", (word) => {
+          asked.push(word.toString());
+          socket.end(answer);
+        });
+      });
+      yield* Effect.acquireRelease(
+        Effect.promise(() => new Promise<void>((done) => server.listen(door, done))),
+        () => Effect.promise(() => new Promise((done) => server.close(done))),
+      );
+      for (const wrong of [
+        "",
+        "{",
+        '{"record": null}\n',
+        '{"closed": false, "reason": {"key": "record-unreadable"}}\n',
+      ]) {
+        answer = wrong;
+        assert.isUndefined(yield* askLinuxRecord(door), wrong);
+      }
+      answer = `${JSON.stringify({ record: good })}\n`;
+      assert.deepStrictEqual(JSON.parse((yield* askLinuxRecord(door)) ?? ""), good);
+      assert.strictEqual(asked.at(-1), "record\n");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("counts as unreadable in a policy that was built without judging it", () =>
@@ -553,6 +618,14 @@ describe("WSL", () => {
     }),
   );
 
+  it.effect("says so when Windows' setup was not finished", () =>
+    Effect.gen(function* () {
+      const text = JSON.stringify({ protectedProjects: UNFINISHED });
+      const record = yield* readIn(withWindows({ [path]: text }));
+      assert.include(record.kind === "unreadable" ? record.reason : "", "Setup was not finished");
+    }),
+  );
+
   it.effect("is as before when Windows has none", () =>
     Effect.gen(function* () {
       assert.strictEqual((yield* readIn(withWindows({}))).kind, "none");
@@ -573,6 +646,26 @@ describe("the proven list", () => {
       }
       for (const part of [entry.window, entry.drives, entry.providers]) assert.isNotEmpty(part);
     }
+  });
+
+  it("a Linux that names no version is never proven, and one that names itself is called by name", () => {
+    const arch = linuxVersion('NAME="Arch Linux"\nID=arch\nBUILD_ID=rolling\n', "x64");
+    assert.deepStrictEqual(arch, { system: "Arch Linux", version: undefined, processor: "x64" });
+    const listed = { ...provenOn(HOSTS[3]), system: "Arch Linux" };
+    for (const [list, text] of [
+      [PROVEN_HOSTS, "T3 has not been tested on Arch Linux yet."],
+      // Even on the list it would stay refused: nobody can tell what was tested.
+      [[listed], "T3 has not been tested on Arch Linux, which names no version, yet."],
+      [
+        [{ ...listed, version: "" }],
+        "T3 has not been tested on Arch Linux, which names no version, yet.",
+      ],
+    ] as const) {
+      const answer = provenHost(list, "linux", arch!);
+      assert.strictEqual("key" in answer ? protectedReasonText(answer) : "proven", text);
+    }
+    assert.isUndefined(linuxVersion("", "x64"));
+    assert.strictEqual(linuxVersion('NAME="Fedora Linux"\nVERSION_ID=44\n', "x64")?.version, "44");
   });
 
   it("refuses for good what cannot hold, each with its sentence", () => {
@@ -771,7 +864,7 @@ describe("the gate", () => {
         const system: ProtectedSystem = {
           kind: "mac",
           recordPath: managedPolicyPath("darwin"),
-          recordFile: undefined,
+          askRecord: undefined,
           refusal: Effect.undefined,
           identityProvenBy: "https://github.com/example/actions/runs/2",
           version: Effect.succeed({ system: "Tested OS", version: "1.0", processor: "x64" }),
@@ -829,7 +922,12 @@ describe("the gate", () => {
 
 describe("protection switched on, changed or taken away while T3 runs", () => {
   const record = (extra = "") => `{"protectedProjects":{"version":1${extra}}}`;
+  const unfinished = record(',"setup":"unfinished"');
   it.effect.each([
+    { change: "begun, and not finished", before: undefined, after: unfinished, stops: false },
+    { change: "finished", before: unfinished, after: record(), stops: true },
+    { change: "begun again over a record", before: record(), after: unfinished, stops: true },
+    { change: "undone to the end", before: unfinished, after: undefined, stops: true },
     { change: "switched on", before: undefined, after: record(), stops: true },
     { change: "switched on beside a policy", before: "{}", after: record(), stops: true },
     { change: "changed", before: record(), after: record(',"host":"mac"'), stops: true },
@@ -842,7 +940,15 @@ describe("protection switched on, changed or taken away while T3 runs", () => {
       let text = before;
       const stopped = yield* Deferred.make<void>();
       yield* ProtectedGate.watchRecord(
-        { path: "policy", loadedNone: before === undefined || before === "{}" },
+        {
+          path: "policy",
+          loaded:
+            before === undefined || before === "{}"
+              ? "none"
+              : before === unfinished
+                ? "unfinished"
+                : "recorded",
+        },
         Deferred.succeed(stopped, undefined),
       ).pipe(
         Effect.provide(
@@ -861,5 +967,52 @@ describe("protection switched on, changed or taken away while T3 runs", () => {
       yield* TestClock.adjust("10 seconds");
       assert.strictEqual(yield* Deferred.isDone(stopped), stops);
     }).pipe(Effect.scoped),
+  );
+
+  const NO_STAT: FileSystem.File.Info = {
+    type: "File",
+    mtime: Option.none(),
+    atime: Option.none(),
+    birthtime: Option.none(),
+    dev: 0n,
+    ino: Option.none(),
+    mode: 0o644,
+    nlink: Option.none(),
+    uid: Option.none(),
+    gid: Option.none(),
+    rdev: Option.none(),
+    size: ByteSize.bytes(0),
+    blksize: Option.none(),
+    blocks: Option.none(),
+  };
+
+  it.effect(
+    "on Linux also when the same notice was written again: it speaks of another record",
+    () =>
+      Effect.gen(function* () {
+        let written = 1n;
+        const stopped = yield* Deferred.make<void>();
+        yield* ProtectedGate.watchRecord(
+          { path: "policy", loaded: "recorded", recordElsewhere: true },
+          Deferred.succeed(stopped, undefined),
+        ).pipe(
+          Effect.provide(
+            FileSystem.layerNoop({
+              readFileString: () => Effect.succeed(record()),
+              stat: () =>
+                Effect.sync(() => ({
+                  ...NO_STAT,
+                  ino: Option.some(written),
+                })),
+            }),
+          ),
+          Effect.forkScoped,
+        );
+        yield* TestClock.adjust("10 seconds");
+        assert.isFalse(yield* Deferred.isDone(stopped), "before the change");
+        written = 2n;
+        yield* TestClock.adjust("10 seconds");
+        assert.isTrue(yield* Deferred.isDone(stopped));
+      }).pipe(Effect.scoped),
   );
 });

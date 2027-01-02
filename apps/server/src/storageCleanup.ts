@@ -46,6 +46,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as ServerConfig from "./config.ts";
+import { startRefusal } from "./fork/protectedGate.ts"; // Fork
 import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
@@ -1805,6 +1806,7 @@ const make = Effect.gen(function* () {
       const settings = resolveWorktreeCleanup(serverSettings, thread.projectId);
       if (!worktreeCleanupEnabled(settings) || isWslSharePath(thread.worktreePath!)) continue;
       const worktreePath = path.resolve(thread.worktreePath!);
+      if (yield* startRefusal(settingsService, worktreePath)) continue; // Fork
       const worktreeKey = yield* canonical(worktreePath);
       const worktreePaths = [worktreePath, worktreeKey];
       const group = groups.get(worktreeKey) ?? [];
@@ -2763,6 +2765,7 @@ const make = Effect.gen(function* () {
       { cwd: string; prefixes: Set<string>; scopeIds: Set<string> }
     >();
     for (const [cwd, prefixes] of targets) {
+      if (yield* startRefusal(settingsService, cwd)) continue; // Fork
       yield* Effect.gen(function* () {
         if (!(yield* fs.exists(cwd))) return;
         const result = yield* git.execute({

@@ -11,7 +11,10 @@ import {
   type ManagedPolicyDocument,
   type ProjectId,
   type ProtectedProjectEntry,
+  type ProtectedProjectsKey,
+  type ProtectedProjectsNotice,
   ProtectedProjectsRecord,
+  ProtectedProjectsUnfinished,
   type ProtectedReason,
   type ProtectedSide,
 } from "@t3tools/contracts";
@@ -28,7 +31,13 @@ import { windowsMountFor } from "../workspace/windowsDriveMount.ts";
 import { makeControl } from "./freeTimeKeeper.ts";
 import { freeTimeOf, makeDesk, workKeyOf } from "./freeTimePass.ts";
 import { PROVEN_HOSTS, provenHost, type ProvenHost, unprovenUse } from "./protectedProven.ts";
-import type { ProjectFolders, ProtectedRecord, Protection } from "./protectedRecord.ts";
+import {
+  type ProjectFolders,
+  type ProtectedRecord,
+  protectedRecordOf,
+  type Protection,
+} from "./protectedRecord.ts";
+import { knowRecord } from "./protectedRepositories.ts";
 import {
   hostSystem,
   KIND_NAMES,
@@ -59,6 +68,8 @@ const decodeRecord = Schema.decodeEffect(Schema.fromJsonString(ProtectedProjects
   onExcessProperty: "error",
 });
 
+const isUnfinished = Schema.is(ProtectedProjectsUnfinished);
+
 const samePath = (a: string, b: string) =>
   normalizeProjectPathForComparison(a) === normalizeProjectPathForComparison(b);
 
@@ -70,19 +81,17 @@ const namesOneFolderTwice = (record: ProtectedProjectsRecord) => {
   return new Set(numbers).size < folders.length || new Set(paths).size < folders.length;
 };
 
-/** The record, from the policy itself or from the system's own file. Undefined: it cannot be read. */
+/** The record, from the policy itself or from the system part. Undefined: it cannot be read. */
 const recordIn = Effect.fnUntraced(function* (
-  key: NonNullable<ManagedPolicyDocument["protectedProjects"]>,
-  file: string | undefined,
-): Effect.fn.Return<ProtectedProjectsRecord | undefined, never, FileSystem.FileSystem> {
-  // Folders named in a file everybody reads, or a record said to be where this system has none.
-  if ("recordedElsewhere" in key !== (file !== undefined)) return undefined;
-  if (!("recordedElsewhere" in key)) return key;
-  const fs = yield* FileSystem.FileSystem;
-  return yield* fs.readFileString(file!).pipe(
-    Effect.flatMap(decodeRecord),
-    Effect.orElseSucceed(() => undefined),
-  );
+  key: ProtectedProjectsRecord | ProtectedProjectsNotice,
+  askRecord: ProtectedSystem["askRecord"],
+): Effect.fn.Return<ProtectedProjectsRecord | undefined> {
+  // Folders named where this system names none, or a record said to be where it has none.
+  if ("projects" in key) return askRecord === undefined ? key : undefined;
+  if (askRecord === undefined) return undefined;
+  const text = yield* askRecord;
+  if (text === undefined) return undefined;
+  return yield* decodeRecord(text).pipe(Effect.orElseSucceed(() => undefined));
 });
 
 interface Usable {
@@ -95,7 +104,7 @@ interface Usable {
 /** What is wrong with the record or the machine for every project alike, asked once at the start. */
 const judgeMachine = Effect.fnUntraced(function* (input: {
   readonly document: ManagedPolicyDocument;
-  readonly key: NonNullable<ManagedPolicyDocument["protectedProjects"]>;
+  readonly key: ProtectedProjectsKey;
   readonly source: string;
   readonly system: ProtectedSystem | undefined;
   readonly platform: NodeJS.Platform;
@@ -113,9 +122,11 @@ const judgeMachine = Effect.fnUntraced(function* (input: {
   if (system === undefined) {
     return wrong({ key: "kind-not-built", blanks: { kind: input.platform } });
   }
+  // Nothing else is asked: a setup that was cut off may have closed half of it.
+  if ("setup" in input.key) return wrong({ key: "setup-not-finished" });
   const refusal = yield* system.refusal;
   if (refusal !== undefined) return wrong(refusal);
-  const record = yield* recordIn(input.key, system.recordFile);
+  const record = yield* recordIn(input.key, system.askRecord);
   if (input.source !== system.recordPath || record === undefined || namesOneFolderTwice(record)) {
     return wrong({ key: "record-unreadable" });
   }
@@ -198,7 +209,7 @@ const recorded = Effect.fnUntraced(function* ({
     const owners = yield* projects.ownersAt(folder);
     if (owners === undefined) return { kind: "refused", reason: NO_PROJECTS };
     // Two projects can share a folder: each of them has to be protected.
-    let found: Protection = { kind: "refused", reason: NO_PROJECT_THERE };
+    let found: Protection = { kind: "refused", reason: NO_PROJECT_THERE, noProject: true };
     for (const owner of owners) {
       found = yield* protectionOf(owner);
       if (found.kind === "refused") return found;
@@ -233,19 +244,21 @@ const recorded = Effect.fnUntraced(function* ({
 
 /**
  * This T3 says it is Free time. It is believed only in the account the record names, or where the
- * system keeps the record from it; in the person's own account the word would open the gate.
+ * system says that this account may not ask for the record; in the person's own account the word
+ * would open the gate.
  */
 const judgeFreeTime = Effect.fnUntraced(function* (
   workKey: string,
   policy: { readonly path: string; readonly document: ManagedPolicyDocument | undefined },
   system: ProtectedSystem | undefined,
-): Effect.fn.Return<ProtectedRecord, never, FileSystem.FileSystem> {
-  const fs = yield* FileSystem.FileSystem;
+): Effect.fn.Return<ProtectedRecord> {
   const work = workKeyOf(workKey);
   const key = policy.document?.protectedProjects;
   if (
     work === undefined ||
     key === undefined ||
+    // A setup or an undo that was cut off: half of it may be closed.
+    "setup" in key ||
     policy.document?.organization !== PROTECTED_RECORD_ORGANIZATION ||
     system === undefined ||
     policy.path !== system.recordPath
@@ -259,10 +272,11 @@ const judgeFreeTime = Effect.fnUntraced(function* (
     return unreadable({ key: "too-many-rights", blanks: { group: "administrator" } });
   }
   const kept =
-    "recordedElsewhere" in key
-      ? system.recordFile !== undefined &&
-        (yield* fs.readFile(system.recordFile).pipe(Effect.option, Effect.map(Option.isNone)))
-      : key.accounts.freeTime === account.number && key.accounts.person !== account.number;
+    "projects" in key
+      ? system.recordKeptBack === undefined &&
+        key.accounts.freeTime === account.number &&
+        key.accounts.person !== account.number
+      : system.recordKeptBack !== undefined && (yield* system.recordKeptBack);
   return kept
     ? {
         kind: "free-time",
@@ -271,6 +285,26 @@ const judgeFreeTime = Effect.fnUntraced(function* (
       }
     : unreadable({ key: "other-account" });
 });
+
+/** What `recordText` says of a setup that has not ended. */
+export const UNFINISHED = "unfinished";
+
+/**
+ * The record as a policy file holds it now: its text, "" without one, `UNFINISHED` during a setup,
+ * undefined when it cannot be told.
+ */
+export const recordText = (text: string): string | undefined => {
+  if (!text.includes("protectedProjects")) return "";
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed === null || typeof parsed !== "object" || !("protectedProjects" in parsed))
+      return "";
+    const key = parsed.protectedProjects;
+    return isUnfinished(key) ? UNFINISHED : JSON.stringify(key);
+  } catch {
+    return undefined;
+  }
+};
 
 const MOUNTS = "/proc/self/mountinfo";
 
@@ -308,13 +342,13 @@ const windowsRecord = Effect.fnUntraced(function* (path: string) {
   );
   if (text === undefined) return unreadable({ key: "record-unreadable" });
   // Not decoded: whatever version wrote it, naming the key is enough to refuse.
-  return text.includes("protectedProjects")
-    ? unreadable({ key: "windows-record-in-wsl" })
-    : undefined;
+  if (!text.includes("protectedProjects")) return undefined;
+  return unreadable({
+    key: recordText(text) === UNFINISHED ? "setup-not-finished" : "windows-record-in-wsl",
+  });
 });
 
-/** The policy with its record judged. The same object when there is no record. */
-export const withProtectedRecord = Effect.fn("ProtectedPolicy.withProtectedRecord")(function* <
+const judgePolicy = Effect.fn("ProtectedPolicy.withProtectedRecord")(function* <
   Policy extends {
     readonly path: string;
     readonly document: ManagedPolicyDocument | undefined;
@@ -350,3 +384,21 @@ export const withProtectedRecord = Effect.fn("ProtectedPolicy.withProtectedRecor
   }
   return { ...policy, protectedProjects };
 });
+
+/**
+ * The policy with its record judged, and told to the gate in front of git. The same object when
+ * there is no record.
+ */
+export const withProtectedRecord = <
+  Policy extends {
+    readonly path: string;
+    readonly document: ManagedPolicyDocument | undefined;
+  },
+>(
+  policy: Policy,
+  platform: NodeJS.Platform,
+  proven?: ReadonlyArray<ProvenHost>,
+) =>
+  judgePolicy(policy, platform, proven).pipe(
+    Effect.tap((judged) => knowRecord(protectedRecordOf(judged))),
+  );

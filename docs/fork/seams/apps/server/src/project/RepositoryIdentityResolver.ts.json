@@ -1,0 +1,7 @@
+{
+  "why": "#3229: Where git may not start beside a protected project, the project has no repository identity, without a logged failure per project (fork/protectedRepositories.ts).",
+  "added": [
+    "import { isRefusedStart } from \"../fork/protectedRepositories.ts\"; // Fork",
+    "Effect.catchIf(isRefusedStart, () => Effect.succeed(null)), // Fork"
+  ]
+}

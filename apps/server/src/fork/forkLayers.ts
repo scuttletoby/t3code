@@ -57,6 +57,7 @@ import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
 import * as NoticeDigestShadow from "./noticeDigest/noticeDigestShadow.ts";
 import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
 import * as ProtectedAccountCheck from "./protectedAccountCheck.ts";
+import * as GatedStarts from "./gatedStarts.ts";
 import * as ProtectedGate from "./protectedGate.ts";
 import * as PullRequestHold from "./pullRequestHold.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
@@ -232,6 +233,9 @@ export const mcpProfileTurnCheck = Layer.mergeAll(
 
 /** The terminals' way to a shell, behind the gate of a protected project. */
 export const gatedPty = ProtectedGate.gatedPty;
+
+/** The server's way to start a program, with the gate of a protected project in front of git. */
+export const gatedStarts = GatedStarts.layerServer;
 
 const layerUpdateBarrier = UpdateBarrier.layer.pipe(
   Layer.provide(

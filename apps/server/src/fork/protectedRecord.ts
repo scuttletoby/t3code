@@ -33,6 +33,8 @@ export type Protection =
       readonly reason: string;
       /** The reason as data, when it is one of the machine's (`PROTECTED_REASONS`). */
       readonly because?: ProtectedReason | undefined;
+      /** The folder belongs to no project T3 knows. */
+      readonly noProject?: true | undefined;
     };
 
 /** What the record asks T3's database, once it can be read. Undefined: it could not answer. */

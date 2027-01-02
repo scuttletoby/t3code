@@ -252,6 +252,7 @@ const PROGRAM_STARTS: Readonly<Record<string, Readonly<Record<string, number>>>>
   // Ask the gate (`GATE`) in the file, for the folder or project of each start.
   gate: {
     "server/cli/triage.ts": 2,
+    "server/fork/checkoutCleanup.ts": 2,
     "server/fork/factsCommand.ts": 1,
     "server/fork/handoff/handoffCommand.ts": 2,
     "server/playtest/PlaytestService.ts": 1,
@@ -279,7 +280,9 @@ const PROGRAM_STARTS: Readonly<Record<string, Readonly<Record<string, number>>>>
     "server/cloud/autoUpdate.ts": 1,
     "server/golive/updateCommand.ts": 1,
   },
-  // git and gh, which T3 reads or moves a repository with.
+  // git, and gh and the like, which ask git about their folder. The gate in front of the spawner
+  // judges each start by its repository (fork/protectedRepositories.ts), so these ask nothing. The
+  // search index has no program but git: it reads the files itself.
   git: {
     "server/cli/thread.ts": 1,
     "server/fork/armedSweep/ArmedSweepLayer.ts": 1,
@@ -291,6 +294,8 @@ const PROGRAM_STARTS: Readonly<Record<string, Readonly<Record<string, number>>>>
     "server/peer/handoff/HandoffGit.ts": 1,
     "server/project/AgentSessionScanner.ts": 2,
     "server/project/RepositoryIdentityResolver.ts": 4,
+    "server/fork/gatedStarts.ts": 0,
+    "server/fork/protectedRepositories.ts": 0,
     "server/project/worktreeContainer.ts": 1,
     "server/sourceControl/ServerSourceControlHost.ts": 0,
     "server/sourceControl/SourceControlDiscovery.ts": 0,
@@ -302,7 +307,8 @@ const PROGRAM_STARTS: Readonly<Record<string, Readonly<Record<string, number>>>>
     "server/workspace/WorkspaceFileSystem.ts": 0,
     "server/workspace/WorkspaceSearchIndex.ts": 5,
   },
-  // T3's own programs, questions to the system, and what the person opens with a click (an editor).
+  // T3's own programs and questions to the system (ports, processes, drives), none in a project's
+  // folder, and what the person opens with a click: an editor or file manager gets the folder's path.
   own: {
     "desktop/app/DesktopCliCommand.ts": 4,
     "desktop/app/DesktopClockFormat.ts": 2,
@@ -373,7 +379,6 @@ const PROGRAM_STARTS: Readonly<Record<string, Readonly<Record<string, number>>>>
     "server/environment/RemoteOpenTargets.ts": 1,
     "server/environment/ServerEnvironmentLabel.ts": 1,
     "server/environment/ServerEnvironmentMachine.ts": 1,
-    "server/fork/checkoutCleanup.ts": 2,
     "server/fork/protectedSystem.ts": 2,
     "server/hostTools/hostNamed.ts": 0,
     "server/htmlRender/headlessChrome.ts": 2,
@@ -463,6 +468,31 @@ describe("programs start only for a protected project once one is recorded", () 
       /Layer\.provide\(ForkLayers\.gatedPty[\s\S]{0,80}\s+Layer\.provide\(layerPtyAdapter\),/,
     );
     expect(server.match(/\blayerPtyAdapter\b/g)).toHaveLength(3);
+  });
+
+  it("git starts only through the spawner that has the gate", () => {
+    // Wherever server.ts has the server's launcher, the gate is in front of it.
+    const server = read("server.ts");
+    expect(server.match(/\bProcessLauncher\.layerServer\b/g)).toHaveLength(3);
+    for (const both of [
+      /ProcessLauncher\.layerServer\.pipe\(Layer\.provideMerge\(layer\)\),\s+\(layer\) => ForkLayers\.gatedStarts\.pipe\(Layer\.provideMerge\(layer\)\),/,
+      /Layer\.provideMerge\(ForkLayers\.gatedStarts\),[^\n]*\s+Layer\.provideMerge\(ProcessLauncher\.layerServer\),/,
+      /Layer\.provide\(ForkLayers\.gatedStarts\),[^\n]*\s+Layer\.provide\(ProcessLauncher\.layerServer\./,
+    ]) {
+      expect(server).toMatch(both);
+    }
+    // The commands that read git in a process of their own.
+    for (const file of ["cli/thread.ts", "cli/project.ts"]) {
+      expect(read(file)).toMatch(/GatedStarts\.(withCliGate|layerCli\)), \/\/ Fork/);
+    }
+    // The cleanup of old worktrees and checkpoints passes over them, or each would be a warning.
+    expect(
+      read("storageCleanup.ts").match(/if \(yield\* startRefusal\(.*\)\) continue;/g),
+    ).toHaveLength(2);
+    // Node's own way to start a program would go past it.
+    for (const key of Object.keys(PROGRAM_STARTS.git!)) {
+      expect(code(read(key.replace("server/", ""))), key).not.toMatch(/child_process"/);
+    }
   });
 });
 

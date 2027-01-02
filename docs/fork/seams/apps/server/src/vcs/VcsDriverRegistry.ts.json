@@ -1,0 +1,7 @@
+{
+  "why": "#3229: Where git may not start beside a protected project, a repository reads as none for every refresh, and a person's own action gets the sentence (fork/protectedRepositories.ts).",
+  "added": [
+    "import { refusedRepository } from \"../fork/protectedRepositories.ts\"; // Fork",
+    "VcsProcessSpawnError: refusedRepository, // Fork"
+  ]
+}

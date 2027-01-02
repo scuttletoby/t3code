@@ -99,6 +99,13 @@ export const provenHost = (
     const processor = PROCESSOR_NAMES[host.processor] ?? host.processor;
     return { key: "system-not-proven", blanks: { system: `${host.system} with ${processor}` } };
   }
+  // A system that is always the newest (Arch) names no version: nobody can tell what was tested.
+  if (host.version === undefined) {
+    return {
+      key: "system-not-proven",
+      blanks: { system: `${host.system}, which names no version,` },
+    };
+  }
   const version = sameProcessor.filter((entry) => entry.version === host.version);
   return version.length > 0
     ? version
