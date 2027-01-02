@@ -2,3 +2,4 @@
 - Why: the desktop app starts its server with a fixed list of variables, so on a Mac the variable could not be set in a way that lasts through a restart of the machine.
 - Setting: `server.checkoutCleanupCommand`
 - Default: `[]` (off)
+- PR: [#3369](https://github.com/scuttletoby/t3code/pull/3369)
