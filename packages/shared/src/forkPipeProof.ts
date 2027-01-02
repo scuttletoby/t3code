@@ -55,10 +55,14 @@ export const answerPipeProof = (socket: NodeNet.Socket, key: string): void => {
   };
 };
 
+const NOT_PROVEN =
+  "The other end of this local connection is not this T3 Code. Nothing was sent to it.";
+
 /**
  * The caller's half: `connect` reaches the caller's own listeners only once the other end has
  * proved the key, so what they send on `connect` waits for it. A wrong or missing proof destroys
- * the socket with an error, and nothing but the random question was sent.
+ * the socket with an error, and nothing but the random question was sent. It also says so on stderr:
+ * its callers are commands, and they show the error under a sentence of their own or not at all.
  */
 export const requirePipeProof = (socket: NodeNet.Socket, key: string): void => {
   const emit = socket.emit.bind(socket) as Emit;
@@ -66,7 +70,8 @@ export const requirePipeProof = (socket: NodeNet.Socket, key: string): void => {
   let received = "";
   let proven = false;
   const refuse = () => {
-    socket.destroy(new Error("The other end of this local connection is not this T3 Code."));
+    process.stderr.write(`${NOT_PROVEN}\n`);
+    socket.destroy(new Error(NOT_PROVEN));
     return true;
   };
   const check = (chunk: unknown) => {
@@ -82,6 +87,7 @@ export const requirePipeProof = (socket: NodeNet.Socket, key: string): void => {
   socket.emit = (event: string | symbol, ...args: unknown[]) => {
     if (proven || socket.destroyed) return emit(event, ...args);
     if (event === "connect") return socket.resume().write(`${HELLO}${nonce}\n`);
+    if (event === "end") return refuse();
     return event === "data" ? check(args[0]) : emit(event, ...args);
   };
 };

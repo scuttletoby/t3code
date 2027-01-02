@@ -1,0 +1,5 @@
+- Change: A program for the Mac (`native/protected-mac`) sets up a second, closed-off account for the agents of other projects, closes a protected project's folder to it, and can check, repair, stop, start and undo that. T3 does not call it yet and no build contains it. T3's token helper now also says why it stops when the other end of its local connection is not T3.
+- Why: On a Mac an ordinary second account still reads most of a person's files, old restore points and backups included, so the wall needs steps of its own.
+- Setting: none
+- Default: nothing changes until a later part calls it
+- PR: [#3229](https://github.com/scuttletoby/t3code/issues/3229)
