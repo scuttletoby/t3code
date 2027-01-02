@@ -308,6 +308,7 @@ import * as BackgroundWait from "../../fork/backgroundWait.ts"; // Fork: backgro
 import * as Downgrade from "../../fork/claudeModelDowngrade.ts"; // Fork: no model downgrade
 import * as Overload from "../../fork/claudeOverloadRetry.ts"; // Fork: continue after a 529
 import * as DelegatedCacheTtl from "../../fork/delegatedCacheTtl.ts"; // Fork: remote delegates' cache TTL
+import { limitClaudeQuery, limitedClaudePolicy } from "../../fork/claudeFolderLimit.ts"; // Fork: issue 3229
 
 import {
   CLAUDE_DEFAULT_INSTANCE_ID,
@@ -4260,6 +4261,7 @@ export function claudeRuntimeQueryPolicyForRuntimePolicy(
   runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
   availability: ClaudeBypassAvailability = CLAUDE_BYPASS_FULLY_AVAILABLE,
 ): ClaudeRuntimeQueryPolicy {
+  runtimePolicy = limitedClaudePolicy(runtimePolicy); // Fork: issue 3229
   const requestedMode = permissionModeForClaudeRuntimePolicy(runtimePolicy);
   const downgraded = requestedMode === "bypassPermissions" && availability.bypassDisabled;
   const permissionMode = downgraded
@@ -16146,6 +16148,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             claudeInChrome,
           });
           yield* DelegatedCacheTtl.follow(queryOptions, turnInput, resolveSubagentPromptCacheTtl); // Fork: remote delegates' cache TTL
+          const limitPlaces = { configDir: homePath, attachmentsDir }; // Fork: issue 3229
+          const limitFiles = yield* readSettingsSnapshot(turnInput.runtimePolicy.cwd, undefined); // Fork: issue 3229
+          yield* limitClaudeQuery(queryOptions, turnInput.runtimePolicy, limitPlaces, limitFiles); // Fork: issue 3229
           if (shouldResume) {
             yield* adoptClaudeSessionTaskList({
               environment: adapterOptions.environment,

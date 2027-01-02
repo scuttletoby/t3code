@@ -172,6 +172,9 @@ describe("agent turn start paths stay behind the work gate", () => {
   it("only the turn services mention startTurn outside the adapters", () => {
     expect(filesMatching(/\bstartTurn\b/, { skipAdapters: true })).toEqual(
       byName([
+        // Fork: wraps Codex's own startTurn inside its adapter to add a project's folder limit to
+        // the turn's policy; it starts no turn itself.
+        "fork/codexFolderLimit.ts",
         // Fork: wraps each session's startTurn with the MCP profile check and calls it only from
         // that wrap, so the turn still starts only through the gated turn services below.
         "fork/mcpProfileTurnCheck.ts",

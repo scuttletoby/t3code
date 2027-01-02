@@ -1,5 +1,5 @@
 {
-  "why": "Fork issue 879 (S10 item 1): the phone's thread model picker shows each model of a provider that cannot run the thread's MCP profile as unavailable, with the reason as its subtitle. Three lines in ExistingThreadSettingsRouteScreen: an import; one hook call with the other hooks (before the early return); and one spread after upstream's providerGroups prop that replaces it only when a provider is refused, so upstream's line stays. Code in fork/mcpProfilePick/mcpProfilePick.ts. Scheduled tasks (#3265) follow the selected project's permissions until the user chooses a mode.",
+  "why": "Fork issue 879 (S10 item 1): the phone's thread model picker shows each model of a provider that cannot run the thread's MCP profile as unavailable, with the reason as its subtitle. Three lines in ExistingThreadSettingsRouteScreen: an import; one hook call with the other hooks (before the early return); and one spread after upstream's providerGroups prop that replaces it only when a provider is refused, so upstream's line stays. Code in fork/mcpProfilePick/mcpProfilePick.ts. Scheduled tasks (#3265) follow the selected project's permissions until the user chooses a mode. One choice beside the access mode, saved per project: may its agents use files outside it? (fork files fork/folderSwitch and forkFolderRow, #3229). Shown where the server says it keeps the choice.",
   "added": [
     "import * as ForkMcpPick from \"../../fork/mcpProfilePick/mcpProfilePick\"; // Fork (MCP profiles)",
     "const forkMcpProfile = ForkMcpPick.useThreadProfile(threadKey); // Fork (MCP profiles)",
@@ -10,6 +10,10 @@
     "...(props.taskMode && { runtimeMode: props.taskMode }),",
     "const stored =",
     "!label && runtimeModeChoicesForSupportedModes([session.runtimeMode])[0];",
-    "if (stored) return m(stored.label);"
+    "if (stored) return m(stored.label);",
+    "import { ForkFolderRow } from \"./forkFolderRow\"; // Fork (folder switch)",
+    "readonly projectId: ProjectId | null; // Fork (folder switch)",
+    "projectId: props.projectId, // Fork (folder switch)",
+    "<ForkFolderRow {...session} Row={OptionMenu} />"
   ]
 }

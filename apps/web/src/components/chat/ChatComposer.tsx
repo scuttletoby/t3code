@@ -3451,6 +3451,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       <ProjectFoldersButton env={environmentId} id={activeProjectId} cwd={gitCwd} />
       <ComposerControlsBar
         environmentId={environmentId}
+        projectId={activeProjectId} // Fork (folder switch)
         workspaceCwd={gitCwd}
         routeKind={typeof composerDraftTarget === "string" ? "draft" : routeKind}
         routeThreadRef={routeThreadRef}

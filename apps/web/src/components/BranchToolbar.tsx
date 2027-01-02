@@ -1,3 +1,4 @@
+import { ForkFolderSwitch } from "./fork/folderSwitch/ForkFolderSwitch"; // Fork (folder switch)
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import {
@@ -1003,6 +1004,7 @@ export const BranchToolbar = memo(function BranchToolbar({
         />
       )}
       {trailing}
+      {trailing ? <ForkFolderSwitch environmentId={environmentId} projectId={projectId} /> : null}
     </ComposerSurface.ContextStrip>
   );
 });

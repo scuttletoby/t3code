@@ -1,0 +1,7 @@
+{
+  "why": "One choice beside the access mode, saved per project: may its agents use files outside it? (fork files fork/folderSwitch and forkFolderRow, #3229). Shown where the server says it keeps the choice.",
+  "added": [
+    "import { ForkFolderSwitch } from \"./fork/folderSwitch/ForkFolderSwitch\"; // Fork (folder switch)",
+    "{trailing ? <ForkFolderSwitch environmentId={environmentId} projectId={projectId} /> : null}"
+  ]
+}

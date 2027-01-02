@@ -1,3 +1,4 @@
+import { forkFolderRows } from "./forkFolderRow.tsx"; // Fork (folder switch)
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { rankModelPickerSearch } from "@t3tools/client-runtime/model-search";
 import { isReasoningSelect } from "@t3tools/client-runtime/model-traits";
@@ -215,6 +216,7 @@ type PickerActions = {
 };
 
 type OptionsState = {
+  readonly project: readonly [EnvironmentId | undefined, ProjectId | null]; // Fork (folder switch)
   readonly descriptors: ReadonlyArray<ProviderOptionDescriptor>;
   readonly selection: ModelSelection | null;
   readonly runtimeMode: RuntimeMode;
@@ -548,6 +550,7 @@ function OptionsCardView(props: { readonly state: OptionsState; readonly bottomI
       });
     }
   }
+  rows.push(...forkFolderRows(...state.project, OptionMenuRow)); // Fork (folder switch)
   rows.push({
     key: "runtime",
     node: (
@@ -843,7 +846,9 @@ function ModelPickerContent() {
   const pinsOptions =
     !searching && sheetSize.height - insets.top - bottomInset >= PINNED_OPTIONS_MIN_HEIGHT;
 
+  const projectId = draftTarget ? draftTarget.projectId : threadPicks.projectId; // Fork (folder switch)
   const optionsState: OptionsState = {
+    project: [target?.environmentId, projectId], // Fork (folder switch)
     descriptors,
     selection,
     runtimeMode,

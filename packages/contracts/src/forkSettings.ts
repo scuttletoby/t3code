@@ -175,6 +175,20 @@ const RoleQuestionsWaitFromSettingsFile = Schema.Unknown.pipe(
   Schema.withDecodingDefault(Effect.succeed(true)),
 );
 
+/** Whether agents working in a project may use files outside it. */
+export const FolderLimit = Schema.Literals(["anywhere", "only"]);
+export type FolderLimit = typeof FolderLimit.Type;
+/** A value this build does not know reads as the limit, never as no limit. */
+const FolderLimitFromSettingsFile = Schema.Unknown.pipe(
+  Schema.decodeTo(
+    FolderLimit,
+    SchemaTransformation.transform({
+      decode: (raw): FolderLimit => (raw === "anywhere" ? "anywhere" : "only"),
+      encode: (value): unknown => value,
+    }),
+  ),
+);
+
 /** The server settings file's fork fields; each carries its default. */
 export const ForkServerSettingsFields = {
   /** Optional executable asked before an automatic update; a non-zero exit means "not now". */
@@ -551,8 +565,13 @@ export const FORK_PROJECT_SCOPED_KEYS = [
  * Fork keys only a project has, never the server: a project's fact, not a setting it overrides.
  * `reviewRulesRepo`: the GitHub repo its lens tools act on when its workspace has no GitHub remote.
  * `pullRequestHold`: a project's skip labels and hold check name for watched PRs put on hold.
+ * `folderLimit`: whether its agents may change files outside it (server: fork/folderLimit.ts).
  */
-export const FORK_PROJECT_ONLY_KEYS = ["reviewRulesRepo", "pullRequestHold"] as const;
+export const FORK_PROJECT_ONLY_KEYS = [
+  "reviewRulesRepo",
+  "pullRequestHold",
+  "folderLimit",
+] as const;
 
 /** Drops a `null`: it is a save's "clear", never a project's own value. */
 const dropNull = <A>(raw: Option.Option<A>): Option.Option<A> =>
@@ -610,6 +629,8 @@ export const ForkProjectOverrideFields = {
    * kept as written; `null` reads as left out (unset).
    */
   pullRequestHold: nullReadsAsUnset(PullRequestHoldFromSettingsFile),
+  /** Left out or `null`: anywhere, as without the setting. */
+  folderLimit: nullReadsAsUnset(FolderLimitFromSettingsFile),
 } satisfies Record<
   (typeof FORK_PROJECT_SCOPED_KEYS)[number] | (typeof FORK_PROJECT_ONLY_KEYS)[number],
   unknown
@@ -631,6 +652,7 @@ export const FORK_PROJECT_KEYS_KEPT_WHEN_LEFT_OUT = {
   accountOrder: null,
   reviewRulesRepo: null,
   pullRequestHold: null,
+  folderLimit: null,
 } as const satisfies Partial<Record<keyof typeof ForkProjectOverrideFields, "" | null>>;
 
 /** A project's overrides of fork settings in a patch (each project's set is replaced whole). */
@@ -675,6 +697,8 @@ export const ForkProjectOverridePatchFields = {
    * value; `null` clears it.
    */
   pullRequestHold: Schema.optionalKey(Schema.NullOr(PullRequestHoldProjectPatch)),
+  /** Left out keeps the stored value (an older app does not know it); `null` clears it. */
+  folderLimit: Schema.optionalKey(Schema.NullOr(FolderLimit)),
 } satisfies Record<keyof typeof ForkProjectOverrideFields, unknown>;
 
 /**

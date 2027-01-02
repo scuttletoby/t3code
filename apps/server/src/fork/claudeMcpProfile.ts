@@ -78,6 +78,7 @@ import {
   refusedT3ToolSet,
   t3ToolSetOf,
 } from "./mcpT3ToolSets.ts";
+import { ClaudeMcpProfileError } from "./claudeMcpProfileError.ts";
 import {
   type McpProfileFileKeys,
   mcpProfileFileKeysOf,
@@ -85,14 +86,7 @@ import {
   withMcpProfileFileKeys,
 } from "./mcpProfileSettingsText.ts";
 
-export class ClaudeMcpProfileError extends Schema.TaggedError<ClaudeMcpProfileError>()(
-  "ClaudeMcpProfileError",
-  { reason: Schema.String },
-) {
-  override get message(): string {
-    return this.reason;
-  }
-}
+export { ClaudeMcpProfileError };
 
 const isRefusal = Schema.is(ClaudeMcpProfileError);
 

@@ -1,5 +1,5 @@
 {
-  "why": "Hands-on defaults (#3231): carry the ordinary thread’s delegation preference into provider instructions.",
+  "why": "Hands-on defaults (#3231): carry the ordinary thread’s delegation preference into provider instructions. \"Only the project\" (#3229): the one place before any agent starts refuses an agent that cannot keep the choice (apps/server/src/fork/folderLimit.ts).",
   "added": [
     "import { handsOnForThread } from \"../fork/roleQuestion.ts\";",
     "handsOn: true,",
@@ -7,6 +7,11 @@
     "handsOn: handsOnForThread(settings, threadId),",
     "handsOn,",
     "handsOn,",
-    "handsOn,"
+    "handsOn,",
+    "import { folderLimitRefusal } from \"../fork/folderLimit.ts\"; // Fork",
+    "// Fork: an agent that cannot keep the project's folder limit does not start.",
+    "const runs = existing?.runtime.driver ?? (yield* lookupAdapter(target)).driver; // Fork",
+    "const cause = folderLimitRefusal(input.runtimePolicy, runs); // Fork",
+    "if (cause) return yield* new ProviderSessionOpenError({ ...target, cause }); // Fork"
   ]
 }

@@ -1,0 +1,7 @@
+{
+  "why": "\"Only the project\" (#3229): the limit as part of the runtime policy every adapter gets (schema in the fork file forkFolderLimit.ts).",
+  "added": [
+    "import { ProviderFolderLimit } from \"./forkFolderLimit.ts\"; // Fork: issue 3229",
+    "folderLimit: Schema.optional(ProviderFolderLimit), // Fork"
+  ]
+}
