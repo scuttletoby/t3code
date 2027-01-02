@@ -1,0 +1,49 @@
+name: Codex asks lab
+
+# Research for #3229. This branch is never merged: evidence runs on disposable hosted runners only, without any sign-in.
+on:
+  push:
+    branches: [research/codex-mcp-ask-3229]
+
+permissions: {}
+
+concurrency:
+  group: codex-ask-lab
+  cancel-in-progress: true
+
+jobs:
+  lab:
+    name: ${{ matrix.os }} codex ${{ matrix.codex }}
+    if: ${{ github.repository_id == '1455037189' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, codex: 0.180.0 }
+          - { os: macos-26, codex: 0.180.0 }
+          - { os: windows-2025, codex: 0.180.0 }
+          - { os: windows-11-arm, codex: 0.180.0 }
+          - { os: ubuntu-24.04, codex: 0.121.0, old: old }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: fork-kit/codex-ask-lab
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24.23.0"
+          package-manager-cache: false
+      - name: Lab
+        shell: bash
+        env:
+          CODEX: ${{ matrix.codex }}
+          OLD: ${{ matrix.old }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/codex" && cd "$RUNNER_TEMP/codex" && npm init -y >/dev/null
+          npm install --no-audit --no-fund --save-exact --loglevel=error "@openai/codex@$CODEX"
+          bin="$(find node_modules -type f \( -name codex -o -name codex.exe \) -path '*vendor*' | head -1)"
+          [ -n "$bin" ] || { find node_modules -name 'codex*' | head; exit 1; }
+          bin="$(node -p 'require("path").resolve(process.argv[1])' "$bin")"
+          node "$GITHUB_WORKSPACE/fork-kit/codex-ask-lab/lab.mjs" "$bin" $OLD
