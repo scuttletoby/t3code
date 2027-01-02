@@ -324,7 +324,11 @@ def nothing_inside(top):
                     if folder == top:
                         continue
                     raise Keep(f'another git folder inside ({os.path.relpath(folder, top)})')
-                st = os.lstat(entry.path)
+                # The listing already tells files and links apart. Reading each file's inode as well was most of the
+                # work in a checkout with node_modules (#2741).
+                if entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                    continue
+                st = os.lstat(entry.path)       # a folder, a junction, or a type the listing could not tell
                 if stat.S_ISDIR(st.st_mode) and not is_link(st):
                     if st.st_dev != first.st_dev:
                         raise Keep(f'another disk is mounted inside ({entry.name})')
@@ -1106,13 +1110,17 @@ class Run:
             linked_worktrees(git_dir, self.planned_worktrees)
             if same(os.path.join(git_dir, 'objects')) in borrowed:
                 raise Keep(f'a clone borrows its objects ({borrowed[same(os.path.join(git_dir, "objects"))]})')
-        nothing_inside(path)
         if run_git(path, 'rev-parse', '-q', '--verify', 'HEAD').returncode:
             raise Keep('HEAD has no commit')
         checkout.state = git_state(path, checkout.kind, git_dir)
+        try:                                    # before git status, which reads every tracked file
+            here = all_pushed(path, checkout.kind, self.remotes, self.local)
+        except Unreadable:
+            no_changes(path, self.cfg)          # a change in it is a better answer than a remote that gave none
+            raise
         no_changes(path, self.cfg)
-        here = all_pushed(path, checkout.kind, self.remotes, self.local)
         pull = self.pulls.check(path, checkout.state[0], ended is not None)
+        nothing_inside(path)                    # reads every folder: only for a checkout that may go by all above (#2741)
         only_in_a_reflog(path, checkout.kind, git_dir, here, self.local)        # last: it may read much history
         when = 'its threads ended' if ended is not None else f'no thread known, pull request #{pull} ended'
         checkout.why = f'{checkout.kind}, {when}, clean, pushed'
