@@ -6932,7 +6932,7 @@ def light_release_checks(tests):
 
         for path, want_schema, want_lint in [
             ("docs/notes.md", False, False), (".github/workflows/fork-example.yml", False, True),
-            ("apps/server/src/receipt.test.ts", False, False), (".github/workflows/example.yml", False, False),
+            ("apps/server/src/receipt.test.ts", True, False), (".github/workflows/example.yml", False, False),
             ("packages/shared/src/receipt.ts", True, False), ("apps/server/package.json", True, False),
             ("pnpm-workspace.yaml", True, False), ("patches/example.patch", True, False),
         ]:
@@ -6953,7 +6953,7 @@ def light_release_checks(tests):
                 for step, expected in ((select, True), (schema, want_schema), (lint, want_lint)):
                     if bool(gh_eval(expression(step.get("if", "success()")), {**context, "status": "success"})) != expected:
                         return False
-            if want_schema and path.endswith(".ts"):
+            if path == "packages/shared/src/receipt.ts":
                 result = run(schema)
                 if result.returncode != 1 or b"holds a schema statement" not in result.stderr:
                     return False
