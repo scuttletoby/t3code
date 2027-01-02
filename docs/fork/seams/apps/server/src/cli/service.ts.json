@@ -1,11 +1,14 @@
 {
-  "why": "Opt in to boot startup on install, reconcile a mode change, and show it in status.",
+  "why": "Opt in to boot startup on install, reconcile a mode change, and show it in status. #3229: The T3 of Free time has no start of its own, so setting up a background service is refused there (fork/freeTimePass.ts). One import and one line.",
   "added": [
     "import { bootFlag, convertToBoot } from \"./forkBootMode.ts\";",
     "readonly alwaysOn?: boolean;",
     "if (options?.alwaysOn && !status.alwaysOn) return yield* convertToBoot(service, options);",
     "...(status.alwaysOn ? [\"  Starts at boot and runs while signed out.\"] : []),",
     "alwaysOn: bootFlag,",
-    "...(flags.alwaysOn ? { alwaysOn: true } : {}),"
+    "...(flags.alwaysOn ? { alwaysOn: true } : {}),",
+    "import { FreeTimeHasNoServiceError, refuseOwnStart } from \"../fork/freeTimePass.ts\"; // Fork",
+    "yield* refuseOwnStart((message) => new FreeTimeHasNoServiceError({ message })); // Fork",
+    "yield* refuseOwnStart((message) => new FreeTimeHasNoServiceError({ message })); // Fork"
   ]
 }

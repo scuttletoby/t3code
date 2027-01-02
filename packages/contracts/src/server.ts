@@ -6,9 +6,11 @@ import {
   ExecutionEnvironmentDescriptor,
   ServerSelfUpdateMethod,
 } from "./environment.ts";
+import { ProtectedSide } from "./forkProtectedSides.ts"; // Fork
 import { AuthClientPresentationMetadata, ServerAuthDescriptor } from "./auth.ts";
 import {
   ForwardCompatibleArray,
+  ForwardCompatibleOptional, // Fork
   IsoDateTime,
   NonNegativeInt,
   PositiveInt,
@@ -1136,6 +1138,7 @@ export const ServerConfig = Schema.Struct({
   settings: ServerSettingsFullWire,
   /** Present when an administrator's policy file manages this environment. */
   managedPolicy: Schema.optionalKey(ManagedPolicySummary),
+  protectedSide: ForwardCompatibleOptional(ProtectedSide), // Fork: Work or its Free time
   shellResumeCompletionMarker: Schema.optionalKey(Schema.Boolean),
   /**
    * The shell can leave idle subagent children out of snapshots (`omitIdleSubagents`), and

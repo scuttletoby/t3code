@@ -13,6 +13,21 @@ Configure the default for new threads in **Settings → Threads → New threads 
 
 Permission modes never stop an agent from asking clarifying questions. Subagent approval requests appear in the parent conversation with the subagent's name so you can approve without switching threads.
 
+## Pi folder limit
+
+Open **Settings → Threads → Pi folder limit**. Choose a project or set the default for projects without an override. The setting applies to Pi, including local models running through Pi. Other providers use their own file controls.
+
+- **Anywhere** keeps the usual permission mode. Existing projects start here.
+- **Ask outside the project** makes Pi’s file tools ask before they use files outside the [project folders](./providers-pi.md#folder-checks), even in Full access. They also ask before they change project files that something runs later, such as `.git`, `.pi` and `t3.json`. Every command asks. A session approval covers that call only. Extensions that belong to the project are off, even if you trusted the folder.
+- **Only the project** is unavailable. Pi needs a verified operating system sandbox for its entire process tree. If this choice is stored, Pi does not start.
+
+This check helps prevent mistakes. It has limits:
+
+- An approved command can reach everything on the computer and the network.
+- Build scripts and similar project files can run later, when you or another program starts them.
+- If your home folder is the project, everything in it counts as inside, including keys. T3’s and Pi’s own folders still ask.
+- Online models receive the contents of files they read. Check the rules for confidential work before using any agent.
+
 ## Remembering T3 Code tool approvals
 
 When Codex asks to run a built-in T3 Code tool, such as starting a delegate, choose **Always allow in this project** to remember your approval for that tool and Codex instance. New threads in the same project use the saved approval.

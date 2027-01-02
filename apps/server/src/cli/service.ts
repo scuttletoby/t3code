@@ -15,6 +15,7 @@ import type { PinnedRuntimeProgress } from "../cloud/pinnedRuntime.ts";
 import * as ServiceProtection from "../cloud/serviceProtection.ts";
 import { compareExactServiceVersions, SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
 import * as ServerConfig from "../config.ts";
+import { FreeTimeHasNoServiceError, refuseOwnStart } from "../fork/freeTimePass.ts"; // Fork
 import * as ProcessRunner from "../processRunner.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import { resolveEntryPath, resolveHostCliHint } from "./invocation.ts";
@@ -127,6 +128,7 @@ export const reconcileService = Effect.fn("cli.service.reconcile")(function* (op
   readonly start?: boolean;
   readonly onProgress?: (progress: PinnedRuntimeProgress) => void;
 }) {
+  yield* refuseOwnStart((message) => new FreeTimeHasNoServiceError({ message })); // Fork
   const { baseDir } = yield* ServerConfig.ServerConfig;
   const service = yield* BootService.BootService;
   const status = yield* service.status;
@@ -422,6 +424,7 @@ const serviceProtectCommand = Command.make("protect", {
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
+      yield* refuseOwnStart((message) => new FreeTimeHasNoServiceError({ message })); // Fork
       const unsupported = "Service protection needs Linux with systemd.";
       if ((yield* HostProcess.Platform) !== "linux") return yield* Console.log(unsupported);
       // Before resolving config, which creates T3 directories that root would then own.

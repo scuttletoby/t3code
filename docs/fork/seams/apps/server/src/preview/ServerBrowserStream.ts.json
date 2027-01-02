@@ -1,0 +1,7 @@
+{
+  "why": "#3229: That sentence reaches the viewer as text, without a command to copy.",
+  "added": [
+    "import { FreeTimeRootStepError } from \"../fork/freeTimePass.ts\"; // Fork",
+    "FreeTimeRootStepError, // Fork"
+  ]
+}

@@ -19,11 +19,13 @@ import {
   DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
 } from "@t3tools/contracts";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import type { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import { providerAccountIdentity } from "@t3tools/shared/usageLimits";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -101,6 +103,15 @@ const REPLIES: Readonly<Record<TextGenerationOperations.Operation, unknown>> = {
   generateTranscriptionPostProcessing: { transcription: "From a model" },
 };
 
+const SESSION_CALLS = [
+  "listSessions",
+  "logout",
+  "deleteSession",
+  "listProviders",
+  "setProvider",
+  "disableProvider",
+];
+
 /** A signed-in account that notes everything it is sent: `title texts` and session calls alike. */
 const instanceOf = (account: Account, sent: Array<string>): ProviderInstance => {
   const provider = providerOf(account);
@@ -144,6 +155,8 @@ const instanceOf = (account: Account, sent: Array<string>): ProviderInstance => 
       planSelectionTransition: () => Effect.die("not used"),
       openSession: () => note("openSession").pipe(Effect.as(runtime)),
     },
+    snapshotForCwd: () => note("snapshotForCwd"),
+    acpSessionManagement: Object.fromEntries(SESSION_CALLS.map((name) => [name, () => note(name)])),
   } as unknown as ProviderInstance;
 };
 
@@ -688,6 +701,50 @@ describe("sessions of a protected project", () => {
           assert.deepStrictEqual(sent.splice(0), [`${OTHER} ${name}`]);
         }
       }),
+    ),
+  );
+
+  it.effect("no call that names only a folder starts another account there", () =>
+    withSessions(
+      recordOfPicks({ [PROJECT]: PICKED, [OTHER_PROJECT]: OTHER }, { "/closed": PROJECT }),
+      [{ id: PICKED }, { id: OTHER }],
+      (registry, sent) =>
+        Effect.gen(function* () {
+          const members = Object.entries(ProtectedAccountCheck.STARTS).flatMap(([name, starts]) =>
+            starts === "folder" ? [name] : [],
+          );
+          const callsOf = (instance: ProviderInstance) =>
+            members.flatMap((name) => {
+              const member = instance[name as keyof ProviderInstance] as unknown;
+              return (
+                typeof member === "function" ? [[name, member]] : Object.entries(member as object)
+              ) as Array<[string, (input: unknown) => Effect.Effect<unknown, ProviderDriverError>]>;
+            });
+          const inputFor = (name: string, cwd: string) =>
+            name === "snapshotForCwd" || name === "listProviders" || name === "logout"
+              ? cwd
+              : { cwd };
+          const picked = callsOf((yield* registry.getInstance(PICKED))!);
+          const other = callsOf((yield* registry.getInstance(OTHER))!);
+          assert.deepStrictEqual(
+            other.map(([name]) => name),
+            ["snapshotForCwd", ...SESSION_CALLS],
+          );
+          for (const [name, call] of other) {
+            const exit = yield* Effect.exit(call(inputFor(name, "/closed")));
+            assert.match(
+              Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "ok",
+              /only the account codex may receive its text/,
+              name,
+            );
+          }
+          assert.deepStrictEqual(sent, []);
+          for (const [name, call] of picked) yield* call(inputFor(name, "/closed"));
+          assert.deepStrictEqual(
+            sent,
+            picked.map(([name]) => `${PICKED} ${name}`),
+          );
+        }),
     ),
   );
 

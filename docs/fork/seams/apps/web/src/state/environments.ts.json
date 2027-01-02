@@ -1,0 +1,6 @@
+{
+  "why": "#3229: The one machine name that was read past the presentation comes from the catalog with the words Work and Free time.",
+  "added": [
+    "const environmentCatalog = { catalogValueAtom: environmentPresentations.namedCatalogAtom }; // Fork"
+  ]
+}

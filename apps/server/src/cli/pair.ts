@@ -32,6 +32,7 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
+import { noRootStep, TAILSCALE_OPERATOR } from "../fork/freeTimePass.ts"; // Fork
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { resolveBaseDir } from "../os-jank.ts";
@@ -459,6 +460,7 @@ const resolveTailscalePairingBase = Effect.fn("pair.resolveTailscalePairingBase"
         }
         return new TailscaleServeFailedError({ servePort: input.servePort, cause });
       }),
+      noRootStep("TailscaleOperatorRequiredError", TAILSCALE_OPERATOR), // Fork
     );
     notes.push(
       `Tailscale Serve now maps ${baseUrl} to this server and persists across restarts. Remove it with \`tailscale serve --https=${String(input.servePort)} --set-path=/ off\`.`,

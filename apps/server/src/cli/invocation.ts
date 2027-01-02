@@ -14,6 +14,7 @@ import {
   readPosixLauncherTarget,
   resolveLauncherPath,
 } from "../cloud/pinnedRuntime.ts";
+import { isFreeTime } from "../fork/freeTimePass.ts"; // Fork
 
 const PINNED_RUNTIME_ENTRY = /^(.*)\/runtime\/versions\/[^/]+\/t3$/;
 const MAX_SYMLINK_HOPS = 40;
@@ -287,6 +288,8 @@ export const resolveRootCliCommand = Effect.fn("invocation.resolveRootCliCommand
   subcommand: string,
   args: ReadonlyArray<string> = [],
 ) {
+  // Fork: nothing of Free time runs as root, and its agents could have changed the launcher.
+  if (yield* isFreeTime) return `t3 ${subcommand}`;
   const executablePath = yield* HostProcess.ExecutablePath;
   const systemNode = ROOT_PATH_DIRECTORIES.some((directory) =>
     executablePath.startsWith(`${directory}/`),

@@ -16,6 +16,7 @@ import * as Path from "effect/Path";
 import { TestClock } from "effect/testing";
 
 import * as ProcessRunner from "../processRunner.ts";
+import { settingsWithRecord } from "../fork/protectedRecord.testkit.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
   type CheckPlace,
@@ -180,6 +181,28 @@ describe("WaitJudges: the check judge runs a command from settings", () => {
     }).pipe(
       Effect.provide(
         withChecks({ loud: nodeCheck("process.stdout.write('x'.repeat(4 * 1024 * 1024))") }),
+      ),
+    ),
+  );
+
+  // Fork: a handoff's command and the orchestrator's own state run on the same runner.
+  it.live("runs nothing while the record of protected projects cannot be read", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "wait-check-" });
+      const judge = yield* makeCheckJudge({ placeOf: placeIn(root) });
+      const answer = yield* judge(checkTarget("write"), context);
+      assert.include(failedText(answer), "The record is damaged.");
+      assert.deepStrictEqual(yield* fs.readDirectory(root), []);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        settingsWithRecord(
+          ServerSettingsService.layerTest({
+            waitChecks: { write: nodeCheck("require('node:fs').writeFileSync('ran', '')") },
+          }),
+          { kind: "unreadable", reason: "The record is damaged." },
+        ).pipe(Layer.provideMerge(runnerLayer)),
       ),
     ),
   );

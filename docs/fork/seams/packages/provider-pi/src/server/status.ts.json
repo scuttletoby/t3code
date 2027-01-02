@@ -1,0 +1,9 @@
+{
+  "why": "Slash-command lookup follows the Pi folder limit: project extensions stay off, or Pi does not start. (#3229)",
+  "added": [
+    "import { piLaunchAt } from \"./forkFolderPolicy.ts\";",
+    "// Fork: a lookup starts Pi in the project, so the project's folder limit applies.",
+    "const limited = cwd === undefined ? {} : yield* piLaunchAt(cwd, launchArgs);",
+    "...limited,"
+  ]
+}

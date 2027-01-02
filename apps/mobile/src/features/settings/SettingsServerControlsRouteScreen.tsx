@@ -1,3 +1,4 @@
+import { PiFolderLimitSection } from "./forkPiFolderLimit";
 import { msg, T, useGT, useMessages, Var, type Msg } from "gt-react-native";
 import { useNavigation } from "@react-navigation/native";
 import { SettingsRow } from "./components/SettingsRow";
@@ -71,6 +72,7 @@ const PAGE_PROJECT_KEYS: Record<SettingsPage, readonly ProjectScopedServerSettin
   threads: [
     "defaultThreadEnvMode",
     "defaultRuntimeMode",
+    "piFolderLimit",
     "responseStreamingMode",
     "enableAgentBrowserAccess",
     "sidebarAutoSettleOnMerge",
@@ -309,6 +311,13 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
         key as (typeof PROJECT_SCOPED_SERVER_SETTING_KEYS)[number],
       ));
 
+  const piFolders = {
+    selected: uniform("piFolderLimit"),
+    managed: managed("piFolderLimit"),
+    disabled: disabledFor("piFolderLimit"),
+    write, // Pi folder permissions
+  } as const;
+
   return (
     <SettingsScreen title={m(PAGE_TITLES[props.page])} menus={[environmentMenu]}>
       <ScrollView
@@ -391,6 +400,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                     />
                   ))}
                 </SettingsSection>
+                <PiFolderLimitSection {...piFolders} />
                 <SettingsSection
                   title={gt`Response streaming`}
                   footer={managed("responseStreamingMode")}

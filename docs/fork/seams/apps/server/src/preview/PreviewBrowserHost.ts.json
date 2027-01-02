@@ -1,0 +1,9 @@
+{
+  "why": "#3229: In Free time a browser that needs setup as root sends the person to their own T3.",
+  "added": [
+    "import * as FreeTimePass from \"../fork/freeTimePass.ts\"; // Fork",
+    "| FreeTimePass.FreeTimeRootStepError // Fork",
+    "if (yield* FreeTimePass.isFreeTime) return FreeTimePass.BROWSER_SETUP; // Fork",
+    "if (libraries.length > 0 && (yield* FreeTimePass.isFreeTime)) return FreeTimePass.BROWSER_SETUP; // Fork"
+  ]
+}

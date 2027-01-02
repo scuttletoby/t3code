@@ -1,6 +1,15 @@
 {
-  "why": "Scheduled tasks (#3265) explain when supervised runs may pause.",
+  "why": "Scheduled tasks (#3265) explain when supervised runs may pause. The Pi folder limit's texts, added where the generator puts them; no upstream line changes. (#3229)",
   "added": [
-    "\"fef9e6c7e62340b5\": \"En övervakad uppgift kan pausa tills du svarar på en fråga.\","
+    "\"fef9e6c7e62340b5\": \"En övervakad uppgift kan pausa tills du svarar på en fråga.\",",
+    "\"e5d2f276297cfb91\": \"Mappgräns för Pi · Blandat\",",
+    "\"0d1e5e946c661a03\": \"Mappgräns för Pi\",",
+    "\"502fb54cdb033b06\": \"Överallt\",",
+    "\"1db94f7eb7583b57\": \"Använder trådens behörighetsläge utan mappkontroll.\",",
+    "\"fb86219b19ce20c2\": \"Fråga utanför projektet\",",
+    "\"88dd3eb619639fd7\": \"Pis filverktyg frågar innan de använder filer utanför projektet och dess tillagda kodförråd, och innan de ändrar projektfiler som något kör senare, till exempel .git och .pi. Varje kommando frågar, och ett godkänt kommando kan nå allt. Projekttillägg, T3-verktyg och underagenter är avstängda.\",",
+    "\"4f971446b9e6f153\": \"Bara projektet\",",
+    "\"14ca9a7611ad3694\": \"Inte tillgängligt på den här datorn. Pi behöver en verifierad sandlåda i operativsystemet för varje process den startar.\",",
+    "\"6fb444fd8490c4a2\": \"Gäller bara Pi. Andra leverantörer har egna filkontroller. Kontrollen hjälper till att undvika misstag. Byggskript och liknande projektfiler kan fortfarande köras senare. Om din hemmapp är projektet räknas allt i den som innanför. Onlinemodeller får de filer de läser. Kontrollera din organisations regler för konfidentiellt arbete.\","
   ]
 }

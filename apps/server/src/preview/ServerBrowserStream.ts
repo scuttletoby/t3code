@@ -25,6 +25,7 @@ import * as Socket from "effect/socket/Socket";
 import { authenticateMediaRequest, failEnvironmentInternal } from "../auth/http.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import { assetResponseHeaders } from "../http.ts";
+import { FreeTimeRootStepError } from "../fork/freeTimePass.ts"; // Fork
 import * as PreviewBrowser from "./PreviewBrowser.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import { makePreviewFrameWindow } from "./PreviewFrameWindow.ts";
@@ -331,6 +332,7 @@ const isBrowserUnavailable = Schema.is(
     PreviewBrowser.PreviewBrowserInstallError,
     PreviewBrowser.PreviewBrowserInstallingError,
     PreviewBrowser.PreviewBrowserUnsupportedError,
+    FreeTimeRootStepError, // Fork
   ]),
 );
 const encodeHostSetup = Schema.encodeSync(Schema.fromJsonString(PreviewStreamHostSetup));

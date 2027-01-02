@@ -26,6 +26,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { piLaunchAt } from "./forkFolderPolicy.ts";
 import { buildPiRpcLaunch, resolvePiLaunchArgs } from "./mcpInjection.ts";
 import {
   makePiRpcConnection,
@@ -150,8 +151,11 @@ const makePiDiscoveryConnection = Effect.fnUntraced(function* (
   cwd?: string,
   textGenerationLaunch = false,
 ) {
+  // Fork: a lookup starts Pi in the project, so the project's folder limit applies.
+  const limited = cwd === undefined ? {} : yield* piLaunchAt(cwd, launchArgs);
   const launch = buildPiRpcLaunch({
     launchArgs,
+    ...limited,
     environment,
     mcpSession: undefined,
     extensionPath: undefined,

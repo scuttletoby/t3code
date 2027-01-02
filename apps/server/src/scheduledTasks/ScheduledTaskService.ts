@@ -58,6 +58,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
+import { startRefusal } from "../fork/protectedGate.ts"; // Fork
 import * as ProcessRunner from "../processRunner.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { makeScheduledRunSlots } from "../fork/agentSlotRoutes.ts"; // Fork: agent slots
@@ -1350,6 +1351,8 @@ export const layer = Layer.effect(
             : null;
       const cwd = worktreePath ?? root;
       if (cwd === undefined) return "Could not find the project folder for the gate script.";
+      const blocked = yield* startRefusal(managedPolicy, cwd); // Fork
+      if (blocked !== undefined) return blocked; // Fork
       const shell = (yield* HostProcess.isWindows) ? "cmd.exe" : "/bin/sh";
       const runIn = (folder: string) =>
         processRunner.value.run({

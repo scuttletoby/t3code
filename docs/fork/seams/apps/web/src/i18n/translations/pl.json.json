@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all. Also the Pi folder limit's texts. (#3229)",
   "added": [
     "\"a135458db20815f8\": \"Model lokalny\",",
     "\"2ff1149c36eb04b0\": \"Uruchom na tym komputerze\",",
@@ -175,6 +175,14 @@
     "\"b168d2ff1cdedc15\": \"Nie masz uprawnień do zmiany etykiet tego zgłoszenia.\",",
     "\"890b403d88d95060\": \"Nie zapisano „Gotowe”.\",",
     "\"3d9a5f0a58c2fd27\": \"Otwórz jego wątek\",",
-    "\"d2ebeef61d64f220\": \"Oznaczono jako gotowe\","
+    "\"d2ebeef61d64f220\": \"Oznaczono jako gotowe\",",
+    "\"502fb54cdb033b06\": \"Wszędzie\",",
+    "\"1db94f7eb7583b57\": \"Używa trybu uprawnień wątku bez sprawdzania folderów.\",",
+    "\"fb86219b19ce20c2\": \"Pytaj poza projektem\",",
+    "\"88dd3eb619639fd7\": \"Narzędzia plikowe Pi pytają, zanim użyją plików spoza projektu i dodanych do niego repozytoriów oraz zanim zmienią pliki projektu, które coś później uruchamia, na przykład .git i .pi. Każde polecenie pyta, a zatwierdzone polecenie może sięgnąć wszędzie. Rozszerzenia projektu, narzędzia T3 i podagenci są wyłączeni.\",",
+    "\"4f971446b9e6f153\": \"Tylko projekt\",",
+    "\"14ca9a7611ad3694\": \"Niedostępne na tym komputerze. Pi potrzebuje zweryfikowanej piaskownicy systemu operacyjnego dla każdego uruchamianego procesu.\",",
+    "\"6fb444fd8490c4a2\": \"Dotyczy tylko Pi. Inni dostawcy mają własną kontrolę plików. To sprawdzenie pomaga unikać błędów. Skrypty budowania i podobne pliki projektu nadal mogą zostać uruchomione później. Jeśli projektem jest folder domowy, wszystko w nim liczy się jako wewnątrz. Modele online otrzymują pliki, które czytają. W przypadku poufnej pracy sprawdź zasady swojej organizacji.\",",
+    "\"0d1e5e946c661a03\": \"Limit folderów Pi\","
   ]
 }

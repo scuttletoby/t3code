@@ -208,6 +208,10 @@ export const protectedText = Effect.fn("ProtectedText.generate")(function* <A>(
       Effect.andThen(invoke(plainText, asked)),
       Effect.map((text) => ({ text })),
     );
+  if (record.kind === "free-time") {
+    const waiting = yield* record.desk.refusal;
+    return waiting === undefined ? undefined : yield* plain(waiting);
+  }
   const protection = yield* protectionFor(record, projectId);
   if (protection.kind === "refused") return yield* plain(protection.reason);
   const writer = yield* pickedWriter(services, operation, protection.account, asked);

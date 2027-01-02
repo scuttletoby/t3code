@@ -1,5 +1,5 @@
 {
-  "why": "Hands-on defaults (#3231): carry the ordinary thread’s delegation preference into provider instructions.",
+  "why": "Hands-on defaults (#3231): carry the ordinary thread’s delegation preference into provider instructions. Pass the live thread folder policy to the adapter when a session opens. (#3229)",
   "added": [
     "import { handsOnForThread } from \"../fork/roleQuestion.ts\";",
     "handsOn: true,",
@@ -7,6 +7,9 @@
     "handsOn: handsOnForThread(settings, threadId),",
     "handsOn,",
     "handsOn,",
-    "handsOn,"
+    "handsOn,",
+    "import { makePiFolderPolicy } from \"./forkPiFolderPolicy.ts\";",
+    "const folderPolicy = yield* makePiFolderPolicy;",
+    "folderPolicy,"
   ]
 }

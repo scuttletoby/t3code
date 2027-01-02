@@ -1,0 +1,9 @@
+{
+  "why": "Respond to private policy checks in the existing Pi extension tests. (#3229)",
+  "added": [
+    "input: async () => \"anywhere\",",
+    "input: async () => \"anywhere\",",
+    "input: async () => \"anywhere\",",
+    "input: async () => \"anywhere\","
+  ]
+}

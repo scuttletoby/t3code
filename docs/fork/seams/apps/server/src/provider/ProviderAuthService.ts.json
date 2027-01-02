@@ -1,0 +1,7 @@
+{
+  "why": "#3229: Free time signs in to Claude and Codex by a code on the person's device (fork/freeTimePass.ts).",
+  "added": [
+    "import * as FreeTimePass from \"../fork/freeTimePass.ts\"; // Fork",
+    "input = yield* FreeTimePass.signInByCode(input); // Fork"
+  ]
+}

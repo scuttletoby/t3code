@@ -1,0 +1,8 @@
+{
+  "why": "#3229: Free time never names a command for root: its agents could have changed what it starts.",
+  "added": [
+    "import { isFreeTime } from \"../fork/freeTimePass.ts\"; // Fork",
+    "// Fork: nothing of Free time runs as root, and its agents could have changed the launcher.",
+    "if (yield* isFreeTime) return `t3 ${subcommand}`;"
+  ]
+}

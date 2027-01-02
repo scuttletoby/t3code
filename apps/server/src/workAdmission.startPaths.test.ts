@@ -22,7 +22,7 @@ import { WORK_ADMISSION_CONSUMERS } from "./workAdmission.ts";
 const SRC = import.meta.dirname;
 
 const isTestSupport = (file: string) =>
-  /\.test\.ts$|\.testkit\.ts$|(^|\/)testkit\/|(^|\/)testing\/|^orchestration-v2\/story\//.test(
+  /\.(test|testkit|cases)\.ts$|(^|\/)(testkit|testUtils)\/|(^|\/)testing\/|^orchestration-v2\/story\//.test(
     file,
   );
 
@@ -221,6 +221,278 @@ describe("agent turn start paths stay behind the work gate", () => {
         "waits/WaitWorker.ts",
       ].sort(),
     );
+  });
+});
+
+// Fork: with a protected project here T3 starts programs only for one (fork/protectedGate.ts; agents:
+// `STARTS` in fork/protectedAccountCheck.ts). This finds the files that can start one and how often
+// they do. Red for your change? A start for a project asks the gate, then count it in its group.
+const ROOT = NodePath.join(SRC, "../../..");
+/** A way to get hold of something that starts programs. */
+const STARTER =
+  /\b(ProcessRunner\.ProcessRunner|ChildProcessSpawner\.ChildProcessSpawner|VcsProcess\.VcsProcess|PtyAdapter|makeSettingsProgramRunner|utilityProcess)\b|child_process"|node-pty/;
+const START = new RegExp(
+  [
+    String.raw`\bChildProcess\.make\(`,
+    String.raw`\b(NodeChildProcess|ChildProcess|childProcess)\.(spawn|spawnSync|exec|execFile|execFileSync|execSync|fork)\(`,
+    String.raw`\b(processRunner|runner|processes|vcsProcess|git|vcs)(\.value)?\s*\.run\(`,
+    String.raw`\b(options\.ptyAdapter|pty(\.value)?|adapter)\s*\.spawn\(`,
+    String.raw`\b(run|runChecked)Program\(|\bmakeSettingsProgramRunner\(`,
+    String.raw`(?<!\.)\bspawn(Sync)?\(|\bspawner(\.value)?\s*\.(spawn|string|lines|exitCode)\(`,
+  ].join("|"),
+  "g",
+);
+const GATE =
+  /yield\* (startRefusal\(|projectStartRefusal\(|assertNoneProtected;|makeSettingsProgramRunner\()|^ *startRefusal\(/m;
+/** Judged as a whole: a provider runs only through its instance (`STARTS`), and these speak to git hosts. */
+const WHOLE_FOLDERS =
+  /^(server\/(provider|orchestration-v2\/Adapters|textGeneration)|provider-[\w-]+|source-control-[\w-]+)\//;
+
+const PROGRAM_STARTS: Readonly<Record<string, Readonly<Record<string, number>>>> = {
+  // Ask the gate (`GATE`) in the file, for the folder or project of each start.
+  gate: {
+    "server/cli/triage.ts": 2,
+    "server/fork/checkoutCleanup.ts": 2,
+    "server/fork/factsCommand.ts": 1,
+    "server/fork/handoff/handoffCommand.ts": 2,
+    "server/playtest/PlaytestService.ts": 1,
+    "server/scheduledTasks/ScheduledTaskService.ts": 1,
+    "server/waits/WaitJudges.ts": 6,
+    "server/workspace/TaskFolders.ts": 1,
+  },
+  // Terminals, whose adapter server.ts puts behind the gate.
+  terminal: {
+    "server/fork/protectedGate.ts": 1,
+    "server/terminal/Manager.ts": 6,
+    "server/terminal/NodePtyAdapter.ts": 0,
+    "shared/PtyAdapter.ts": 0,
+  },
+  // Part of a provider's session, which the account check lets start or not.
+  session: {
+    "server/fork/antigravityUsage/antigravityLimits.ts": 1,
+    "server/mcp/StdioMcp.ts": 2,
+    "server/mcpApps/McpSignIn.ts": 0,
+    "server/orchestration-v2/ProviderSessionManager.ts": 0,
+    "server/orchestration-v2/RunExecutionService.ts": 0,
+  },
+  // A command the person set for T3's own updates. It belongs to no project.
+  machine: {
+    "server/cloud/autoUpdate.ts": 1,
+    "server/golive/updateCommand.ts": 1,
+  },
+  // git, and gh and the like, which ask git about their folder. The gate in front of the spawner
+  // judges each start by its repository (fork/protectedRepositories.ts), so these ask nothing. The
+  // search index has no program but git: it reads the files itself.
+  git: {
+    "server/cli/thread.ts": 1,
+    "server/fork/armedSweep/ArmedSweepLayer.ts": 1,
+    "server/fork/armedSweep/prStepsRoute.ts": 2,
+    "server/fork/pacingExemption.ts": 1,
+    "server/fork/reviewRules/lensStartServer.ts": 2,
+    "server/fork/supervise/Supervisor.ts": 1,
+    "server/orchestration-v2/ThreadFind.ts": 0,
+    "server/peer/handoff/HandoffGit.ts": 1,
+    "server/project/AgentSessionScanner.ts": 2,
+    "server/project/RepositoryIdentityResolver.ts": 4,
+    "server/fork/gatedStarts.ts": 0,
+    "server/fork/protectedRepositories.ts": 0,
+    "server/project/worktreeContainer.ts": 1,
+    "server/sourceControl/ServerSourceControlHost.ts": 0,
+    "server/sourceControl/SourceControlDiscovery.ts": 0,
+    "server/vcs/GitVcsDriver.ts": 4,
+    "server/vcs/GitVcsDriverCore.ts": 2,
+    "server/vcs/VcsProcess.ts": 3,
+    "server/vcs/worktreeRemoval.ts": 2,
+    "server/workspace/WorkspaceEntries.ts": 6,
+    "server/workspace/WorkspaceFileSystem.ts": 0,
+    "server/workspace/WorkspaceSearchIndex.ts": 5,
+  },
+  // T3's own programs and questions to the system (ports, processes, drives), none in a project's
+  // folder, and what the person opens with a click: an editor or file manager gets the folder's path.
+  own: {
+    "desktop/app/DesktopCliCommand.ts": 4,
+    "desktop/app/DesktopClockFormat.ts": 2,
+    "desktop/app/DesktopLinuxUrlHandler.ts": 6,
+    "desktop/app/DesktopManagedPolicy.ts": 0,
+    "desktop/app/DesktopPreReadyPlatform.ts": 1,
+    "desktop/app/DesktopPrimaryPaste.ts": 5,
+    "desktop/backend/DesktopBackendConfiguration.ts": 0,
+    "desktop/backend/DesktopBackendManager.ts": 2,
+    "desktop/backend/DesktopBackendPool.ts": 0,
+    "desktop/backend/DesktopBackendRecovery.ts": 0,
+    "desktop/backend/DesktopBackendRecoveryProcess.ts": 1,
+    "desktop/backend/DesktopHomeOwner.ts": 0,
+    "desktop/backend/DesktopServerExposure.ts": 0,
+    "desktop/backend/tailscaleEndpointProvider.ts": 0,
+    "desktop/electron/ElectronUpdater.ts": 1,
+    "desktop/electron/forkMacSafeStorage.ts": 2,
+    "desktop/permissions/MacSettingsWindow.ts": 1,
+    "desktop/preview/BrowserImport/BrowserImport.ts": 0,
+    "desktop/preview/BrowserImport/ChromiumCookies.ts": 0,
+    "desktop/preview/BrowserImport/ChromiumKeys.ts": 4,
+    "desktop/preview/BrowserImport/Sources.ts": 2,
+    "desktop/preview/LoopbackTunnel.ts": 2,
+    "desktop/shell/DesktopShellEnvironment.ts": 2,
+    "desktop/snapShot/ActiveWindow.ts": 1,
+    "desktop/snapShot/CaptureShortcutConfig.ts": 0,
+    "desktop/snapShot/GlobalShiftShortcutProcess.ts": 1,
+    "desktop/snapShot/HyprlandSnapShot.ts": 1,
+    "desktop/snapShot/KdeSnapShot.ts": 1,
+    "desktop/snapShot/MacModifierPairShortcutProcess.ts": 1,
+    "desktop/snapShot/MacSnapShot.ts": 1,
+    "desktop/snapShot/NativeCaptureFeedback.ts": 1,
+    "desktop/snapShot/RegionSnapShot.ts": 1,
+    "desktop/snapShot/SnapShotAccessibilityProcess.ts": 1,
+    "desktop/speech/AppleSpeech.ts": 2,
+    "desktop/ssh/DesktopSshEnvironment.ts": 0,
+    "desktop/window/WslImagePaste.ts": 1,
+    "desktop/wsl/DesktopWslEnvironment.ts": 13,
+    "secret-provider-core/server/driver.ts": 0,
+    "secret-provider-onepassword/server/driver.ts": 1,
+    "server/assets/NativeAppIconResolver.ts": 2,
+    "server/background/KeepAwake.ts": 2,
+    "server/cli/automaticPort.ts": 1,
+    "server/cli/browser.ts": 8,
+    "server/cli/connect.ts": 0,
+    "server/cli/forkWindowsHost.ts": 1,
+    "server/cli/install.ts": 2,
+    "server/cli/uninstall.ts": 1,
+    "server/cli/update.ts": 2,
+    "server/cloud/bootService.ts": 9,
+    "server/cloud/ConnectReachability.ts": 0,
+    "server/cloud/forkWindowsService.ts": 4,
+    "server/cloud/ManagedEndpointRuntime.ts": 2,
+    "server/cloud/npmRelease.ts": 1,
+    "server/cloud/pinnedRuntime.ts": 2,
+    "server/cloud/RelayClientLedger.ts": 2,
+    "server/cloud/selfUpdate.ts": 0,
+    "server/cloud/serviceLauncherClient.ts": 2,
+    "server/cloud/servicePreflight.ts": 1,
+    "server/cloud/serviceProtection.ts": 3,
+    "server/device/DeviceService.ts": 2,
+    "server/device/DeviceToolchain.ts": 2,
+    "server/device/deviceToolMaintenance.ts": 1,
+    "server/device/LocalDeviceHost.ts": 7,
+    "server/device/SimlockDeviceHost.ts": 1,
+    "server/device/SshDeviceHost.ts": 2,
+    "server/environment/DirectEndpoints.ts": 0,
+    "server/environment/RemoteOpenTargets.ts": 1,
+    "server/environment/ServerEnvironmentLabel.ts": 1,
+    "server/environment/ServerEnvironmentMachine.ts": 1,
+    "server/fork/protectedSystem.ts": 2,
+    "server/hostTools/hostNamed.ts": 0,
+    "server/htmlRender/headlessChrome.ts": 2,
+    "server/htmlRender/HtmlRender.ts": 0,
+    "server/noCopyOnWrite.ts": 1,
+    "server/os-jank.ts": 2,
+    "server/peer/PeerNameLookup.ts": 1,
+    "server/persistence/Migrations.ts": 3,
+    "server/preview/PortScanner.ts": 5,
+    "server/preview/PreviewBrowserHost.ts": 2,
+    "server/preview/ServerBrowser.ts": 0,
+    "server/process/agentScope.ts": 2,
+    "server/process/externalLauncher.ts": 14,
+    "server/process/launchedChild.ts": 3,
+    "server/process/NonBlockingSpawner.ts": 3,
+    "server/process/ProcessLauncher.ts": 0,
+    "server/process/SpawnWorker.ts": 1,
+    "server/process/windowsProcessEnvironment.ts": 1,
+    "server/process/windowsShellOpen.ts": 1,
+    "server/process/windowsTcpListeners.ts": 1,
+    "server/process/windowsVerbatimSpawn.ts": 2,
+    "server/processRunner.ts": 3,
+    "server/resourceTelemetry/HostResources.ts": 6,
+    "server/resourceTelemetry/NativeTelemetryClient.ts": 2,
+    "server/serverOwnership.ts": 2,
+    "server/serviceLauncher.ts": 7,
+    "server/slots/KitFacts.ts": 2,
+    "server/speech/LocalSpeechSynthesis.ts": 2,
+    "server/speech/localSynthesisWorker.ts": 1,
+    "server/speech/native.ts": 2,
+    "server/workspace/hostDrivePath.ts": 2,
+    "shared/capacityReadings.ts": 1,
+    "shared/editor.ts": 2,
+    "shared/envTrampoline.ts": 1,
+    "shared/m4a.ts": 2,
+    "shared/managedPolicyFile.ts": 2,
+    "shared/relayClient.ts": 4,
+    "shared/shell.ts": 2,
+    "ssh/auth.ts": 2,
+    "ssh/command.ts": 2,
+    "ssh/tunnel.ts": 2,
+    "tailscale/tailscale.ts": 4,
+  },
+};
+
+/** The text without its comments, which may name a start. */
+const code = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+
+const programStarts = () => {
+  const packages = NodeFS.readdirSync(NodePath.join(ROOT, "packages"));
+  const found: Record<string, number> = {};
+  for (const name of ["server", "desktop", ...packages]) {
+    const folder = NodePath.join(ROOT, packages.includes(name) ? "packages" : "apps", name, "src");
+    if (!NodeFS.existsSync(folder)) continue;
+    for (const entry of NodeFS.readdirSync(folder, { recursive: true }) as string[]) {
+      const file = entry.split(NodePath.sep).join("/");
+      const key = `${name}/${file}`;
+      if (!/(?<!TestHarness)\.tsx?$/.test(file) || isTestSupport(file) || WHOLE_FOLDERS.test(key))
+        continue;
+      const text = code(NodeFS.readFileSync(NodePath.join(folder, entry), "utf8"));
+      const starts = text.match(START)?.length ?? 0;
+      if (starts > 0 || STARTER.test(text)) found[key] = starts;
+    }
+  }
+  return found;
+};
+
+describe("programs start only for a protected project once one is recorded", () => {
+  it("every place that starts a program is judged", () => {
+    expect(programStarts()).toEqual(Object.assign({}, ...Object.values(PROGRAM_STARTS)));
+  });
+
+  it("the places that start one for a project ask the gate", () => {
+    for (const key of Object.keys(PROGRAM_STARTS.gate!)) {
+      expect(code(read(key.replace("server/", ""))), key).toMatch(GATE);
+    }
+    // These two prepare a worktree for a thread: git and the project's setup follow.
+    for (const file of [
+      "orchestration-v2/ThreadLaunchService.ts",
+      "workspace/restoreMissingWorktree.ts",
+    ]) {
+      expect(read(file)).toMatch(/yield\* assertProjectStarts\(/);
+    }
+    // Terminals get the gated adapter; the other layer is the sign-in of a provider.
+    const server = read("server.ts");
+    expect(server).toMatch(
+      /Layer\.provide\(ForkLayers\.gatedPty[\s\S]{0,80}\s+Layer\.provide\(layerPtyAdapter\),/,
+    );
+    expect(server.match(/\blayerPtyAdapter\b/g)).toHaveLength(3);
+  });
+
+  it("git starts only through the spawner that has the gate", () => {
+    // Wherever server.ts has the server's launcher, the gate is in front of it.
+    const server = read("server.ts");
+    expect(server.match(/\bProcessLauncher\.layerServer\b/g)).toHaveLength(3);
+    for (const both of [
+      /ProcessLauncher\.layerServer\.pipe\(Layer\.provideMerge\(layer\)\),\s+\(layer\) => ForkLayers\.gatedStarts\.pipe\(Layer\.provideMerge\(layer\)\),/,
+      /Layer\.provideMerge\(ForkLayers\.gatedStarts\),[^\n]*\s+Layer\.provideMerge\(ProcessLauncher\.layerServer\),/,
+      /Layer\.provide\(ForkLayers\.gatedStarts\),[^\n]*\s+Layer\.provide\(ProcessLauncher\.layerServer\./,
+    ]) {
+      expect(server).toMatch(both);
+    }
+    // The commands that read git in a process of their own.
+    for (const file of ["cli/thread.ts", "cli/project.ts"]) {
+      expect(read(file)).toMatch(/GatedStarts\.(withCliGate|layerCli\)), \/\/ Fork/);
+    }
+    // The cleanup of old worktrees and checkpoints passes over them, or each would be a warning.
+    expect(
+      read("storageCleanup.ts").match(/if \(yield\* startRefusal\(.*\)\) continue;/g),
+    ).toHaveLength(2);
+    // Node's own way to start a program would go past it.
+    for (const key of Object.keys(PROGRAM_STARTS.git!)) {
+      expect(code(read(key.replace("server/", ""))), key).not.toMatch(/child_process"/);
+    }
   });
 });
 

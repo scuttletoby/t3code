@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Use managed Pi only for the reserved instance with an explicit local choice.",
+  "why": "#3226: Use managed Pi only for the reserved instance with an explicit local choice. Hand the host's folder limit to command lookups and helper texts. (#3229)",
   "added": [
     "import * as LocalPi from \"./fork/provider.ts\";",
     "export { localModelCommand } from \"./fork/provider.ts\";",
@@ -9,6 +9,9 @@
     "{ instanceId, displayName, accentColor, enabled, config, environment },",
     "config.managedLocal,",
     "); // Fork (local model)",
-    "}"
+    "}",
+    "import { hostPiFolderPolicy, PiFolderPolicyAt } from \"./forkFolderPolicy.ts\";",
+    "Effect.provideService(PiFolderPolicyAt, hostPiFolderPolicy(host)),",
+    "Effect.provideService(PiFolderPolicyAt, hostPiFolderPolicy(host)),"
   ]
 }

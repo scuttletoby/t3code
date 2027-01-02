@@ -50,6 +50,7 @@ import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { startRefusal } from "../fork/protectedGate.ts"; // Fork
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -611,6 +612,9 @@ const make = Effect.gen(function* () {
             ),
           });
         }
+        const blocked = yield* startRefusal(managedPolicy, taskFolder.projectRoot); // Fork
+        if (blocked !== undefined)
+          return yield* new TaskFolderError({ operation, detail: blocked }); // Fork
         noteStart();
         return yield* processes
           .run({

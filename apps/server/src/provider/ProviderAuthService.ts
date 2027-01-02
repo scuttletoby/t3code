@@ -15,6 +15,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
 
+import * as FreeTimePass from "../fork/freeTimePass.ts"; // Fork
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
@@ -266,6 +267,7 @@ export const makeWithRelease = Effect.fn("ProviderAuthService.makeWithRelease")(
       );
     }),
     start: Effect.fn("ProviderAuthService.start")(function* (input, ownerSessionId) {
+      input = yield* FreeTimePass.signInByCode(input); // Fork
       return yield* credentialChanges.withPermit(
         Effect.gen(function* () {
           const { auth, snapshot } = yield* getAuthInstance(input.instanceId, "start");

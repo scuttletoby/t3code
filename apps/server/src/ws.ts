@@ -358,6 +358,7 @@ import * as AgentSessionScanner from "./project/AgentSessionScanner.ts";
 import * as AgentSessionImporter from "./project/AgentSessionImporter.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import { localModelCommand } from "@t3tools/provider-pi/server/driver";
+import * as ForkFreeTimeSide from "./fork/freeTimeSide.ts"; // Fork
 import * as ForkFleetUsage from "./fork/fleetUsage/fleetUsage.ts"; // Fork (fleet usage)
 import { requestUrl } from "./requestUrl.ts";
 import * as ForkMcpProfileFacts from "./fork/mcpProfileFacts.ts"; // Fork (MCP profile facts)
@@ -2429,6 +2430,7 @@ export const layerServerConfigWsRpc = (options: {
           ...(serverSettings.managedPolicy === undefined
             ? {}
             : { managedPolicy: serverSettings.managedPolicy }),
+          ...(yield* ForkFreeTimeSide.inConfig(serverSettings)), // Fork: Work or Free time
           shellResumeCompletionMarker: true,
           shellThreadFamilies: true,
           threadLinkMetadata: true,
@@ -2677,6 +2679,8 @@ export const layerServerConfigWsRpc = (options: {
                 catalogDigests,
                 directEndpoints: directDiscovery.initial,
               });
+              const sideOf = ForkFreeTimeSide.configChanges(serverSettings, loadServerConfig); // Fork
+              const sideUpdates = sideOf(input, currentCatalogsPerCwd); // Fork
               const keybindingsUpdates = keybindingsChanges.pipe(
                 Stream.map((event) => ({
                   version: 1 as const,
@@ -2686,6 +2690,7 @@ export const layerServerConfigWsRpc = (options: {
                     issues: event.issues,
                   },
                 })),
+                Stream.merge(sideUpdates), // Fork
               );
               const providerStatuses = Stream.zipLatestWith(
                 // Seed the changes-only stream so early source refreshes pair with current providers.

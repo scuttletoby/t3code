@@ -52,12 +52,17 @@ const otherAccount = (instanceId: ProviderInstanceId, account: ProtectedAccount)
 const blockedInstanceReason = (
   record: ProtectedRecord,
   instanceId: ProviderInstanceId,
+  driver: ProviderInstanceConfig["driver"],
 ): string | undefined =>
-  record.kind === "none"
+  record.kind === "none" || record.kind === "free-time"
     ? undefined
     : record.kind === "unreadable"
       ? record.reason
-      : record.accounts.some((account) => account.instanceId === instanceId)
+      : record.accounts.some(
+            (account) =>
+              account.instanceId === instanceId &&
+              (account.driver === undefined || account.driver === driver),
+          )
         ? undefined
         : NOT_PICKED;
 
@@ -72,7 +77,7 @@ export const blockedInstance = Effect.fn("ProtectedAccount.blockedInstance")(fun
 ) {
   const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   if (Option.isNone(settings)) return undefined;
-  const reason = blockedInstanceReason(recordIn(settings.value), instanceId);
+  const reason = blockedInstanceReason(recordIn(settings.value), instanceId, entry.driver);
   if (reason === undefined) return undefined;
   const snapshot = yield* buildUnavailableProviderSnapshot({
     driverKind: entry.driver,
@@ -89,7 +94,7 @@ export const blockedInstance = Effect.fn("ProtectedAccount.blockedInstance")(fun
  * clean-up names none), allowed only while there is one picked account it can belong to.
  */
 export const protectionFor = (
-  record: Exclude<ProtectedRecord, { readonly kind: "none" }>,
+  record: Exclude<ProtectedRecord, { readonly kind: "none" | "free-time" }>,
   projectId: ProjectId | null | undefined,
 ): Effect.Effect<Protection> => {
   if (record.kind === "unreadable") {
@@ -119,15 +124,19 @@ export const loginRefusal = (
     : `This project is protected, and ${account.instanceId} is now signed in with another login than the one picked for it. Nothing was sent.`;
 };
 
-/** Why `projectId`'s text may not go to `instanceId`, or undefined. */
+/** Why what belongs to `where`, a project or a folder, may not go to `instanceId`, or undefined. */
 export const accountRefusal = Effect.fn("ProtectedAccount.accountRefusal")(function* (
   record: ProtectedRecord,
-  projectId: ProjectId,
+  where: ProjectId | { readonly folder: string },
   instanceId: ProviderInstanceId,
   snapshot: Effect.Effect<ServerProvider | undefined>,
 ) {
   if (record.kind === "none") return undefined;
-  const protection = yield* protectionFor(record, projectId);
+  if (record.kind === "free-time") return yield* record.desk.refusal;
+  const protection =
+    typeof where === "string" || record.kind === "unreadable"
+      ? yield* protectionFor(record, typeof where === "string" ? where : null)
+      : yield* record.protectionAt(where.folder);
   if (protection.kind === "refused") return protection.reason;
   if (protection.account.instanceId !== instanceId) {
     return otherAccount(instanceId, protection.account);
@@ -149,7 +158,7 @@ export const onlyPicked =
   ) =>
   <E, R>(allowed: Effect.Effect<boolean, E, R>): Effect.Effect<boolean, E, R> => {
     const record = recordIn(settings);
-    if (record.kind === "none") return allowed;
+    if (record.kind === "none" || record.kind === "free-time") return allowed;
     // The login is the session's question; here only the account counts.
     return protectionFor(record, input.projectId).pipe(
       Effect.flatMap((protection) =>
@@ -160,13 +169,13 @@ export const onlyPicked =
     );
   };
 
-/** A step over each cloud voice request: with a protected project recorded none is sent. */
+/** A step over each cloud voice request: in Work, with a protected project recorded none is sent. */
 export const noCloudVoice =
   (settings: RecordCarrier, request: HttpClientRequest.HttpClientRequest) =>
   <R>(
     send: Effect.Effect<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError, R>,
   ): Effect.Effect<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError, R> =>
-    recordIn(settings).kind === "none"
+    ["none", "free-time"].includes(recordIn(settings).kind)
       ? send
       : Effect.fail(
           new HttpClientError.HttpClientError({

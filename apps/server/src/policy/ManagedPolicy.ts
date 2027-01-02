@@ -26,6 +26,7 @@ import {
 } from "@t3tools/shared/managedPolicyFile";
 
 import { telemetryChannel } from "../config.ts";
+import { withProtectedRecord } from "../fork/protectedPolicy.ts"; // Fork
 import { type ProtectedRecord, protectedRecordOf } from "../fork/protectedRecord.ts"; // Fork
 import * as ManagedLimits from "./managedLimits.ts";
 import * as ManagedProviders from "./managedProviders.ts";
@@ -228,6 +229,8 @@ const make = Effect.gen(function* () {
       lockedSettings: policy.summary.lockedSettings,
     });
   }
+  const judged = yield* withProtectedRecord(policy, platform); // Fork
+  if (judged !== policy) return judged; // Fork
   return policy;
 });
 

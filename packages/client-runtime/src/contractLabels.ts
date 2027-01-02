@@ -21,6 +21,8 @@ import type { IdleCompactionMode } from "@t3tools/contracts/settings";
 import { mSource, msg, type Msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
+export { PI_FOLDER_CHOICES, PI_FOLDER_NOTICE } from "./forkPiFolderLabels.ts";
+
 // Contracts decides each stage's English label; this table only makes that text translatable.
 const WORKTREE_SETUP_STAGE_LABELS: Readonly<Record<string, string>> = {
   "Check project and base branch": msg("Check project and base branch"),

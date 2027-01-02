@@ -18,6 +18,8 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import * as ProcessRunner from "../processRunner.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { startRefusal } from "./protectedGate.ts";
 
 /** Longer than this and the machine is "not available" (the program is stopped). */
 export const FACTS_COMMAND_TIMEOUT = Duration.seconds(5);
@@ -155,11 +157,17 @@ export class FactsCommands extends Context.Service<
 /** Its span shows a boot built it (holdWork.boot.test.ts); without it every read says "no process runner". */
 export const make = Effect.gen(function* () {
   const runner = yield* ProcessRunner.ProcessRunner;
+  const settings = yield* ServerSettingsService;
   const cache = yield* Cache.make({
     capacity: 4,
     timeToLive: FACTS_COMMAND_CACHE_TTL,
     lookup: (factsCommand: string) =>
-      runFactsCommand(factsCommand).pipe(
+      startRefusal(settings, undefined).pipe(
+        Effect.flatMap((blocked) =>
+          blocked === undefined
+            ? runFactsCommand(factsCommand)
+            : Effect.succeed(notAvailable(blocked)),
+        ),
         Effect.provideService(ProcessRunner.ProcessRunner, runner),
       ),
   });

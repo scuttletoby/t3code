@@ -70,6 +70,7 @@ import {
 } from "@t3tools/shared/serverSettings";
 // Fork: upstream's patch keeping a project's MCP profile a client left out, and the save check.
 import { applyServerSettingsPatchKeepingForkProjectKeys as applyServerSettingsPatch } from "./fork/serverSettingsPatch.ts";
+import { makePiLimit, type PiPermissions } from "./fork/piLimitRecord.ts";
 import * as ForkSettingsWrite from "./fork/serverSettingsWriteCheck.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
@@ -417,6 +418,8 @@ export class ServerSettingsService extends Context.Service<
     readonly protectedProjects?: ProtectedRecord | undefined;
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
+    /** Fork: permission checks must distinguish a rejected file from a valid default. */
+    readonly permissionSettings?: Effect.Effect<PiPermissions>;
 
     readonly updateSettings: (
       patch: ServerSettingsPatch,
@@ -1073,6 +1076,7 @@ const make = Effect.gen(function* () {
       managedProviders.isDriverAllowed,
     );
   const prepareDefaults = yield* ForkSettingsWrite.prepareDefaults(settingsPath, managed);
+  const piLimit = yield* makePiLimit(yield* ServerConfig.ServerConfig, managed); // Fork
   const writeSemaphore = yield* Semaphore.make(1);
   const cacheKey = "settings" as const;
   const changesPubSub = yield* PubSub.unbounded<ServerSettings>();
@@ -1132,6 +1136,7 @@ const make = Effect.gen(function* () {
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
         Effect.provideService(Path.Path, pathService),
+        (write) => piLimit.save(sparseSettingsJson, write), // Fork: Pi folder limit record
       );
     },
     Effect.mapError(
@@ -1221,6 +1226,7 @@ const make = Effect.gen(function* () {
         });
       }
     }
+    settings = yield* piLimit.shown(settings, Option.isSome(parseFailure)); // Fork
     // Settings saved by a server that kept the mode in `compactIdleThreads` move
     // it to `idleCompaction`, so that switch goes to clients as a boolean. The
     // defaults gain the field too, which tells clients this server reads modes.
@@ -1879,6 +1885,7 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
+    permissionSettings: piLimit.read,
     updateSettings: (patch, guard) =>
       updateAndPersistSettings(
         patch,

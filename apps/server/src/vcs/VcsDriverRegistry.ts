@@ -9,6 +9,7 @@ import * as Path from "effect/Path";
 
 import type { VcsDriverKind, VcsError, VcsRepositoryIdentity } from "@t3tools/contracts";
 import { VcsUnsupportedOperationError } from "@t3tools/contracts";
+import { refusedRepository } from "../fork/protectedRepositories.ts"; // Fork
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
 import * as VcsDriver from "./VcsDriver.ts";
@@ -95,6 +96,7 @@ const make = Effect.gen(function* () {
           error.operation === GitVcsDriver.WORK_TREE_PROBE_OPERATION
             ? Effect.succeed(null)
             : Effect.fail(error),
+        VcsProcessSpawnError: refusedRepository, // Fork
       }),
     );
     if (!repository) {

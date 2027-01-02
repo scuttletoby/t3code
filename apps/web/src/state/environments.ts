@@ -122,6 +122,7 @@ export function useEnvironmentSaved(environmentId: EnvironmentId | null): boolea
 
 /** The environment's label, or null when this client has no such environment. Connection changes do not re-render. */
 export function useEnvironmentLabel(environmentId: EnvironmentId | null): string | null {
+  const environmentCatalog = { catalogValueAtom: environmentPresentations.namedCatalogAtom }; // Fork
   return useAtomValue(
     environmentId === null ? NO_ENVIRONMENT_CATALOG_ATOM : environmentCatalog.catalogValueAtom,
     (catalog) =>

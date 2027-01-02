@@ -10,6 +10,7 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
+import { createNamedCatalogAtom, shownName } from "../fork/protectedSides.ts"; // Fork
 import { AVAILABLE_CONNECTION_STATE, type SupervisorConnectionState } from "../connection/model.ts";
 import {
   connectionCatalogDisplayUrl,
@@ -116,6 +117,7 @@ export function createEnvironmentPresentationAtoms<E>(input: {
   ) => Atom.Atom<AsyncResult.AsyncResult<SupervisorConnectionState, E>>;
   readonly serverConfigValueAtom: (environmentId: EnvironmentId) => Atom.Atom<ServerConfig | null>;
 }) {
+  input = { ...input, catalogValueAtom: createNamedCatalogAtom(input) }; // Fork: "Free time" in the name
   const presentationAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
       const entry = get(input.catalogValueAtom).entries.get(environmentId);
@@ -241,6 +243,7 @@ export function createEnvironmentPresentationAtoms<E>(input: {
   }).pipe(Atom.withLabel("environment-presentations-with-providers"));
 
   return {
+    namedCatalogAtom: input.catalogValueAtom, // Fork
     presentationAtom,
     connectionAtom,
     connectionPhaseAtom,
@@ -324,6 +327,7 @@ export function createEnvironmentSummaryAtoms(input: {
       ([environmentId, entry]) => ({
         environmentId,
         label: entry.target.label,
+        ...shownName(get(input.presentationAtom(environmentId))), // Fork
       }),
     );
     const previous = Option.getOrNull(

@@ -1,0 +1,9 @@
+{
+  "why": "#3229: A machine's name says Work or Free time on every device (fork/protectedSides.ts).",
+  "added": [
+    "import { createNamedCatalogAtom, shownName } from \"../fork/protectedSides.ts\"; // Fork",
+    "input = { ...input, catalogValueAtom: createNamedCatalogAtom(input) }; // Fork: \"Free time\" in the name",
+    "namedCatalogAtom: input.catalogValueAtom, // Fork",
+    "...shownName(get(input.presentationAtom(environmentId))), // Fork"
+  ]
+}

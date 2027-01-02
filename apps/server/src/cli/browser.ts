@@ -32,6 +32,7 @@ import {
   type CliAuthLocationFlags,
   resolveCliAuthConfig,
 } from "./config.ts";
+import * as FreeTimePass from "../fork/freeTimePass.ts"; // Fork
 import { resolveRootCliCommand } from "./invocation.ts";
 import { serverClient } from "./runningServer.ts";
 import { ThreadServerNotRunningError } from "./thread.ts";
@@ -158,6 +159,7 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
       if ((yield* HostProcess.Platform) !== "linux") {
         return yield* Console.log("Nothing to set up: T3's browser runs as is on this system.");
       }
+      yield* FreeTimePass.refuseRootStep(FreeTimePass.BROWSER_SETUP); // Fork
       const fs = yield* FileSystem.FileSystem;
       const isRoot = (yield* HostProcess.UserId) === 0;
       const env = yield* HostProcess.Environment;

@@ -1,0 +1,7 @@
+{
+  "why": "#3229: Free time does not offer the command that makes it the operator of Tailscale.",
+  "added": [
+    "import { noRootStep, TAILSCALE_OPERATOR } from \"../fork/freeTimePass.ts\"; // Fork",
+    "noRootStep(\"TailscaleOperatorRequiredError\", TAILSCALE_OPERATOR), // Fork"
+  ]
+}
