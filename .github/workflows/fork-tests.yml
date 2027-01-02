@@ -3407,9 +3407,9 @@ jobs:
   # Red main (#862 S6): a push run of main whose post-merge check (`changes`' `verify` step, `main_verify`) left
   # fork-ci-result red. Which merge since L, the newest main commit that passed `Main verified`, made it red, and is it
   # a flake or a clash (.github/scripts/fork-main-red.py)? `find` reads the failing test files (the fork test records
-  # and the failed jobs' failure annotations) and the merges since L; `bisect` runs only those files: on L first (its
-  # run may not have run them: red there, it goes further back), on the merges in between when there are several, then
-  # once more on the first red one: red again is a clash, green a flake. No
+  # and the failed jobs' failure annotations and logs) and the merges since L; `bisect` runs only those files: on L
+  # first (its run may not have run them: red there, it goes further back), on the merges in between when there are
+  # several, then once more on the first red one: red again is a clash, green a flake. No
   # failing test file (a build or setup failure) or no L: no merge is named. The tests run the merged code, so this
   # job's token only reads and the bisect step gets none; main_red_issue files the issue. Not needed by
   # fork_ci_result (it comes after it, on main only; fork-contracts.test.py RESULT_OPTIONAL). Never on a release
@@ -3420,7 +3420,8 @@ jobs:
     if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (always() && needs.fork_ci_result.result == 'failure' && needs.changes.outputs.main_verify != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    # actions: read for the run and job lists and this run's records; checks: read for the failed jobs' annotations.
+    # actions: read for the run and job lists, the job logs and this run's records; checks: read for the failed jobs'
+    # annotations.
     permissions:
       actions: read
       checks: read
