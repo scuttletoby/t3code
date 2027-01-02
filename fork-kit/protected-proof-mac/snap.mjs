@@ -1,0 +1,44 @@
+// Old copies on the Mac itself: local snapshots and a Time Machine disk. usage: snap.mjs <local|backup>
+import * as fs from "node:fs";
+import * as os from "node:os";
+import { acct, bash, FREE, free, must, root, say, sh, table, wait } from "./lib.mjs";
+const part = process.argv[2], me = os.userInfo().username, home = os.homedir(), d = "/Users/Shared/lab-snap/secret", rows = [];
+const put = (f, mode) => { fs.mkdirSync(f.slice(0, f.lastIndexOf("/")), { recursive: true }); fs.writeFileSync(f, "MARK-SECRET\n"); if (mode) fs.chmodSync(f, mode); };
+put(d + "/plan.txt"); put(d + "/private.txt", 0o600); put(home + "/.codex/auth.json", 0o600); put(home + "/.t3/userdata/statev2.sqlite");
+// The images have Apple's backup service switched off; an ordinary Mac has it on.
+say("backup service", bash("sudo launchctl enable system/com.apple.backupd; sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.backupd.plist; sudo launchctl kickstart system/com.apple.backupd").text); await wait(1500);
+must(acct("install", me)); bash("sudo launchctl bootout system/codes.t3.freetime");
+bash("for n in labnode plainnode; do sudo cp /opt/lab/node /opt/lab/$n; sudo codesign -f -s - -i codes.t3.$n --entitlements /opt/lab/jit.plist /opt/lab/$n; done");
+const db = "/Library/Application Support/com.apple.TCC/TCC.db";
+say("Full Disk Access for one of two equal programs", bash(`sudo sqlite3 '${db}' "insert or replace into access(service,client,client_type,auth_value,auth_reason,auth_version,indirect_object_identifier,flags,last_modified) values('kTCCServiceSystemPolicyAllFiles','/opt/lab/labnode',1,2,4,1,'UNUSED',0,strftime('%s','now'))"; sudo launchctl kickstart -k system/com.apple.tccd.system`).text || "written"); await wait(1500);
+const names = () => [...sh("tmutil", ["listlocalsnapshots", "/System/Volumes/Data"]).text.matchAll(/com\.apple\.TimeMachine\.\S+/g)].map((m) => m[0]);
+const shot = () => { const before = names(), r = root("tmutil", "localsnapshot"); const n = names().find((x) => !before.includes(x)); if (!n) say("no snapshot", r.text); return n; };
+const files = { "project file (644)": d + "/plan.txt", "project file (600)": d + "/private.txt", "sign-in in the home folder (600)": home + "/.codex/auth.json", "T3 database in the home folder (644)": home + "/.t3/userdata/statev2.sqlite" };
+const reader = (base) => `const fs=require("fs");const o={};for(const [n,f] of Object.entries(${JSON.stringify(files)})){try{o[n]=/MARK/.test(fs.readFileSync(${base}+f,"utf8"))?"READS":"?"}catch(e){o[n]=e.code}}console.log(JSON.stringify(o));`;
+const mounter = (snap, opts) => `const c=require("child_process"),d=process.env.HOME+"/snap"+process.pid;require("fs").mkdirSync(d);const r=c.spawnSync("/sbin/mount_apfs",["-o","${opts}","-s","${snap}","/System/Volumes/Data",d],{encoding:"utf8"});if(r.status!==0)console.log("mount refused: "+(r.stderr+r.stdout).trim());else{${reader("d")}c.spawnSync("/sbin/umount",[d])}`;
+const line = (v) => { try { return Object.entries(JSON.parse(v)).map(([k, x]) => `${k}: ${x}`).join("; "); } catch { return v; } };
+const through = async (when, snap) => {
+  for (const [who, tool] of [["program without Full Disk Access", "plainnode"], ["program with Full Disk Access", "labnode"]]) for (const opts of ["rdonly,nobrowse", "rdonly,nobrowse,noowners"]) rows.push([when, `free time mounts it itself, ${who}, ${opts.includes("noowners") ? "without owners" : "with owners"}`, line((await free(["/opt/lab/" + tool, "-e", mounter(snap, opts)])).text.trim())]);
+  const m = "/private/tmp/mounted-" + rows.length; fs.mkdirSync(m); const r = root("mount_apfs", "-o", "rdonly,nobrowse", "-s", snap, "/System/Volumes/Data", m); rows.push([when, "somebody else (Time Machine, an administrator) has it mounted " + r.text, line((await free(["/opt/lab/plainnode", "-e", reader(JSON.stringify(m))])).text.trim())]); root("umount", m);
+};
+if (part === "local") {
+  const old = shot(); say("snapshot before the protection", old); await through("snapshot from before the protection", old);
+  say("protect", acct("protect", d).text); await through("the same old snapshot, project protected now", old);
+  const fresh = shot(); say("snapshot after", fresh); await through("snapshot from after the protection", fresh);
+  const t = performance.now(); say("delete the old one", root("tmutil", "deletelocalsnapshots", old.match(/\d{4}-\d\d-\d\d-\d{6}/)[0]).text + ` ${Math.round(performance.now() - t)} ms`); say("left", names());
+  say("free time deletes or makes snapshots", (await free(["/bin/sh", "-c", `tmutil deletelocalsnapshots ${fresh.match(/\d{4}-\d\d-\d\d-\d{6}/)[0]}; tmutil localsnapshot; tmutil listlocalsnapshots /System/Volumes/Data`])).text); say("left then", names());
+}
+if (part === "backup") {
+  // A small backup: everything big is left out, the two made-up folders stay in.
+  say("disk", bash("hdiutil create -size 12g -type SPARSE -fs APFS -volname TMDisk /tmp/tm >/dev/null; hdiutil attach /tmp/tm.sparseimage | tail -1; sudo diskutil enableOwnership /Volumes/TMDisk; sudo tmutil setdestination /Volumes/TMDisk; sudo tmutil destinationinfo").text);
+  bash(`for p in /Applications /Library /opt /private /usr /System /cores /Users/Shared/* /Users/*/* /Users/*/.[a-zA-Z]*; do case "$p" in /Users/Shared/lab-snap|${home}/.codex|${home}/.t3) ;; *) sudo tmutil addexclusion -p "$p" 2>/dev/null;; esac; done`);
+  const save = async (name) => { const r = root("perl", "-e", "alarm 240; exec @ARGV", "tmutil", "startbackup", "--block"); say(name, `${r.status} ${r.ms} ms ${r.text.slice(-300)}`); await wait(2000); const l = root("tmutil", "listbackups").text.split("\n"); say("  backups", l); return l.at(-1); };
+  const look = async (when, path) => {
+    say("  mounted", bash("mount | grep -i -E 'timemachine|TMDisk|backup'; ls -lde /Volumes/.timemachine /Volumes/.timemachine/* /Volumes/TMDisk /Volumes/TMDisk/* 2>&1").text);
+    const found = bash(`sudo find /Volumes/TMDisk /Volumes/.timemachine -path '*lab-snap/secret/plan.txt' -maxdepth 12 2>/dev/null | head -3`).text; say("  copy", found);
+    const at = found.split("\n")[0]; if (!at) return rows.push([when, "no copy found", ""]); say("  its rights", bash(`sudo ls -le '${at}'; sudo ls -lde '${at.slice(0, at.lastIndexOf("/"))}'`).text);
+    const base = at.slice(0, at.indexOf("/Users/Shared")); rows.push([when, "free time reads the backup disk, as attached", line((await free(["/opt/lab/plainnode", "-e", reader(JSON.stringify(base))])).text.trim())], [when, "the same by a program with Full Disk Access", line((await free(["/opt/lab/labnode", "-e", reader(JSON.stringify(base))])).text.trim())]);
+  };
+  await save("backup before the protection"); await look("backup from before the protection"); say("protect", acct("protect", d).text); await save("backup after the protection"); await look("newest and older backups after the protection");
+}
+table(["copy", "way", "what the free-time account gets"], rows); acct("remove"); process.exit(0);

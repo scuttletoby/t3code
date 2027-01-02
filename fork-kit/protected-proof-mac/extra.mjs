@@ -30,6 +30,13 @@ fs.writeFileSync("/tmp/pf.conf", `pass out quick on lo0 proto tcp from any to an
 say("filter", bash("sudo pfctl -a com.apple/t3 -f /tmp/pf.conf 2>&1 | grep -v ALTQ; sudo pfctl -E 2>&1 | tail -1; sudo pfctl -a com.apple/t3 -sr 2>/dev/null").text); await look2("tagged filter");
 fs.writeFileSync("/tmp/pf.conf", `block return out quick on lo0 proto tcp from any to any port 18777 user ${FREE}\n`);
 say("filter by port", bash("sudo pfctl -a com.apple/t3 -f /tmp/pf.conf 2>&1 | grep -v ALTQ; sudo pfctl -a com.apple/t3 -sr 2>/dev/null").text); await look2("filter for the person's port");
+for (const [n, text] of Object.entries({
+  "tag without state": `pass out on lo0 proto tcp from any to any user ${FREE} no state tag T3FREE\nblock in quick on lo0 proto tcp tagged T3FREE user != ${FREE}\n`,
+  "tag, all of it refused (does a tag travel at all?)": `pass out on lo0 proto tcp from any to any user ${FREE} no state tag T3FREE\nblock in quick on lo0 proto tcp tagged T3FREE\n`,
+  "everything local refused except a range of its own": `pass out quick on lo0 proto tcp from any to any port 18778:18799 user ${FREE}\nblock return out quick on lo0 proto tcp from any to any user ${FREE}\n` })) {
+  fs.writeFileSync("/tmp/pf.conf", text); bash("sudo pfctl -a com.apple/t3 -f /tmp/pf.conf");
+  rows.push([n + ": the person's page", await curl("free", 18777)], [n + ": its own page", await curl("free", 18778)], [n + ": the person asks the free-time page", await curl("person", 18778)]);
+}
 bash("sudo pfctl -a com.apple/t3 -F all"); theirs.end();
 // Two ways to names that need time: Spotlight, and the search of the disk's catalogue.
 const d = "/Users/Shared/lab-find/secret", f = `findme${process.pid}plan.txt`; fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(`${d}/${f}`, "MARKWORD" + process.pid + "\n");
