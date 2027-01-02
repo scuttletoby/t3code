@@ -13,6 +13,7 @@ import {
   AlertDialogTitle,
 } from "../../ui/alert-dialog";
 import { Button } from "../../ui/button";
+import { useProtectedReading } from "./useProtectedReading";
 
 const ANSWERS = ["no", "own-network", "allow"] as const;
 
@@ -27,6 +28,7 @@ export function ProtectedDevices({
   readonly onAnswer: (deviceId: string, answer: ProtectedDeviceAnswer) => void;
 }) {
   const m = useMessages();
+  const read = useProtectedReading(0);
   const [asked, setAsked] = useState<ProtectedDevice | undefined>(undefined);
   return (
     <>
@@ -40,7 +42,7 @@ export function ProtectedDevices({
                 <p className="wrap-anywhere text-sm text-foreground">{device.name}</p>
                 {refused ? (
                   <p className="text-xs text-muted-foreground">
-                    {protectedReasonCopy(sendReason({ key: "device-with-agents" }), m, String)}
+                    {protectedReasonCopy(sendReason({ key: "device-with-agents" }), m, read)}
                   </p>
                 ) : device.kind === "browser" ? (
                   <p className="text-xs text-muted-foreground">

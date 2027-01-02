@@ -29,7 +29,11 @@ import {
   refusedWords,
   sendReason,
 } from "./forkProtected.ts";
-import { protectedReasonCopy, protectedWordCopy } from "./forkProtectedCopy.ts";
+import {
+  type ProtectedReading,
+  protectedReasonCopy,
+  protectedWordCopy,
+} from "./forkProtectedCopy.ts";
 import "./testing/i18n.ts";
 
 const ARRIVED = 1_800_000_000_000;
@@ -42,6 +46,11 @@ const seen = (more: Partial<ProtectedMachineSeen>): ProtectedMachineSeen => ({
   reportArrivedAt: ARRIVED,
   ...more,
 });
+
+const asWritten: ProtectedReading = {
+  time: (at) => at,
+  either: (names) => names.join(" or "),
+};
 
 describe("a machine's line", () => {
   it("is protected after a good test that still counts, and names its time", () => {
@@ -187,7 +196,7 @@ describe("the sentences for other languages", () => {
   it("are word for word the server's English", () => {
     for (const [key, { text }] of Object.entries(PROTECTED_REASONS)) {
       expect(
-        protectedReasonCopy({ key, blanks: blanksOf(text), text: "" }, mSource, (at) => at),
+        protectedReasonCopy({ key, blanks: blanksOf(text), text: "" }, mSource, asWritten),
       ).toBe(filled(text));
     }
     const word = protectedWordCopy as (word: string, m: typeof mSource, blanks: object) => string;
@@ -220,8 +229,8 @@ describe("the sentences for other languages", () => {
 
   it("fall back to the machine's own sentence for a reason this app does not know", () => {
     const text = "A newer machine says why.";
-    expect(protectedReasonCopy({ key: "from-the-future", text }, mSource, String)).toBe(text);
-    expect(protectedReasonCopy({ key: "file-open", text }, mSource, String)).toBe(text);
+    expect(protectedReasonCopy({ key: "from-the-future", text }, mSource, asWritten)).toBe(text);
+    expect(protectedReasonCopy({ key: "file-open", text }, mSource, asWritten)).toBe(text);
   });
 
   it("name no time where a machine has none", () => {

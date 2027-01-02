@@ -5,7 +5,7 @@ import { useMessages } from "gt-react";
 import { CircleHelpIcon, ShieldCheckIcon, TriangleAlertIcon } from "lucide-react";
 
 import { Spinner } from "../../ui/spinner";
-import { useProtectedTime } from "./useProtectedTime";
+import { useProtectedReading } from "./useProtectedReading";
 
 /** Only a line that is protected right now has the shield. */
 export function ProtectedLineIcon({ line }: { readonly line: ProtectedLine }) {
@@ -13,7 +13,7 @@ export function ProtectedLineIcon({ line }: { readonly line: ProtectedLine }) {
     case "protected":
       return <ShieldCheckIcon aria-hidden className="size-4 text-success" />;
     case "testing":
-      return <Spinner size="sm" />;
+      return <Spinner size="md" />;
     case "not-known":
       return <CircleHelpIcon aria-hidden className="size-4 text-muted-foreground" />;
     case "not-set-up":
@@ -35,13 +35,13 @@ export function RefusedText({
   readonly now: number;
 }) {
   const m = useMessages();
-  const time = useProtectedTime(now);
+  const read = useProtectedReading(now);
   const { before, after } = refusedWords({ agents, staysClosed });
   return (
     <>
       <span className="font-medium text-foreground">{protectedWordCopy(before, m)}</span>{" "}
       {[
-        protectedReasonCopy(reason, m, time),
+        protectedReasonCopy(reason, m, read),
         ...after.map((word) => protectedWordCopy(word, m)),
       ].join(" ")}
     </>
@@ -61,13 +61,13 @@ export function ProtectedLineText({
   readonly now: number;
 }) {
   const m = useMessages();
-  const time = useProtectedTime(now);
+  const read = useProtectedReading(now);
   switch (line.state) {
     case "protected":
       return (
         <>
           <span className="font-medium text-foreground">
-            {protectedWordCopy("protected", m, { time: time(line.testedAt) })}
+            {protectedWordCopy("protected", m, { time: read.time(line.testedAt) })}
           </span>
           {line.notes.map((note) => (
             <span key={note} className="block">
@@ -84,7 +84,7 @@ export function ProtectedLineText({
         : protectedReasonCopy(
             { key: "no-answer", blanks: { machine, time: line.since }, text: "" },
             m,
-            time,
+            read,
           );
     case "not-set-up":
       return (
@@ -97,7 +97,7 @@ export function ProtectedLineText({
             : protectedReasonCopy(
                 { key: "not-set-up-here", blanks: { machine: protectedOn }, text: "" },
                 m,
-                time,
+                read,
               )}{" "}
           {protectedWordCopy("agents-start", m)}
         </>

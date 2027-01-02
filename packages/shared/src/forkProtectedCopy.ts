@@ -191,14 +191,20 @@ const BLANK = /\[(\w+)\]/g;
 const fill = (text: string, blanks: Readonly<Record<string, string>>): string =>
   text.replace(BLANK, (blank, name: string) => blanks[name] ?? blank);
 
+/** How this person reads a moment, and a choice of names the machine joined with "or". */
+export interface ProtectedReading {
+  readonly time: (at: string) => string;
+  readonly either: (names: ReadonlyArray<string>) => string;
+}
+
 /**
  * A reason in the person's language. A key this app does not know, or one that came without all its
- * blanks, is shown as the machine wrote it. `time` puts a moment the way this person reads it.
+ * blanks, is shown as the machine wrote it.
  */
 export const protectedReasonCopy = (
   reason: ProtectedReasonSent,
   resolve: M,
-  time: (at: string) => string,
+  read: ProtectedReading,
 ): string => {
   const { key } = reason;
   if (!isKnown(key)) return reason.text;
@@ -207,7 +213,10 @@ export const protectedReasonCopy = (
     const value = reason.blanks?.[name];
     if (value === undefined) return reason.text;
     const known = Object.hasOwn(BLANKS, value) ? BLANKS[value] : undefined;
-    blanks[name] = name === "time" ? time(value) : known === undefined ? value : resolve(known);
+    if (name === "time") blanks[name] = read.time(value);
+    else if (name === "providers" || name === "formats")
+      blanks[name] = read.either(value.split(" or "));
+    else blanks[name] = known === undefined ? value : resolve(known);
   }
   return fill(resolve(REASONS[key]), blanks);
 };

@@ -28,6 +28,7 @@ import { OutcomeText } from "./OutcomeText";
 import { ProtectedDevices } from "./ProtectedDevices";
 import { ProtectedLineIcon, ProtectedLineText } from "./ProtectedLineText";
 import type { ProtectedAct } from "./ProtectedMachines";
+import { useProtectedReading } from "./useProtectedReading";
 
 const PLACES: ReadonlyArray<ProtectedPlace> = ["free-time", "no-agents"];
 
@@ -81,11 +82,14 @@ export function ProtectProjectDialog({
       <WizardPopup showCloseButton={step !== "running"}>
         <WizardHeader
           title={
-            step === "questions" && plan.setup === "screen"
-              ? gt`Protect ${{ title }} (1 of 2)`
-              : step === "devices"
-                ? gt`Protect ${{ title }} (2 of 2)`
-                : gt`Protect ${{ title }}`
+            // The close button is beside it.
+            <span className="wrap-anywhere block pr-6">
+              {step === "questions" && plan.setup === "screen"
+                ? gt`Protect ${{ title }} (1 of 2)`
+                : step === "devices"
+                  ? gt`Protect ${{ title }} (2 of 2)`
+                  : gt`Protect ${{ title }}`}
+            </span>
           }
           description={gt`On ${{ machine: plan.machine }}`}
         />
@@ -221,6 +225,7 @@ function Questions({
   readonly onChange: (change: (all: ProtectedChoices) => ProtectedChoices) => void;
 }) {
   const m = useMessages();
+  const read = useProtectedReading(0);
   const providers = provenProviders(plan);
   return (
     <>
@@ -252,7 +257,7 @@ function Questions({
                             blanks: { provider: account.provider, providers },
                           }),
                           m,
-                          String,
+                          read,
                         )}
                   </span>
                 )}
@@ -266,8 +271,8 @@ function Questions({
           <p className="text-xs text-muted-foreground">{protectedWordCopy("ask-places", m)}</p>
           <ul className="space-y-2">
             {plan.otherProjects.map((project) => (
-              <li key={project.id} className="flex items-center justify-between gap-3">
-                <span className="wrap-anywhere min-w-0 text-sm text-foreground">
+              <li key={project.id} className="flex items-center gap-3">
+                <span className="wrap-anywhere min-w-0 flex-1 text-sm text-foreground">
                   {project.title}
                 </span>
                 <Select
@@ -281,7 +286,7 @@ function Questions({
                       }));
                   }}
                 >
-                  <SelectTrigger size="sm" aria-label={project.title}>
+                  <SelectTrigger size="sm" className="w-40 shrink-0" aria-label={project.title}>
                     <SelectValue>
                       {protectedWordCopy(`button-${placeOf(choices, project.id)}`, m)}
                     </SelectValue>

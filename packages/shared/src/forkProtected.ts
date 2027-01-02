@@ -198,7 +198,7 @@ export type ProtectedMissing = "account" | "links" | "old-copies";
 /** The providers of this machine that were tested, for a sentence. Empty: none. */
 export const provenProviders = (plan: ProtectedPlan): string =>
   [...new Set(plan.accounts.filter(({ proven }) => proven).map(({ provider }) => provider))].join(
-    ", ",
+    " or ",
   );
 
 /** What still needs an answer before setup may start. */
