@@ -83,6 +83,21 @@ export const ProtectedProjectsRecord = Schema.Struct({
 export type ProtectedProjectsRecord = typeof ProtectedProjectsRecord.Type;
 
 /**
+ * The key where everybody may read the policy file (Linux): it says that there is a record, and
+ * names no folder. The record itself is the system's own second file, for administrators to change.
+ */
+export const ProtectedProjectsNotice = Schema.Struct({
+  version: Schema.Literal(1),
+  recordedElsewhere: Schema.Literal(true),
+});
+export type ProtectedProjectsNotice = typeof ProtectedProjectsNotice.Type;
+
+export const ProtectedProjectsKey = Schema.Union([
+  ProtectedProjectsRecord,
+  ProtectedProjectsNotice,
+]);
+
+/**
  * Why a machine or a project is not protected, as English text with its blanks. The screens take the
  * key and the blanks for other languages; the server shows the text. `repair` names the button.
  */
@@ -92,6 +107,19 @@ export const PROTECTED_REASONS = {
     text: "This computer now runs {system}. T3 has only been tested up to {tested}.",
   },
   "kind-not-built": { text: "T3 cannot protect projects on {kind} yet." },
+  // Kinds that stay refused, each with its own sentence.
+  "wsl-refused": {
+    text: "T3 cannot protect projects inside WSL. Every account there can use Windows' own screen.",
+  },
+  "systemd-missing": {
+    text: "T3 needs systemd {version} or newer to close Free time off, and this Linux does not have it.",
+  },
+  "processor-refused": { text: "T3 cannot run Free time on {computer}." },
+  "system-too-old": { text: "T3 can protect projects only from {system} on." },
+  "wall-missing": {
+    text: "Only its account keeps Free time out here. On {system} T3 also needs its locked service.",
+    repair: "repair",
+  },
   "drive-cannot-hold": {
     text: "The drive {drive} ({format}) cannot keep other accounts out. Move the project to a drive with {formats}.",
   },

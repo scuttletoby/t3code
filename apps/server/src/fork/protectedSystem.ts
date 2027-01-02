@@ -16,15 +16,20 @@ import type {
   ProtectedReason,
 } from "@t3tools/contracts";
 import { managedPolicyPath } from "@t3tools/shared/managedPolicyFile";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+
+export type ProtectedWall = "account" | "account and unit";
 
 /** What only the system part can measure, as it was at this check. */
 export interface ProtectedCheckPassed {
   readonly closed: true;
   /** Somebody is signed in at a window of this computer. */
   readonly window: boolean;
+  /** What keeps Free time out: its account alone, or also the locked system unit it runs in. */
+  readonly wall: ProtectedWall;
   /** The file system of each protected folder's drive, by the folder's path in the record. */
   readonly drives: ReadonlyMap<string, string>;
 }
@@ -32,16 +37,25 @@ export type ProtectedCheck =
   | ProtectedCheckPassed
   | { readonly closed: false; readonly reason: ProtectedReason };
 
+export interface HostVersion {
+  readonly system: string;
+  readonly version: string;
+  /** As Node names it: `x64`, `arm64`. */
+  readonly processor: string;
+}
+
 export interface ProtectedSystem {
   readonly kind: ProtectedHostKind;
-  /** The only place a record counts: administrators write it, everybody reads it. */
+  /** The only policy file a record counts in: administrators write it. */
   readonly recordPath: string;
+  /** Where that file may be read by everybody: the record is here, and the policy names no folder. */
+  readonly recordFile: string | undefined;
+  /** Why this system can never be protected, whatever gets built. */
+  readonly refusal: Effect.Effect<ProtectedReason | undefined>;
   /** The run that proved `account` and `folderNumber` on this system. Without one they are not used. */
   readonly identityProvenBy: string | undefined;
-  /** The system's own name and version, as the proven list holds them. */
-  readonly version: Effect.Effect<
-    { readonly system: string; readonly version: string } | undefined
-  >;
+  /** The system's own name and version, and its processor, as the proven list holds them. */
+  readonly version: Effect.Effect<HostVersion | undefined>;
   /** The number of the account T3 runs in, and whether it can change the record itself. */
   readonly account: Effect.Effect<
     { readonly number: string; readonly allPowerful: boolean } | undefined
@@ -63,6 +77,12 @@ export const KIND_NAMES: Readonly<Record<ProtectedHostKind, string>> = {
 /** Folder and account numbers, read by this file on Windows, Windows Server and Ubuntu. */
 const IDENTITY_RUN = "https://github.com/scuttletoby/t3code/actions/runs/53242116446";
 
+const IDENTITY_MAC_RUN = "https://github.com/scuttletoby/t3code/actions/runs/53244606160";
+
+export const LINUX_RECORD_FILE = "/etc/t3code/protected/record.json";
+const OLDEST_MACOS = 15;
+const OLDEST_SYSTEMD = 247;
+
 type Spawner = ChildProcessSpawner.ChildProcessSpawner["Service"];
 
 /** A system program's output, by its full path: an earlier PATH entry must not answer. */
@@ -83,14 +103,16 @@ const posixAccount = attempt(() => {
   return id === undefined ? undefined : { number: String(id), allPowerful: id === 0 };
 });
 
-const windows = (spawner: Spawner): ProtectedSystem => {
+const windows = (spawner: Spawner, processor: string): ProtectedSystem => {
   // "Windows Server 2025 Datacenter", "Windows 11 Pro".
   const system = NodeOS.version();
   return {
     kind: /\bserver\b/i.test(system) ? "windows-server" : "windows-pc",
     recordPath: managedPolicyPath("win32"),
+    recordFile: undefined,
+    refusal: Effect.undefined,
     identityProvenBy: IDENTITY_RUN,
-    version: Effect.succeed({ system, version: NodeOS.release() }),
+    version: Effect.succeed({ system, version: NodeOS.release(), processor }),
     account: ask(spawner, "C:\\Windows\\System32\\whoami.exe", ["/user", "/fo", "csv", "/nh"]).pipe(
       Effect.map((answer) => {
         const sid = /"(S-1-[\d-]+)"\s*$/.exec(answer)?.[1];
@@ -116,15 +138,31 @@ const windows = (spawner: Spawner): ProtectedSystem => {
   };
 };
 
-const mac = (spawner: Spawner): ProtectedSystem => ({
+/** Free time's T3 is not built for Intel Macs, and macOS before 15 was never attacked. */
+export const macRefusal = (version: HostVersion | undefined): ProtectedReason | undefined => {
+  if (version === undefined) return undefined;
+  if (version.processor !== "arm64") {
+    return { key: "processor-refused", blanks: { computer: "a Mac with an Intel chip" } };
+  }
+  return Number.parseInt(version.version, 10) >= OLDEST_MACOS
+    ? undefined
+    : { key: "system-too-old", blanks: { system: `macOS ${OLDEST_MACOS}` } };
+};
+
+const macVersion = (spawner: Spawner, processor: string) =>
+  ask(spawner, "/usr/bin/sw_vers", ["-productVersion"]).pipe(
+    Effect.map((version) =>
+      version.trim() === "" ? undefined : { system: "macOS", version: version.trim(), processor },
+    ),
+  );
+
+const mac = (spawner: Spawner, processor: string): ProtectedSystem => ({
   kind: "mac",
   recordPath: managedPolicyPath("darwin"),
-  identityProvenBy: undefined,
-  version: ask(spawner, "/usr/bin/sw_vers", ["-productVersion"]).pipe(
-    Effect.map((version) =>
-      version.trim() === "" ? undefined : { system: "macOS", version: version.trim() },
-    ),
-  ),
+  recordFile: undefined,
+  refusal: Effect.map(macVersion(spawner, processor), macRefusal),
+  identityProvenBy: IDENTITY_MAC_RUN,
+  version: macVersion(spawner, processor),
   account: posixAccount,
   // A drive's device number changes when it is mounted again; its own id does not.
   folderNumber: Effect.fnUntraced(function* (path) {
@@ -149,9 +187,29 @@ const deviceName = (dev: bigint) => {
 /** Where one number means one folder. On btrfs each subvolume starts again at the same number. */
 const LINUX_ONE_NUMBER = new Set(["ext2", "ext3", "ext4", "xfs"]);
 
-const linux = (kind: "linux" | "wsl"): ProtectedSystem => ({
+/** WSL's accounts share Windows' screen. Elsewhere only a system unit of newer systemd holds. */
+export const linuxRefusal = (host: {
+  readonly kind: "linux" | "wsl";
+  readonly processor: string;
+  /** The first line of `systemctl --version`, empty without systemd. */
+  readonly systemd: string;
+}): ProtectedReason | undefined => {
+  if (host.kind === "wsl") return { key: "wsl-refused" };
+  if (host.processor !== "x64") {
+    return { key: "processor-refused", blanks: { computer: `Linux on ${host.processor}` } };
+  }
+  return Number(/^systemd (\d+)/.exec(host.systemd)?.[1] ?? 0) >= OLDEST_SYSTEMD
+    ? undefined
+    : { key: "systemd-missing", blanks: { version: String(OLDEST_SYSTEMD) } };
+};
+
+const linux = (spawner: Spawner, processor: string, kind: "linux" | "wsl"): ProtectedSystem => ({
   kind,
   recordPath: managedPolicyPath("linux"),
+  recordFile: LINUX_RECORD_FILE,
+  refusal: ask(spawner, "/usr/bin/systemctl", ["--version"]).pipe(
+    Effect.map((systemd) => linuxRefusal({ kind, processor, systemd })),
+  ),
   identityProvenBy: kind === "linux" ? IDENTITY_RUN : undefined,
   version: textOf("/etc/os-release").pipe(
     Effect.map((text) => {
@@ -159,7 +217,7 @@ const linux = (kind: "linux" | "wsl"): ProtectedSystem => ({
         new RegExp(`^${name}="?([^"\\n]*)"?$`, "m").exec(text ?? "")?.[1];
       const system = field("NAME");
       const version = field("VERSION_ID");
-      return system && version ? { system, version } : undefined;
+      return system && version ? { system, version, processor } : undefined;
     }),
   ),
   account: posixAccount,
@@ -196,13 +254,14 @@ export const hostSystem = Effect.fn("ProtectedSystem.hostSystem")(function* (
   platform: NodeJS.Platform,
 ): Effect.fn.Return<ProtectedSystem | undefined, never, ChildProcessSpawner.ChildProcessSpawner> {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const processor = yield* HostProcess.Architecture;
   switch (platform) {
     case "win32":
-      return windows(spawner);
+      return windows(spawner, processor);
     case "darwin":
-      return mac(spawner);
+      return mac(spawner, processor);
     case "linux":
-      return linux((yield* isWsl) ? "wsl" : "linux");
+      return linux(spawner, processor, (yield* isWsl) ? "wsl" : "linux");
     default:
       return undefined;
   }

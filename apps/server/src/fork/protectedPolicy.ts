@@ -11,7 +11,7 @@ import {
   type ManagedPolicyDocument,
   type ProjectId,
   type ProtectedProjectEntry,
-  type ProtectedProjectsRecord,
+  ProtectedProjectsRecord,
   type ProtectedReason,
 } from "@t3tools/contracts";
 import { managedPolicyPath } from "@t3tools/shared/managedPolicyFile";
@@ -19,6 +19,7 @@ import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 
 import { windowsMountFor } from "../workspace/windowsDriveMount.ts";
 import { PROVEN_HOSTS, provenHost, type ProvenHost, unprovenUse } from "./protectedProven.ts";
@@ -49,6 +50,10 @@ const unreadable = (because: ProtectedReason): ProtectedRecord => ({
   because,
 });
 
+const decodeRecord = Schema.decodeEffect(Schema.fromJsonString(ProtectedProjectsRecord), {
+  onExcessProperty: "error",
+});
+
 const samePath = (a: string, b: string) =>
   normalizeProjectPathForComparison(a) === normalizeProjectPathForComparison(b);
 
@@ -60,7 +65,23 @@ const namesOneFolderTwice = (record: ProtectedProjectsRecord) => {
   return new Set(numbers).size < folders.length || new Set(paths).size < folders.length;
 };
 
+/** The record, from the policy itself or from the system's own file. Undefined: it cannot be read. */
+const recordIn = Effect.fnUntraced(function* (
+  key: NonNullable<ManagedPolicyDocument["protectedProjects"]>,
+  file: string | undefined,
+): Effect.fn.Return<ProtectedProjectsRecord | undefined, never, FileSystem.FileSystem> {
+  // Folders named in a file everybody reads, or a record said to be where this system has none.
+  if ("recordedElsewhere" in key !== (file !== undefined)) return undefined;
+  if (!("recordedElsewhere" in key)) return key;
+  const fs = yield* FileSystem.FileSystem;
+  return yield* fs.readFileString(file!).pipe(
+    Effect.flatMap(decodeRecord),
+    Effect.orElseSucceed(() => undefined),
+  );
+});
+
 interface Usable {
+  readonly record: ProtectedProjectsRecord;
   readonly system: ProtectedSystem;
   readonly entries: ReadonlyArray<ProvenHost>;
   readonly check: NonNullable<ProtectedSystem["check"]>;
@@ -69,13 +90,13 @@ interface Usable {
 /** What is wrong with the record or the machine for every project alike, asked once at the start. */
 const judgeMachine = Effect.fnUntraced(function* (input: {
   readonly document: ManagedPolicyDocument;
-  readonly record: ProtectedProjectsRecord;
+  readonly key: NonNullable<ManagedPolicyDocument["protectedProjects"]>;
   readonly source: string;
   readonly system: ProtectedSystem | undefined;
   readonly platform: NodeJS.Platform;
   readonly proven: ReadonlyArray<ProvenHost>;
-}): Effect.fn.Return<Usable | { readonly wrong: ProtectedReason }> {
-  const { document, record, system } = input;
+}): Effect.fn.Return<Usable | { readonly wrong: ProtectedReason }, never, FileSystem.FileSystem> {
+  const { document, system } = input;
   const wrong = (reason: ProtectedReason) => ({ wrong: reason });
   if (
     document.organization !== PROTECTED_RECORD_ORGANIZATION ||
@@ -87,7 +108,10 @@ const judgeMachine = Effect.fnUntraced(function* (input: {
   if (system === undefined) {
     return wrong({ key: "kind-not-built", blanks: { kind: input.platform } });
   }
-  if (input.source !== system.recordPath || namesOneFolderTwice(record)) {
+  const refusal = yield* system.refusal;
+  if (refusal !== undefined) return wrong(refusal);
+  const record = yield* recordIn(input.key, system.recordFile);
+  if (input.source !== system.recordPath || record === undefined || namesOneFolderTwice(record)) {
     return wrong({ key: "record-unreadable" });
   }
   if (record.host !== system.kind) return wrong({ key: "record-other-machine" });
@@ -104,14 +128,16 @@ const judgeMachine = Effect.fnUntraced(function* (input: {
   const account = yield* system.account;
   if (account?.allPowerful === true) return wrong({ key: "built-in-administrator" });
   return account?.number === record.accounts.person
-    ? { system, entries, check }
+    ? { record, system, entries, check }
     : wrong({ key: "other-account" });
 });
 
-const recorded = Effect.fnUntraced(function* (
-  record: ProtectedProjectsRecord,
-  { system, entries, check }: Usable,
-): Effect.fn.Return<ProtectedRecord, never, FileSystem.FileSystem> {
+const recorded = Effect.fnUntraced(function* ({
+  record,
+  system,
+  entries,
+  check,
+}: Usable): Effect.fn.Return<ProtectedRecord, never, FileSystem.FileSystem> {
   const fs = yield* FileSystem.FileSystem;
   const known = yield* Ref.make<ProjectFolders | undefined>(undefined);
 
@@ -234,23 +260,22 @@ export const withProtectedRecord = Effect.fn("ProtectedPolicy.withProtectedRecor
     readonly document: ManagedPolicyDocument | undefined;
   },
 >(policy: Policy, platform: NodeJS.Platform, proven: ReadonlyArray<ProvenHost> = PROVEN_HOSTS) {
-  const record = policy.document?.protectedProjects;
-  if (record === undefined && platform !== "linux") return policy;
+  const key = policy.document?.protectedProjects;
+  if (key === undefined && platform !== "linux") return policy;
   const system = (yield* ProtectedSystemForTests) ?? (yield* hostSystem(platform));
   const windowsPath = system?.kind === "wsl" ? yield* windowsPolicyInWsl() : undefined;
   const windows = windowsPath === undefined ? undefined : yield* windowsRecord(windowsPath);
   if (windows !== undefined) return { ...policy, protectedProjects: windows };
-  if (record === undefined || policy.document === undefined) return policy;
+  if (key === undefined || policy.document === undefined) return policy;
   const judged = yield* judgeMachine({
     document: policy.document,
-    record,
+    key,
     source: policy.path,
     system,
     platform,
     proven,
   });
-  const protectedProjects =
-    "wrong" in judged ? unreadable(judged.wrong) : yield* recorded(record, judged);
+  const protectedProjects = "wrong" in judged ? unreadable(judged.wrong) : yield* recorded(judged);
   if (protectedProjects.kind === "unreadable") {
     yield* Effect.logWarning("Protected projects are recorded, but T3 starts none of them.", {
       reason: protectedProjects.reason,

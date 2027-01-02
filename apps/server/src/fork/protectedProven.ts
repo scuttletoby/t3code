@@ -5,13 +5,16 @@
  */
 import type { ProtectedHostKind, ProtectedReason } from "@t3tools/contracts";
 
-import type { ProtectedCheckPassed } from "./protectedSystem.ts";
+import type { HostVersion, ProtectedCheckPassed, ProtectedWall } from "./protectedSystem.ts";
 
 export interface ProvenHost {
   readonly kind: ProtectedHostKind;
   /** As the system names itself (`ProtectedSystem.version`). */
   readonly system: string;
   readonly version: string;
+  readonly processor: string;
+  /** What has to keep Free time out there: where the account alone leaked, it is not enough. */
+  readonly wall: ProtectedWall;
   /** With somebody at a window of the computer, without, or both. */
   readonly window: ReadonlyArray<"with" | "without">;
   readonly drives: ReadonlyArray<string>;
@@ -24,15 +27,17 @@ export interface ProvenHost {
 const RUN = "https://github.com/scuttletoby/t3code/actions/runs";
 
 /**
- * Server 2022 held too, but no agent was run inside the wall there, so it is not listed. Nothing was
- * measured with a person at the window.
+ * Held too, but not listed: Server 2022, Debian, Fedora, Arch, AlmaLinux, openSUSE and Ubuntu 22.04,
+ * where no agent was run inside the wall. Nothing was measured with a person at the window.
  */
 export const PROVEN_HOSTS: ReadonlyArray<ProvenHost> = [
   {
     kind: "windows-server",
     system: "Windows Server 2025 Datacenter",
     version: "10.0.26100",
+    processor: "x64",
     window: ["without"],
+    wall: "account",
     drives: ["NTFS", "ReFS"],
     providers: ["claudeAgent", "codex"],
     provenBy: [`${RUN}/53234587757`, `${RUN}/53233226414`, `${RUN}/53233908070`],
@@ -41,13 +46,42 @@ export const PROVEN_HOSTS: ReadonlyArray<ProvenHost> = [
     kind: "windows-pc",
     system: "Windows 11 Enterprise",
     version: "10.0.26200",
+    processor: "arm64",
     window: ["without"],
+    wall: "account",
     drives: ["NTFS", "ReFS"],
     providers: ["claudeAgent", "codex"],
     provenBy: [`${RUN}/53234587757`, `${RUN}/53233226414`],
   },
+  ...["15.8.3", "26.7.3"].map((version): ProvenHost => ({
+    kind: "mac",
+    system: "macOS",
+    version,
+    processor: "arm64",
+    window: ["without"],
+    wall: "account",
+    drives: ["APFS"],
+    providers: ["claudeAgent", "codex"],
+    provenBy: [`${RUN}/53239960710`, `${RUN}/53234866651`],
+  })),
+  ...["24.04", "26.04"].map((version): ProvenHost => ({
+    kind: "linux",
+    system: "Ubuntu",
+    version,
+    processor: "x64",
+    window: ["without"],
+    wall: "account and unit",
+    drives: ["ext4"],
+    providers: ["claudeAgent", "codex"],
+    provenBy: [`${RUN}/53242284268`, `${RUN}/53239030762`],
+  })),
 ];
 
+/** As a person says it, after "on". */
+const PROCESSOR_NAMES: Readonly<Record<string, string>> = {
+  x64: "an Intel or AMD processor",
+  arm64: "an ARM processor",
+};
 const PROVIDER_NAMES: Readonly<Record<string, string>> = { claudeAgent: "Claude", codex: "Codex" };
 const named = (providers: ReadonlyArray<string>) =>
   providers.map((driver) => PROVIDER_NAMES[driver] ?? driver).join(" or ");
@@ -56,23 +90,28 @@ const named = (providers: ReadonlyArray<string>) =>
 export const provenHost = (
   proven: ReadonlyArray<ProvenHost>,
   kind: ProtectedHostKind,
-  host: { readonly system: string; readonly version: string },
+  host: HostVersion,
 ): ReadonlyArray<ProvenHost> | ProtectedReason => {
   const system = proven.filter((entry) => entry.kind === kind && entry.system === host.system);
   if (system.length === 0) return { key: "system-not-proven", blanks: { system: host.system } };
-  const version = system.filter((entry) => entry.version === host.version);
+  const sameProcessor = system.filter((entry) => entry.processor === host.processor);
+  if (sameProcessor.length === 0) {
+    const processor = PROCESSOR_NAMES[host.processor] ?? host.processor;
+    return { key: "system-not-proven", blanks: { system: `${host.system} with ${processor}` } };
+  }
+  const version = sameProcessor.filter((entry) => entry.version === host.version);
   return version.length > 0
     ? version
     : {
         key: "version-not-proven",
         blanks: {
           system: `${host.system} ${host.version}`,
-          tested: system.map((entry) => entry.version).join(", "),
+          tested: sameProcessor.map((entry) => entry.version).join(", "),
         },
       };
 };
 
-/** Why this project's drive, window or provider is not proven there. Asked before every start. */
+/** Why this project's drive, wall, window or provider is not proven there. Asked before every start. */
 export const unprovenUse = (
   entries: ReadonlyArray<ProvenHost>,
   use: { readonly check: ProtectedCheckPassed; readonly folder: string; readonly driver: string },
@@ -84,12 +123,14 @@ export const unprovenUse = (
     const where = use.check.window ? "with somebody signed in at it" : "without a window";
     return { key: "system-not-proven", blanks: { system: `${first?.system ?? "this"} ${where}` } };
   }
+  const held = sameWindow.filter((entry) => entry.wall === use.check.wall);
+  if (held.length === 0) {
+    return { key: "wall-missing", blanks: { system: first?.system ?? "this system" } };
+  }
   const format = use.check.drives.get(use.folder);
-  const sameDrive = sameWindow.filter(
-    (entry) => format !== undefined && entry.drives.includes(format),
-  );
+  const sameDrive = held.filter((entry) => format !== undefined && entry.drives.includes(format));
   if (sameDrive.length === 0) {
-    const formats = [...new Set(sameWindow.flatMap((entry) => entry.drives))].join(" or ");
+    const formats = [...new Set(held.flatMap((entry) => entry.drives))].join(" or ");
     return {
       key: "drive-cannot-hold",
       blanks: { drive: use.folder, format: format ?? "unknown", formats },

@@ -23,7 +23,7 @@ import { projectFolders } from "./piFolderPolicyAt.ts";
 import { ProtectedAccountError, recordIn } from "./protectedAccount.ts";
 import { windowsPolicyInWsl } from "./protectedPolicy.ts";
 import { type ProjectFolders, protectedRecordOf } from "./protectedRecord.ts";
-import { isWsl } from "./protectedSystem.ts";
+import { isWsl, LINUX_RECORD_FILE } from "./protectedSystem.ts";
 
 const NO_FOLDER =
   "Only protected projects start here: this computer has a protected project, and this command belongs to no project.";
@@ -197,6 +197,8 @@ const recordText = (text: string): string | undefined => {
 export const watchRecord = Effect.fn("ProtectedGate.watchRecord")(function* (
   file: {
     readonly path: string;
+    /** The whole file is the record, not one key in it. */
+    readonly whole?: boolean;
     /** The loaded policy had no record: one that is there already came in between. */
     readonly loadedNone: boolean;
   },
@@ -204,7 +206,7 @@ export const watchRecord = Effect.fn("ProtectedGate.watchRecord")(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const read = fs.readFileString(file.path).pipe(
-    Effect.map(recordText),
+    Effect.map((text) => (file.whole === true ? text : recordText(text))),
     Effect.catchTags({
       PlatformError: (error) => Effect.succeed(error.reason._tag === "NotFound" ? "" : undefined),
     }),
@@ -238,6 +240,12 @@ export const layerWatch = Layer.effectDiscard(
     const loadedNone = protectedRecordOf(policy).kind === "none";
     for (const path of [policy.path, ...(windows === undefined ? [] : [windows])]) {
       yield* watchRecord({ path, loadedNone }, stop).pipe(Effect.forkScoped);
+    }
+    const key = policy.document?.protectedProjects;
+    if (key !== undefined && "recordedElsewhere" in key) {
+      yield* watchRecord({ path: LINUX_RECORD_FILE, whole: true, loadedNone: false }, stop).pipe(
+        Effect.forkScoped,
+      );
     }
   }),
 );

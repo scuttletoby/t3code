@@ -42,6 +42,9 @@ import { type ProtectedRecord, protectedRecordOf } from "./protectedRecord.ts";
 import { recordOfPicks, settingsWithRecord } from "./protectedRecord.testkit.ts";
 import {
   type ProtectedCheck,
+  LINUX_RECORD_FILE,
+  linuxRefusal,
+  macRefusal,
   type ProtectedSystem,
   ProtectedSystemForTests,
 } from "./protectedSystem.ts";
@@ -68,6 +71,8 @@ const provenOn = (host: Host): ProvenHost => ({
   kind: host.kind,
   system: "Tested OS",
   version: "1.0",
+  processor: "x64",
+  wall: "account",
   window: ["without"],
   drives: ["good"],
   providers: ["codex"],
@@ -87,6 +92,8 @@ const recordOn = (host: Host): ProtectedProjectsRecord => ({
   ],
 });
 
+const NOTICE = { version: 1, recordedElsewhere: true } as const;
+
 /** One machine, and what this case changes about it. */
 interface Machine {
   readonly record?: Partial<ProtectedProjectsRecord>;
@@ -97,6 +104,8 @@ interface Machine {
   readonly folders?: Readonly<Record<string, typeof NUMBER>>;
   readonly proven?: ReadonlyArray<ProvenHost>;
   readonly source?: string;
+  /** Linux keeps the record in a file of its own. */
+  readonly recordText?: string;
 }
 
 const readOn = (host: Host, machine: Machine = {}) => {
@@ -104,8 +113,10 @@ const readOn = (host: Host, machine: Machine = {}) => {
   const system: ProtectedSystem = {
     kind: host.kind,
     recordPath: managedPolicyPath(host.platform),
+    recordFile: host.kind === "linux" ? LINUX_RECORD_FILE : undefined,
+    refusal: Effect.undefined,
     identityProvenBy: "https://github.com/example/actions/runs/2",
-    version: Effect.succeed({ system: "Tested OS", version: "1.0" }),
+    version: Effect.succeed({ system: "Tested OS", version: "1.0", processor: "x64" }),
     account: Effect.succeed({ number: "person", allPowerful: false }),
     folderNumber: (path) => Effect.succeed(folders[path]),
     check: () =>
@@ -113,15 +124,17 @@ const readOn = (host: Host, machine: Machine = {}) => {
         machine.check ?? {
           closed: true,
           window: false,
+          wall: "account",
           drives: new Map([[host.folder, "good"]]),
         },
       ),
     ...machine.system,
   };
+  const record = { ...recordOn(host), ...machine.record };
   return ManagedPolicy.fromDocument(machine.source ?? managedPolicyPath(host.platform), {
     schemaVersion: 1,
     organization: PROTECTED_RECORD_ORGANIZATION,
-    protectedProjects: { ...recordOn(host), ...machine.record },
+    protectedProjects: host.kind === "linux" ? NOTICE : record,
     ...machine.document,
   }).pipe(
     Effect.flatMap((policy) =>
@@ -133,6 +146,10 @@ const readOn = (host: Host, machine: Machine = {}) => {
       Layer.mergeAll(
         NodeServices.layer,
         FileSystem.layerNoop({
+          readFileString: (path) =>
+            path === LINUX_RECORD_FILE
+              ? Effect.succeed(machine.recordText ?? JSON.stringify(record))
+              : Effect.fail(notFound(path)),
           realPath: (path) =>
             folders[path] === undefined ? Effect.fail(notFound(path)) : Effect.succeed(path),
         }),
@@ -219,7 +236,11 @@ describe.each(HOSTS)("the record on $kind", (host) => {
     },
     {
       state: "the system's version is newer than the tested one",
-      machine: { system: { version: Effect.succeed({ system: "Tested OS", version: "1.1" }) } },
+      machine: {
+        system: {
+          version: Effect.succeed({ system: "Tested OS", version: "1.1", processor: "x64" }),
+        },
+      },
       says: "This computer now runs Tested OS 1.1. T3 has only been tested up to 1.0.",
     },
     {
@@ -230,20 +251,49 @@ describe.each(HOSTS)("the record on $kind", (host) => {
     {
       state: "somebody is at its window, which was not tested",
       machine: {
-        check: { closed: true, window: true, drives: new Map([[host.folder, "good"]]) },
+        check: {
+          closed: true,
+          window: true,
+          wall: "account",
+          drives: new Map([[host.folder, "good"]]),
+        },
       },
       says: "T3 has not been tested on Tested OS with somebody signed in at it yet.",
     },
     {
+      state: "its processor was not tested",
+      machine: {
+        system: {
+          version: Effect.succeed({ system: "Tested OS", version: "1.0", processor: "arm64" }),
+        },
+      },
+      says: "T3 has not been tested on Tested OS with an ARM processor yet.",
+    },
+    {
+      state: "the account alone keeps Free time out where the unit has to as well",
+      machine: { proven: [{ ...provenOn(host), wall: "account and unit" }] },
+      says: "On Tested OS T3 also needs its locked service.",
+    },
+    {
+      state: "the kind can never be protected",
+      machine: { system: { refusal: Effect.succeed({ key: "wsl-refused" }) } },
+      says: "T3 cannot protect projects inside WSL.",
+    },
+    {
       state: "the drive cannot keep others out",
       machine: {
-        check: { closed: true, window: false, drives: new Map([[host.folder, "exFAT"]]) },
+        check: {
+          closed: true,
+          window: false,
+          wall: "account",
+          drives: new Map([[host.folder, "exFAT"]]),
+        },
       },
       says: "(exFAT) cannot keep other accounts out",
     },
     {
       state: "the drive is not known",
-      machine: { check: { closed: true, window: false, drives: new Map() } },
+      machine: { check: { closed: true, window: false, wall: "account", drives: new Map() } },
       says: "(unknown) cannot keep other accounts out",
     },
     {
@@ -348,7 +398,12 @@ describe.each(HOSTS)("the record on $kind", (host) => {
           check: () =>
             Effect.sync((): ProtectedCheck =>
               closed
-                ? { closed, window: false, drives: new Map([[host.folder, "good"]]) }
+                ? {
+                    closed,
+                    window: false,
+                    wall: "account",
+                    drives: new Map([[host.folder, "good"]]),
+                  }
                 : { closed: false, reason: { key: "stop-not-confirmed" } },
             ),
         },
@@ -396,6 +451,27 @@ describe("the record's file", () => {
       const error = yield* Effect.flip(read(text));
       assert.strictEqual(error._tag, "ManagedPolicyFileError");
     }),
+  );
+
+  it.effect(
+    "on Linux it is a file of its own, and the policy everybody reads names no folder",
+    () =>
+      Effect.gen(function* () {
+        const [, , , host] = HOSTS;
+        for (const machine of [
+          { document: { protectedProjects: recordOn(host) } },
+          { recordText: "" },
+          { recordText: JSON.stringify(recordOn(host)).slice(0, 100) },
+          { recordText: JSON.stringify({ ...recordOn(host), version: 2 }) },
+          { recordText: JSON.stringify({ ...recordOn(host), extra: true }) },
+          { system: { recordFile: "/not/there" } },
+        ] satisfies ReadonlyArray<Machine>) {
+          const reason = yield* refusalOf(yield* readOn(host, machine), host.folder);
+          assert.include(reason, "T3 cannot read the record", JSON.stringify(machine));
+        }
+        const onWindows = yield* readOn(HOSTS[0], { document: { protectedProjects: NOTICE } });
+        assert.include(yield* refusalOf(onWindows, HOSTS[0].folder), "T3 cannot read the record");
+      }),
   );
 
   it.effect("counts as unreadable in a policy that was built without judging it", () =>
@@ -486,6 +562,22 @@ describe("the proven list", () => {
       }
       for (const part of [entry.window, entry.drives, entry.providers]) assert.isNotEmpty(part);
     }
+  });
+
+  it("refuses for good what cannot hold, each with its sentence", () => {
+    const sentence = (reason: ReturnType<typeof linuxRefusal>) =>
+      reason === undefined ? undefined : protectedReasonText(reason);
+    const linux = { kind: "linux", processor: "x64", systemd: "systemd 247 (247.3-7)" } as const;
+    assert.isUndefined(linuxRefusal(linux));
+    assert.include(sentence(linuxRefusal({ ...linux, kind: "wsl" })), "inside WSL");
+    assert.include(sentence(linuxRefusal({ ...linux, processor: "arm64" })), "Linux on arm64");
+    for (const systemd of ["systemd 246 (246)", "", "OpenRC"]) {
+      assert.include(sentence(linuxRefusal({ ...linux, systemd })), "systemd 247 or newer");
+    }
+    const mac = { system: "macOS", version: "15.0", processor: "arm64" };
+    assert.isUndefined(macRefusal(mac));
+    assert.include(sentence(macRefusal({ ...mac, version: "14.8" })), "only from macOS 15 on");
+    assert.include(sentence(macRefusal({ ...mac, processor: "x64" })), "Intel chip");
   });
 
   it("has a sentence for every reason, without a blank left open or a promise", () => {
@@ -651,12 +743,14 @@ describe("the gate", () => {
             payload_json: JSON.stringify({ worktreePath: `${base}/trees/${id}` }),
           })}`;
         }
-        const host = { ...HOSTS[3], folder: `${base}/app` } as unknown as Host;
+        const host = { ...HOSTS[2], folder: `${base}/app` } as unknown as Host;
         const system: ProtectedSystem = {
-          kind: "linux",
-          recordPath: managedPolicyPath("linux"),
+          kind: "mac",
+          recordPath: managedPolicyPath("darwin"),
+          recordFile: undefined,
+          refusal: Effect.undefined,
           identityProvenBy: "https://github.com/example/actions/runs/2",
-          version: Effect.succeed({ system: "Tested OS", version: "1.0" }),
+          version: Effect.succeed({ system: "Tested OS", version: "1.0", processor: "x64" }),
           account: Effect.succeed({ number: "person", allPowerful: false }),
           folderNumber: (path) =>
             Effect.succeed(path === host.folder ? NUMBER : { volume: "drive-1", file: path }),
@@ -664,15 +758,16 @@ describe("the gate", () => {
             Effect.succeed({
               closed: true,
               window: false,
+              wall: "account",
               drives: new Map([[host.folder, "good"]]),
             }),
         };
-        const policy = yield* ManagedPolicy.fromDocument(managedPolicyPath("linux"), {
+        const policy = yield* ManagedPolicy.fromDocument(managedPolicyPath("darwin"), {
           schemaVersion: 1,
           organization: PROTECTED_RECORD_ORGANIZATION,
           protectedProjects: recordOn(host),
         }).pipe(
-          Effect.flatMap((loaded) => withProtectedRecord(loaded, "linux", [provenOn(host)])),
+          Effect.flatMap((loaded) => withProtectedRecord(loaded, "darwin", [provenOn(host)])),
           Effect.provideService(ProtectedSystemForTests, system),
         );
         const settings = { protectedProjects: protectedRecordOf(policy) };
