@@ -1,6 +1,7 @@
 {
   "015b51f934e60310": [["lines"], " líneas"],
   "01f9121ad52ab43b": ["No se puede leer la carpeta de solicitudes de los guardianes: ", ["issue"]],
+  "0b9a93d21198711a": "Otras formas que probó el agente:",
   "0cb03483611df67c": [
     "Hasta entonces ",
     {
@@ -45,6 +46,7 @@
   "2b7d5234a4f581de": "espera desde hace 1 día",
   "2e53db20632e7978": "No se pudieron leer las solicitudes de los guardianes (la máquina está sin conexión o usa un T3 más antiguo).",
   "311a221cf60bf4d2": ["Aceptar ", ["count"], " recomendaciones"],
+  "31d9cdd3f3f84140": "No se guardó. Inténtalo de nuevo.",
   "32b9a8aee18479fd": "Publicando…",
   "39e74f726b08b618": "Comprueba de nuevo: menciona demasiadas issues y archivos para comprobarlos todos.",
   "3d1757e5e1c71f86": ["Solo se comprobaron los ", ["limit"], " issues abiertos más recientes."],
@@ -78,6 +80,7 @@
   "5a4cbabc65786024": ["Abre Ajustes → Conexiones en ", ["machine"], "."],
   "5de55a5be6721538": "No publicado: esta pregunta ya tiene respuesta.",
   "5f6bda97ed03d9ec": "Rechazado antes: esa decisión se mantiene.",
+  "61abca5e4391c937": ["Lo pide ", ["thread"], " en ", ["machine"]],
   "61b982b601f022d8": "Comprueba de nuevo: puede que algo haya cambiado desde esta pregunta.",
   "63a6e6f43bf1dfcb": "Nada te espera.",
   "64198194d6366afc": "No publicado: la pregunta cambió. Léela de nuevo primero.",
@@ -92,6 +95,7 @@
   "719a3ba7f1191387": [["count"], " cosas te esperan"],
   "73a48d391e30f558": ["espera desde hace ", ["count"], " min"],
   "73f70a205799532f": "Mostrar el comando completo para aprobarlo",
+  "7466cd815db7c53e": ["Lo pide ", ["thread"]],
   "753d7c343e466fe5": "Después reinicia T3 Code allí.",
   "796f4529dfb64795": [["count"], " detienen trabajo ahora"],
   "79c92b2ba4a97703": ["No enviado: ", ["problem"]],
@@ -117,8 +121,10 @@
   "9c97dabd1ebce7be": ["Comprueba de nuevo: ", ["issue"], " se decidió después de esta pregunta."],
   "9ef8406d8f45e846": ["Esperan ", ["count"], " solicitudes más; decide primero estas."],
   "a4aa1d903043dd59": ["Da a «", ["thread"], "» un código de vinculación para «", ["label"], "»"],
+  "a5bf95499c07acf1": "Sin esto se detiene:",
   "a6aab0204119b0c4": ["El vínculo termina en ", ["count"], " días"],
   "a7b237ea07c75137": ["Hasta entonces ", ["provider"], " no trabaja en ", ["machine"]],
+  "a881f20ee1d07f09": "Marcar como hecho",
   "a98104eb15d946e8": ["Responde la pregunta en «", ["thread"], "»"],
   "ab7d503a405b6c6a": "Detener",
   "abe3fe0f6f3bd800": "Esa máquina no pudo leer o guardar su lista de pasos.",
@@ -140,6 +146,13 @@
   "cdeb20524193cd43": "Publicar respuesta",
   "d0d91ad3bac47ea6": ["No publicado: ", ["problem"]],
   "d1004d2626191a03": ["espera desde hace ", ["count"], " h"],
+  "d163d61b1116bec0": [
+    "Lo pide ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "d2cc512708205db1": "No se pudieron volver a comprobar algunas respuestas. Esas preguntas usan las últimas respuestas conocidas.",
   "d2ebeef61d64f220": "Marcado como hecho",
   "d2fbf5796a829c67": "Un paso que solo tú puedes hacer",

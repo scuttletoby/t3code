@@ -37,6 +37,8 @@ import * as ServerHttp from "../http.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
+import { makeNeedsYouStore } from "./needsYou/needsYouStore.ts";
+import { recordStep } from "./needsYou/needsYouSteps.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 
 const childThread = ThreadId.make("thread:prompts-child");
@@ -239,12 +241,44 @@ describe("the task prompts route in the server's router", () => {
       Effect.gen(function* () {
         const there = { current: "waiting" as There };
         const server = yield* serve(true, there);
-        expect(yield* server.read("link-token")).toEqual({ type: "known", prompts: EXPECTED });
+        expect(yield* server.read("link-token")).toEqual({
+          type: "known",
+          prompts: { ...EXPECTED, cards: [] },
+        });
         // Asked again, the same answer: asking uses nothing up.
-        expect(yield* server.read("link-token")).toEqual({ type: "known", prompts: EXPECTED });
+        expect(yield* server.read("link-token")).toEqual({
+          type: "known",
+          prompts: { ...EXPECTED, cards: [] },
+        });
         const answer = yield* server.get({ authorization: "Bearer link-token" });
         expect(answer.headers["cache-control"]).toBe("no-store");
         expect(yield* answer.text).not.toContain("hunter2");
+      }),
+    ),
+  );
+
+  it.effect("names the thread's cards and optional steps, and a strange id is left out", () =>
+    provided(
+      Effect.gen(function* () {
+        const until = "signed in";
+        const file = (id: string, threadId: string, ask: boolean) =>
+          Effect.flatMap(makeNeedsYouStore, (store) =>
+            store.update((records) => {
+              const input = { threadId, step: `Sign in ${id}`, why: "a tip", now: 1, newId: id };
+              const blocks = "more" as const;
+              const result = recordStep(records, { ...input, ask: ask ? { blocks, until } : null });
+              return { records: result.type === "recorded" ? result.records : null, answer: null };
+            }),
+          );
+        yield* file("step_1", childThread, true);
+        yield* file("step_2", childThread, false);
+        yield* file("step 3; rm", childThread, true);
+        yield* file("step_4", "thread:another", true);
+        const read = yield* (yield* serve(true, { current: "waiting" })).read("link-token");
+        expect(read.type === "known" && read.prompts.cards).toEqual([
+          { id: "step_1", kind: "step", text: "Sign in step_1", until, over: false },
+          { id: "step_2", kind: "note", text: "Sign in step_2", until: "a tip", over: false },
+        ]);
       }),
     ),
   );

@@ -43,7 +43,8 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LocalTaskPrompts from "./localTaskPrompts.ts";
 import { makeNeedsYouStore } from "./needsYou/needsYouStore.ts";
-import { inactiveThread, stepFields, type StepRecord, WHY_MAX } from "./needsYou/needsYouSteps.ts";
+import { inactiveThread, stepFields, type StepRecord } from "./needsYou/needsYouSteps.ts";
+import { WHY_MAX } from "./needsYou/ownerAsk.ts";
 import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 import { makeProjectTitles, noProjectTitles, type ProjectTitles } from "./projectTitles.ts";
 import {

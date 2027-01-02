@@ -33,7 +33,7 @@ type Promote<E, R> = (
   command: Command<"queued-message.promote-to-steer">,
 ) => Effect.Effect<unknown, E, R>;
 
-const steersBetweenSteps = (turns: OrchestrationV2ProviderCapabilities["turns"]) =>
+export const steersBetweenSteps = (turns: OrchestrationV2ProviderCapabilities["turns"]) =>
   turns.supportsActiveSteering && turns.activeSteeringInterruptsTools !== true;
 
 /** The queued results `target`'s turn can take now, in queue order. */

@@ -387,6 +387,7 @@ describe("the cards a finished helper left open", () => {
           threadId: childThreadId,
           step: "Sign in",
           why: "",
+          ask: { blocks: "more", until: "the login is renewed" } as const,
           now: nowMs,
           newId: "step_1",
         };
@@ -403,9 +404,13 @@ describe("the cards a finished helper left open", () => {
       );
       const result = (yield* resultOf(task)) ?? "";
       assert.match(result, /^Done\.\n\n\[open cards\]/);
-      assert.match(result, /request a{16}: the task went on without it, so T3 clears the card/);
-      assert.match(result, /request b{16}: still shown to the owner/);
-      assert.match(result, /step step_1 \("Sign in"\): still shown to the owner/);
+      // An older guard kit filed both by itself: the one the task went on without was never a card.
+      assert.notMatch(result, /a{16}/);
+      assert.match(result, /request b{16} \(actions-disable-guard\): shown to the owner/);
+      assert.match(
+        result,
+        /step step_1 "Sign in": shown to the owner until "the login is renewed"/,
+      );
       // The command itself may hold anything: it never enters the result.
       assert.notInclude(result, command);
       assert.equal(yield* resultOf({ ...task, result }), result);

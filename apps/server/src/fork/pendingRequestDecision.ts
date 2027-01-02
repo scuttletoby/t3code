@@ -15,6 +15,7 @@ import {
   RuntimeRequestId,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -25,9 +26,11 @@ import {
   readThread,
   unavailable,
 } from "../mcp/threadAccess.ts";
+import { makeCardWithdrawals, sameCard } from "./cardWithdrawals.ts";
 import * as ChildPromptAnswer from "./childPromptAnswer.ts";
 import { listOpenCards, withdrawOpenCard, WithdrawSuccess } from "./openCards.ts";
 import { OpenCard } from "./openCardsRead.ts";
+import { ambientReader } from "./remoteTaskPrompts.ts";
 
 export const parameterFields = {
   decision: Schema.optional(
@@ -307,6 +310,7 @@ export const checkForwarded = Effect.fn("fork.pendingRequestDecision.checkForwar
     readonly decision?: unknown;
     readonly withdraw?: unknown;
     readonly threadId?: unknown;
+    readonly requestId?: unknown;
   },
   environmentId: EnvironmentId | undefined,
 ) {
@@ -337,4 +341,30 @@ export const checkForwarded = Effect.fn("fork.pendingRequestDecision.checkForwar
           target: { environmentId, threadId },
         }));
   if (!own) return yield* refusal(ChildPromptAnswer.NOT_OWN_TASK);
+  if (!withdraws || typeof params.requestId !== "string" || typeof params.withdraw !== "string")
+    return;
+  const read = yield* ambientReader;
+  const answer = yield* read({ environmentId, threadId });
+  if (answer.type !== "unknown" || answer.reason !== "unreachable") return;
+  const withdrawal = {
+    environmentId,
+    threadId,
+    requestId: RuntimeRequestId.make(params.requestId),
+    reason: params.withdraw,
+    parentThreadId: caller.id,
+    providerInstanceId: caller.modelSelection.instanceId,
+    at: yield* Clock.currentTimeMillis,
+  };
+  const saved = yield* (yield* makeCardWithdrawals)
+    .update((waiting) =>
+      waiting.some((each) => sameCard(each, withdrawal)) ? waiting : [...waiting, withdrawal],
+    )
+    .pipe(Effect.as(null), Effect.catch(Effect.succeed));
+  return yield* new OrchestratorMcpFailure({
+    code: "orchestration_error",
+    message:
+      saved === null
+        ? "That machine cannot be reached now. Your take-back waits here and T3 sends it once the machine is back: do not send it again. Until then the card stays there."
+        : `That machine cannot be reached now, and the take-back could not be kept (${saved}). Try again later.`,
+  });
 });

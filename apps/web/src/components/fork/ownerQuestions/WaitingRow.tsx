@@ -75,7 +75,7 @@ export function WaitingRow({
   );
 }
 
-function useWaitingAge(since: number | null): string | null {
+export function useWaitingAge(since: number | null): string | null {
   const gt = useGT();
   const now = Date.parse(useNowMinute());
   if (since === null) return null;

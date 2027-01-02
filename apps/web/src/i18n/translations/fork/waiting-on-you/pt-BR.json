@@ -1,6 +1,7 @@
 {
   "015b51f934e60310": [["lines"], " linhas"],
   "01f9121ad52ab43b": ["Não é possível ler a pasta de solicitações dos guardas: ", ["issue"]],
+  "0b9a93d21198711a": "Outras formas que o agente tentou:",
   "0cb03483611df67c": [
     "Até lá, ",
     {
@@ -45,6 +46,7 @@
   "2b7d5234a4f581de": "aguarda há 1 dia",
   "2e53db20632e7978": "Não foi possível ler as solicitações dos guardas (a máquina está offline ou usa um T3 mais antigo).",
   "311a221cf60bf4d2": ["Aceitar ", ["count"], " recomendações"],
+  "31d9cdd3f3f84140": "Não foi salvo. Tente de novo.",
   "32b9a8aee18479fd": "Publicando…",
   "39e74f726b08b618": "Verifique de novo: ela cita issues e arquivos demais para verificar todos.",
   "3d1757e5e1c71f86": ["Só as ", ["limit"], " issues abertas mais recentes foram verificadas."],
@@ -78,6 +80,7 @@
   "5a4cbabc65786024": ["Abra Configurações → Conexões em ", ["machine"], "."],
   "5de55a5be6721538": "Não publicado: esta pergunta já foi respondida.",
   "5f6bda97ed03d9ec": "Recusado antes: essa decisão continua valendo.",
+  "61abca5e4391c937": ["Pedido por ", ["thread"], " em ", ["machine"]],
   "61b982b601f022d8": "Verifique de novo: algo pode ter mudado desde esta pergunta.",
   "63a6e6f43bf1dfcb": "Nada aguarda você.",
   "64198194d6366afc": "Não publicado: a pergunta mudou. Leia de novo primeiro.",
@@ -92,6 +95,7 @@
   "719a3ba7f1191387": [["count"], " coisas aguardam você"],
   "73a48d391e30f558": ["aguarda há ", ["count"], " min"],
   "73f70a205799532f": "Mostrar o comando inteiro para aprová-lo",
+  "7466cd815db7c53e": ["Pedido por ", ["thread"]],
   "753d7c343e466fe5": "Depois reinicie o T3 Code lá.",
   "796f4529dfb64795": [["count"], " param o trabalho agora"],
   "79c92b2ba4a97703": ["Não enviado: ", ["problem"]],
@@ -117,8 +121,10 @@
   "9c97dabd1ebce7be": ["Verifique de novo: ", ["issue"], " foi decidida depois desta pergunta."],
   "9ef8406d8f45e846": ["Mais ", ["count"], " solicitações aguardam; decida estas primeiro."],
   "a4aa1d903043dd59": ["Dê a “", ["thread"], "” um código de pareamento para “", ["label"], "”"],
+  "a5bf95499c07acf1": "Sem isso, fica parado:",
   "a6aab0204119b0c4": ["O vínculo termina em ", ["count"], " dias"],
   "a7b237ea07c75137": ["Até lá, nenhum trabalho do ", ["provider"], " roda em ", ["machine"]],
+  "a881f20ee1d07f09": "Marcar como feito",
   "a98104eb15d946e8": ["Responda à pergunta em “", ["thread"], "”"],
   "ab7d503a405b6c6a": "Parar",
   "abe3fe0f6f3bd800": "Essa máquina não conseguiu ler ou salvar sua lista de passos.",
@@ -140,6 +146,13 @@
   "cdeb20524193cd43": "Publicar resposta",
   "d0d91ad3bac47ea6": ["Não publicado: ", ["problem"]],
   "d1004d2626191a03": ["aguarda há ", ["count"], " h"],
+  "d163d61b1116bec0": [
+    "Pedido por ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "d2cc512708205db1": "Não foi possível verificar algumas respostas de novo. Essas perguntas usam as últimas respostas conhecidas.",
   "d2ebeef61d64f220": "Marcado como feito",
   "d2fbf5796a829c67": "Um passo que só você pode dar",

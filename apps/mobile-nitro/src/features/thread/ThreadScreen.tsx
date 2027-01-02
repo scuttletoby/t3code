@@ -193,6 +193,7 @@ import {
 } from "./Timeline.tsx";
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard.tsx";
 import { ForkUsageHoldNote } from "../../fork/usageHold/ForkUsageHoldNote.tsx"; // Fork (usage hold)
+import { ForkStepCards } from "../../fork/stepCards/ForkStepCards.tsx"; // Fork (step cards)
 import {
   syncWorktreeSetupDetails,
   useWorktreeSetup,
@@ -1249,6 +1250,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
           />
         ) : null}
         <ForkUsageHoldNote threadRef={threadRef} />
+        <ForkStepCards threadRef={threadRef} />
         <ChildThreadApprovals threadRef={threadRef} />
         {guestShare !== null ? (
           <ThreadGuestShareBar threadRef={threadRef} canOperateThread={canOperate} />

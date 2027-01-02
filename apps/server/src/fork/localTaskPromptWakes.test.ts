@@ -4,6 +4,7 @@
  * engine keeps both threads and the command receipts (a command id already accepted changes
  * nothing again, as the engine's receipts do), so a read again and a restart see the same state.
  */
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -28,6 +29,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ServerConfig from "../config.ts";
+import { makeNeedsYouStore } from "./needsYou/needsYouStore.ts";
+import { recordStep } from "./needsYou/needsYouSteps.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
 import * as PromptWakeRecord from "./promptWakeRecord.ts";
 
@@ -71,6 +75,8 @@ const pairingCard = () => ({
 const makeWorld = (options: { readonly blockingWait?: boolean } = {}) => {
   const world = {
     open: true,
+    /** The parent's provider takes a message between two steps. */
+    steers: true,
     parentArchived: false,
     childFails: false,
     parentFails: false,
@@ -78,6 +84,8 @@ const makeWorld = (options: { readonly blockingWait?: boolean } = {}) => {
     cancelFails: false,
     /** A cancel fails without a receipt (as a failed read does): its id is free to use again. */
     cancelBlips: false,
+    /** The running run's turn has ended, and the run does not say so yet. */
+    turnEnded: false,
     /** The queued runs cannot be listed. */
     queuedFails: false,
     /** A send of a wake whose message id has this in it fails (as a rejected send does, for good). */
@@ -180,6 +188,7 @@ const makeWorld = (options: { readonly blockingWait?: boolean } = {}) => {
                 },
                 subagents: [{ ...world.task }],
                 runs: world.runs.map((run) => ({ ...run })),
+                providerTurns: [{ status: world.turnEnded ? "completed" : "running" }],
               }) as never,
           );
   const layer = Layer.mergeAll(
@@ -226,7 +235,10 @@ const makeWorld = (options: { readonly blockingWait?: boolean } = {}) => {
   /** A start of the server: a new watcher on the same threads and receipts. */
   const start = Effect.gen(function* () {
     const context = yield* Layer.build(layer);
-    return yield* LocalTaskPromptWakes.make(openTasks, queuedWakes).pipe(Effect.provide(context));
+    return yield* LocalTaskPromptWakes.make(openTasks, queuedWakes, {
+      interval: "5 seconds",
+      steers: () => Effect.succeed(world.steers),
+    }).pipe(Effect.provide(context));
   });
   const of = <T extends Command["type"]>(type: T) =>
     world.accepted.filter(
@@ -234,6 +246,71 @@ const makeWorld = (options: { readonly blockingWait?: boolean } = {}) => {
     );
   return { world, start, of };
 };
+
+/** A card (or, with no `ask`, an optional step) the helper recorded with `needs_you_step`. */
+const fileStep = (id: string, ask: { blocks: "this_task"; until: string } | null) =>
+  Effect.gen(function* () {
+    yield* (yield* makeNeedsYouStore).update((records) => {
+      const input = { threadId: childThread, step: `Allow "${id}"`, why: "a tip", now: 1_000 };
+      const result = recordStep(records, { ...input, ask, newId: id });
+      return { records: result.type === "recorded" ? result.records : null, answer: null };
+    });
+  });
+const layerState = ServerConfig.layerTest(process.cwd(), { prefix: "t3-local-wakes-" }).pipe(
+  Layer.provideMerge(NodeServices.layer),
+);
+
+describe("a parent whose helper here opens a card", () => {
+  it.effect("is told once, inside its running turn, also after a restart", () =>
+    Effect.gen(function* () {
+      const { world, start, of } = makeWorld({ blockingWait: true });
+      const watcher = yield* start;
+      yield* fileStep("step_1", { blocks: "this_task", until: "the key is in" });
+      yield* fileStep("step_2", null);
+      yield* watcher.tick;
+      yield* watcher.tick;
+      yield* (yield* start).tick;
+      const told = of("message.dispatch");
+      assert.deepStrictEqual(
+        told.map(({ dispatchMode, notification }) => [dispatchMode, notification]),
+        [0, 1].map(() => [{ type: "steer_active" as const, targetRunId: parentRun }, undefined]),
+      );
+      const [card, note] = told.map(({ text }) => text);
+      for (const part of [taskId, '"Ship"', childThread, 'step step_1 "Allow \\"step_1\\""'])
+        assert.include(card, part);
+      assert.include(card, 'until "the key is in"');
+      assert.include(card, "`withdraw`");
+      assert.include(note, "optional, not shown to the owner");
+      assert.notInclude(note, "`withdraw`");
+      assert.strictEqual(world.runs.filter((run) => run.status === "running").length, 1);
+    }).pipe(Effect.provide(layerState)),
+  );
+
+  it.effect("is not woken for it while idle, and hears of it in its next turn", () =>
+    Effect.gen(function* () {
+      const { world, start, of } = makeWorld();
+      const watcher = yield* start;
+      yield* fileStep("step_1", { blocks: "this_task", until: "the key is in" });
+      yield* watcher.tick;
+      assert.deepStrictEqual(world.sent, []);
+      const next = RunId.make("run:local-wakes-next");
+      world.runs.push({ id: next, status: "running", userMessageId: null });
+      world.steers = false;
+      yield* watcher.tick;
+      assert.deepStrictEqual(world.sent, []);
+      world.steers = true;
+      world.turnEnded = true;
+      yield* watcher.tick;
+      assert.deepStrictEqual(world.sent, []);
+      world.turnEnded = false;
+      yield* watcher.tick;
+      assert.deepStrictEqual(
+        of("message.dispatch").map(({ dispatchMode }) => dispatchMode),
+        [{ type: "steer_active", targetRunId: next }],
+      );
+    }).pipe(Effect.provide(layerState)),
+  );
+});
 
 describe("a parent whose task's thread here waits on a person", () => {
   it.effect("a task ending between reads never pairs an open task with its finished run", () =>

@@ -403,7 +403,7 @@ const StateNowTool = Tool.make("state_now", {
 // may meet an operating system's prompt. Its description is also the guidance to avoid them.
 const NeedsYouStepTool = Tool.make("needs_you_step", {
   description:
-    "Run what you can yourself. Human-only action: step (title, max 80), link (HTTPS), code (command or sign-in code). Secrets: request_secret. Read by id, withdraw when obsolete.",
+    "Run what you can yourself. Action only a human can do: step (title, max 80), link (HTTPS), code (command or sign-in code), blocks, why, until. Optional ones go to your parent. Secrets: request_secret. Read by id, withdraw when obsolete.",
   parameters: NeedsYouStepToolInput,
   success: NeedsYouStepToolResult,
   failure: OrchestratorMcpFailure,
