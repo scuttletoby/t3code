@@ -266,6 +266,12 @@ def read_events(source, cfg, end, other, ignored):
     return [seen[k] for k in sorted(seen)]
 
 
+def maybe_queued(j):
+    """ci_demand.maybe_queued: a cancelled check run of a batch, whose time may all be waiting for a runner."""
+    start, done = when(j.get('started_at')), when(j.get('completed_at'))
+    return 'runner_name' not in j and j.get('conclusion') == 'cancelled' and bool(start and done and done > start)
+
+
 def read_ci(source, cfg, end, over=True):
     """({run id: run}, runs on list pages that were not saved, days without a list, parts of days without a list) from
     the pages ci_demand.py saved: every job of every attempt once. A run's own page (`ci_demand.py --run`, saved for a
@@ -276,8 +282,9 @@ def read_ci(source, cfg, end, over=True):
     list page: ci_demand.py keys a jobs page by the attempt its list page named, but GitHub answers with every attempt
     that exists when it is asked (a re-run between the two), so the conclusion on the list page is of an older attempt
     and the newest attempt may not be over. A job GitHub never finished (ci_demand.close_jobs) is on its page, so it is no
-    gap; it is counted in `unknown`, without minutes, unless another page of the run has its end."""
-    runs, newest, windows, pages, later, seen, unknown, ended = {}, {}, {}, {}, {}, {}, {}, {}
+    gap; it is counted in `unknown`, without minutes, unless another page of the run has its end. A cancelled check run
+    on a batch page may never have run (ci_demand.maybe_queued): until a REST page has it, its run is `no_jobs`."""
+    runs, newest, windows, pages, later, seen, unknown, ended, queued = {}, {}, {}, {}, {}, {}, {}, {}, {}
     prefix = f'repos/{cfg["repo"]}/actions/runs'
 
     def run(rid):
@@ -323,7 +330,8 @@ def read_ci(source, cfg, end, over=True):
             if m:   # saved jobs per attempt: (the most total_count said, the jobs on its pages)
                 got = pages.setdefault(m.group(1), {}).setdefault(int(m.group(2) or 1), [0, set()])
                 got[0] = max(got[0], body['total_count'])
-                got[1].update(name_of(j.get('id')) for j in body['jobs'] if name_of(j.get('id')))
+                got[1].update(name_of(j.get('id')) for j in body['jobs']
+                              if name_of(j.get('id')) and not maybe_queued(j))
                 seen[m.group(1)] = max(seen.get(m.group(1), 0), int(m.group(2) or 1))
             for j in body.get('jobs', []) if m else []:
                 done, made = when(j.get('completed_at')), when(j.get('created_at')) or when(j.get('started_at'))
@@ -346,6 +354,11 @@ def read_ci(source, cfg, end, over=True):
                 # A check run of a batch page (ci_demand.py --jobs batch) names no runner: it ran when it started.
                 ran = j.get('runner_name') if 'runner_name' in j else j.get('started_at')
                 jid = name_of(j.get('id')) or f'{made}'
+                r['revision'] = r['revision'] or name_of(j.get('head_sha'))
+                r['at'] = min(r['at'] or made, made)
+                if maybe_queued(j):
+                    queued.setdefault(m.group(1), set()).add(jid)
+                    continue
                 if jid in r['jobs'] and 'runner_name' not in j:
                     continue
                 r['jobs'][jid] = {
@@ -353,11 +366,10 @@ def read_ci(source, cfg, end, over=True):
                     'pool': j.get('labels'),
                     'done': done, 'start': when(j.get('started_at')), 'attempt': attempt,
                     'ran': bool(ran) and j.get('conclusion') != 'skipped'}
-                r['revision'] = r['revision'] or name_of(j.get('head_sha'))
-                r['at'] = min(r['at'] or made, made)
         except (OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
             source.refuse(os.path.basename(path), 'not a page of this ci-demand version')
     for r in runs.values():
+        r['maybe_queued'] = len(queued.get(r['id'], set()) - set(r['jobs']))
         jobs = (r['jobs'] if history else r.pop('jobs')).values()
         r['minutes'] = sum(max(0, (j['done'] - j['start']).total_seconds()) for j in jobs if j['ran'] and j['start']) / 60
         saved = pages.get(r['id'], {})

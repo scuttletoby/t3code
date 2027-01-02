@@ -475,6 +475,10 @@ class Repo:
             self.open_items('pullRequests', read_links=True)
         return number in self._working
 
+    def forget_working(self):
+        """The next `working` reads the open pull requests again."""
+        self._working = None
+
     def finished_items(self, connection, since):
         """The issues closed (`issues`) or pull requests merged (`pullRequests`, not those from a fork) at or after
         `since` (an ISO time): [{kind, id, number, state, labels}]. Read newest-updated first and stopped at the first
@@ -797,6 +801,23 @@ class Sync:
             self._say(f'#{item["number"]}: its card is archived; left alone')
             return
         p = self._plan(item, found[1] if found else None, found[3] if found else {}, working, closed_at)
+        if p[0] or p[1]:
+            self._apply(meta, [(f'#{item["number"]}', item['id'], found, p)])
+            st = self.cfg['status']
+            if item['kind'] == 'Issue' and p[1].get(st['field']) == st['working'] and not self.dry:
+                self._still_working(item)
+
+    def _still_working(self, item):
+        """The pull request that made this run write `working` can have closed before the write. Its own run then takes
+        the newer status for a person's choice, so this run reads the open pull requests again and plans once more."""
+        self.repo.forget_working()
+        if self.repo.working(item['number']):
+            return
+        st = self.cfg['status']
+        meta, found = self.board.card(self.cfg, item['id'])
+        if not found or found[2] or found[1].get(st['field']) != st['working']:
+            return   # someone else has moved the card since
+        p = self._plan(item, found[1], {}, closed_at=True)   # {}: the status is this run's own, not a person's
         if p[0] or p[1]:
             self._apply(meta, [(f'#{item["number"]}', item['id'], found, p)])
 

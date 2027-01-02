@@ -29,6 +29,8 @@ For each day (a run belongs to the UTC day it was created), then a `total` row:
 | runs without jobs        | runs whose jobs could not be verified or were not read before a stop                                         |
 | jobs without queue time  | jobs read in a batch (`--jobs batch`): their hours count, their queue wait is not known                      |
 
+A day of which no run's jobs could be read yet has `unknown` CI hours (`null` in `--json`), never 0.
+
 Skipped jobs count nowhere; skipped runs count as runs but cost no request. `--json` prints the same numbers as one
 object (`days.<day>`, `days.total`), plus `jobs` (`rest` or `batch`), `incomplete`, `run_list_complete`,
 `cache_write_failed` and `cache_cleanup_failed` (see below).
@@ -134,10 +136,18 @@ from its answers' `X-RateLimit-*` headers (`X-RateLimit-Resource: graphql`) and 
 
 What a check run has: id, status, result, start and end, so CI hours, results and the scorecard's runner minutes and
 `green` are the same as with `rest`. What it lacks: the job's queue time (`created_at`) and runner (name and labels),
-so a batch-read job has no queue wait and counts under `jobs without queue time`; a job with no start never reached a
-runner. A run whose jobs page `rest` saved is read from that page (queue times stay). These runs still take one REST
-jobs page each: a re-run (a check run does not say its attempt), a run without `node_id`, one GraphQL does not find,
-and one with more than 100 jobs. A run's check runs are saved as one jobs page
+so a batch-read job has no queue wait and counts under `jobs without queue time`. A run whose jobs page `rest` saved is
+read from that page (queue times stay). These runs still take one REST jobs page each: a re-run (a check run does not
+say its attempt), a run without `node_id`, one GraphQL does not find, one with more than 100 jobs, and one with a
+cancelled job that has time between its start and its end. GitHub gives a job that was cancelled while it waited for a
+runner a start too, so only its REST job (the runner) says whether that time was running or waiting. Until that page is
+read, the run is one of the `runs without jobs`. A batch page an older version saved with such a job is refused the same
+way. These reads are inside the same limits as all others: a stop keeps what it read and the next run goes on.
+
+A job without a runner that did not end as cancelled (a check another tool added to the run) still counts its time in a
+batch, as a check run does not show the difference. `rest` and `enrich` give it no time.
+
+A run's check runs are saved as one jobs page
 (`.../runs/<id>/jobs?via=graphql#attempt=1`) once the run and every check run are completed.
 
 ## Scorecard: time and cost per delivered change
@@ -298,7 +308,8 @@ tags; it is only read. Its GitHub reads are the release list and the newest issu
   its changes count in the next release until the tag is fetched.
 - **Verified.** `--installs` is a t3-golive `journal.jsonl` (one per machine): a `verify` step done, or a `settle`
   naming the build the owner verified. `--smoke` is JSONL of `{"release", "at", "status": "passed"}`. Per file, in time
-  order, a switch up from the release before installs every release it skipped: they count at that switch. A file's
+  order, a switch up from the release before installs every release it skipped: they count at that switch, also a
+  recorded release that GitHub no longer lists. A file's
   first record counts only its own release, as what ran before it is not known. The earliest time wins, and a row once
   written stays when the journal is moved aside or trimmed. The same record twice changes nothing.
 - **Modules.** With `module`, one repository releases several modules (tags such as `mod-a/v1.2.3+iabc`), the
@@ -396,6 +407,10 @@ recorded missing pages.
   confirmed lost at the source use `lost --config "$CONFIG" --day YYYY-MM-DD` on the same reader.
   This stops automatic retries and leaves the gap visible. An explicit successful repair closes it.
   Empty, corrupted and older unsupported inputs do not certify zero activity.
+- A saved batch page with a cancelled job whose run time is not known (see "Busy repositories") opens its day: the
+  bucket counts the job under `unknownRunTime`, without seconds, and replaces the one that counted its waiting. `demand`
+  reads the run by REST when its day is in `--days` or comes up for repair, and the next scorecard closes the day.
+  Scorecard snapshots that are `final` are not made again by this: use `scorecard.py --day DAY` for each.
 - Batch-only jobs lack pool and queue data. To fill them separately run
   `"${reader[@]}" enrich --config "$CONFIG" --cache "$CACHE" --share-file "$SHARE" --max-requests 200`.
   This uses REST job pages only, resumes from saved pages and never repeats the list or GraphQL pass.

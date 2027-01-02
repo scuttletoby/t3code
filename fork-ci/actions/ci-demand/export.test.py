@@ -331,6 +331,50 @@ signal.pause()
         self.assertEqual(self.run_main('--installs', installs, '--installs', settled)[0], 0, self.err)
         self.assertEqual([(r['release'], r['at']) for r in self.rows('verified')], [('1.1', t(3, 9)), ('1.2', t(4, 7))])
 
+    def test_a_skipped_release_that_is_pruned_is_still_verified_by_the_next_switch(self):
+        self.history()
+        journal = self.jsonl('journal.jsonl', [verify(t(3, 6), '1.1')])
+        self.assertEqual(self.run_main('--installs', journal)[0], 0, self.err)
+        self.commit('feat: four (#10)', t(5))
+        self.git('tag', 'v1.3')
+        self.serve(releases=[release('v1.0', t(2, 5)), release('v1.1', t(3, 5)), release('v1.3', t(5, 5))])
+        journal = self.jsonl('journal.jsonl', [verify(t(3, 6), '1.1'), verify(t(5, 6), '1.3')])
+        self.assertEqual(self.run_main('--installs', journal)[0], 0, self.err)
+        self.assertEqual([(r['release'], r['at']) for r in self.rows('verified')],
+                         [('1.1', t(3, 6)), ('1.2', t(5, 6)), ('1.3', t(5, 6))])
+
+    def test_a_pruned_module_release_is_verified_with_and_without_its_tag_in_the_checkout(self):
+        self.modules()
+        passed = [{'release': 'mod-a/v1.0+i1', 'at': t(2, 3), 'status': 'passed'}]
+        self.assertEqual(self.run_main('--smoke', self.jsonl('smoke.jsonl', passed))[0], 0, self.err)
+        with open(self.routes) as f:
+            rels = json.load(f)[RELEASES]['body']
+        self.serve(releases=[r for r in rels if r['tag_name'] not in ('mod-a/v1.1+i1', 'mod-a/v1.2+i1')])
+        self.git('tag', '-d', 'mod-a/v1.1+i1')
+        passed.append({'release': 'mod-a/v1.3+i2', 'at': t(4, 7), 'status': 'passed'})
+        self.assertEqual(self.run_main('--smoke', self.jsonl('smoke.jsonl', passed))[0], 0, self.err)
+        # Never mod-a/v1.3+i1: its commit also has mod-b's tag, which did not pass.
+        self.assertEqual([(r['release'], r['at']) for r in self.rows('verified')], [
+            (f'mod-a/{v}', t(4, 7)) for v in ('v1.1+i1', 'v1.2+i1', 'v1.3+i2')])
+
+    def test_a_release_published_while_the_list_is_read_repeats_one_and_stops_nothing(self):
+        self.history()
+        others = [release(f'other-{n}', t(4, 6)) for n in range(98)]
+        pages = ([release('v1.2', t(4, 5)), *others, release('v1.1', t(3, 5))],
+                 [release('v1.1', t(3, 5)), release('v1.0', t(2, 5))])
+        self.serve(releases=pages[0])
+        with open(self.routes) as f:
+            routes = json.load(f)
+        routes[RELEASES.replace('&page=1', '&page=2')] = {'status': 200, 'body': pages[1]}
+        with open(self.routes, 'w') as f:
+            json.dump(routes, f)
+        code, doc = self.run_main()
+        self.assertEqual((code, doc and doc['releases']), (0, 3), self.err)
+        self.config['ciDemand']['export']['releaseTags'] = '^(?:v|other-)([0-9.]+)$'
+        self.serve(releases=[release('v1.1', t(3, 5)), release('other-1.1', t(3, 6))])
+        self.assertEqual(self.run_main()[0], 2)
+        self.assertIn('release id 1.1 of two tags', self.err)
+
     def modules(self):
         """Two modules released from one repository, a module's tags at times on one commit: a/1.0 and b/1.0 (the
         edge), a/1.1 (#2), b/1.1 (#3), a/1.2 (#4), a/1.3+i1 and b/1.3 on one commit (#5), a/1.3+i2 (#6, a rebuild of

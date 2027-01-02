@@ -47,10 +47,12 @@ def write_config(data):
 class Fake:
     """GitHub behind `gh`: issues and pull requests of o/r, their comments, and project 5 of o. Records which token
     each call used. `fail`: [(substring of the call, error text, times[, what a person does meanwhile])] makes matching
-    calls fail. Card values carry the time they were set (`now` for the fake's own writes)."""
+    calls fail. `during`: [(substring of the call, what happens on GitHub just before its answer)], each once. Card
+    values carry the time they were set (`now` for the fake's own writes)."""
 
     def __init__(self):
         self.items, self.comments, self.cards, self.calls, self.fail = {}, {}, {}, [], []
+        self.during = []
         self.next_card = 0
         self.page = 2      # board, list and comment pages, small so paging runs
         self.now = '2026-12-19T12:00:00Z'
@@ -84,6 +86,9 @@ class Fake:
     def __call__(self, args, token, stdin):
         text = ' '.join(args)
         self.calls.append((token, text))
+        for hook in [h for h in self.during if h[0] in text]:
+            self.during.remove(hook)
+            hook[1]()
         for k, (part, error, times, *meanwhile) in enumerate(self.fail):
             if part in text and times:
                 self.fail[k] = (part, error, times - 1, *meanwhile)
@@ -434,6 +439,25 @@ class Runs(unittest.TestCase):
         other.update(state='CLOSED')
         self.assertEqual(self.run('pr', 10)[0], 0)
         self.assertEqual([self.card(f'I{n}')['Status'] for n in (3, 4)], ['Todo'] * 2)
+
+    def test_two_pulls_of_one_issue_that_close_together_leave_no_card_on_working(self):
+        write = 'updateProjectV2ItemFieldValue'
+        for name, person, want in (('its own write', None, 'Todo'), ('a person moved the card', 'Blocked', 'Blocked')):
+            with self.subTest(name):
+                self.setUp()
+                self.gh.issue(3)
+                self.gh.card('I3', Status='Todo')
+                self.gh.pull(9, 'Part of #3: work', state='MERGED')
+                other = self.gh.pull(10, 'Part of #3: more')
+                self.gh.during.append((write, lambda: other.update(state='CLOSED', closed='2026-12-19T11:59:58Z')))
+                if person:   # the open pull requests are read for the second time after the write
+                    self.gh.during.append((write, lambda: self.gh.during.append(
+                        ('states: OPEN', lambda: self.card('I3').update(Status=person)))))
+                self.assertEqual(self.run('pr', 9)[0], 0)
+                self.assertEqual(self.card('I3')['Status'], want)
+                self.assertEqual(self.run('pr', 10)[0], 0)
+                self.assertEqual(self.card('I3')['Status'], want)
+                self.assertEqual(self.run('pr', 9), (0, 0))
 
     def test_working_label_holds_the_card_without_a_pull_scan(self):
         self.gh.issue(3, ['status:in-progress'])
