@@ -764,6 +764,32 @@ class Archive(unittest.TestCase):
                     )
         self.assertTrue(any(item["path"].endswith(".db") for item, _ in result))
 
+    def test_a_linked_file_is_refused_without_ending_the_walk(self):
+        outside = self.root / "outside"
+        outside.write_bytes(b"outside")
+        root = self.claude().parent.parent
+        conv = self.source("neon") / "conversations"
+        conv.mkdir()
+        ids = [ID.replace("2", n) for n in "3456"]
+        # A note in every project and the first database: the walk order does not matter.
+        for native in ids:
+            (root / native / "memory").mkdir(parents=True)
+            (root / native / "memory/note.md").hardlink_to(outside)
+            (root / native / f"{native}.jsonl").write_bytes(LINE.replace(ID.encode(), native.encode()))
+        (conv / f"{ID}.db").hardlink_to(outside)
+        (conv / f"{ID}.db-wal").write_bytes(b"")
+        with closing(sqlite3.connect(conv / f"{ID.replace('1', '9')}.db")) as db:
+            db.executescript("CREATE TABLE steps(x); CREATE TABLE trajectory_metadata_blob(data)")
+        for scan in (self.capture, self.check):
+            result = scan()
+            self.assertEqual(result["destinationItems"], 1 + len(ids) + 1)
+            self.assertGreater(result["unverified"], len(ids))  # Each link still fails the scan.
+        self.assertFalse([p for _, p in self.restored() if b"outside" in p.read_bytes()])
+        for native in ids:
+            (root / native / "memory/note.md").unlink()
+        # The notes no longer count, the linked database still does.
+        self.assertEqual(self.capture()["unverified"], result["unverified"] - len(ids))
+
     def t3(self):
         self.claude()
         root = self.source("t3", accounts={"assistant": "one"})
@@ -1107,6 +1133,12 @@ class Archive(unittest.TestCase):
         (project / "unknown.bin").write_bytes(b"x")
         refused(ID, other, skipped=1)
         (project / "unknown.bin").unlink()
+        note = self.root / "note"
+        note.write_bytes(b"x")
+        (project / "memory").mkdir()
+        (project / "memory/note.md").hardlink_to(note)
+        refused(ID, other, unverified=1)
+        (project / "memory/note.md").unlink()
         whole = (project / f"{other}.jsonl").read_bytes()
         (project / f"{other}.jsonl").write_bytes(whole[:-1])
         refused(ID, other, torn=1, unverified=1)

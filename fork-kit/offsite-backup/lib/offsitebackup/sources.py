@@ -94,6 +94,15 @@ def stamp(directory, name):
         return None
 
 
+def safe_stamp(directory, name, counts):
+    # A link is refused and counted. The walk goes on, so the files after it are still read.
+    try:
+        return stamp(directory, name)
+    except ERRORS:
+        counts["unverified"] += 1
+        return True
+
+
 @contextmanager
 def snapshot(directory, names, before):
     if os.name == "nt":
@@ -305,7 +314,7 @@ def collect(root, sub, scope, archive):
                     # A second UUID names a separate rollout sharing the session ID.
                     category, key = "sidecar", f"{key}_{match[2]}"
         elif kind == "claude" and re.fullmatch(r"[^/]+/memory/[^/]+\.md", path):
-            stamp(directory, name)
+            safe_stamp(directory, name, counts)
             continue
         elif kind == "claude" and SIDECAR.fullmatch(path) and not SECRET.search(name):
             category, key = "sidecar", path
@@ -314,7 +323,7 @@ def collect(root, sub, scope, archive):
         elif kind == "neon" and re.fullmatch(
             rf"conversations/{UUID}\.db-(?:wal|shm)", path
         ):
-            if not stamp(directory, name.rsplit("-", 1)[0]):
+            if not safe_stamp(directory, name.rsplit("-", 1)[0], counts):
                 counts["skipped"] += 1
             continue
         else:

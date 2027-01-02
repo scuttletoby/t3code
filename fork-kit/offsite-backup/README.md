@@ -211,6 +211,7 @@ Keep the configuration private, outside the checkout. For example, with invented
   substitute for the originals. Omit a root to declare unavailable coverage.
 - Claude includes project session JSONL, subagents, titles and supported tool results.
   Markdown documents directly in project memory folders are outside that inventory.
+  A linked file is refused and counts as `unverified`. The files after it are still read.
   Codex includes dated rollouts and flat archived rollouts. A move changes the restore
   path and retains a single identity. Compressed rollouts require temporary space
   for one decoded file and, on POSIX, the `zstd` executable. They restore as the original JSONL.
