@@ -270,8 +270,10 @@ HEAVY_COMMANDS = [
 
 # rule-guard's testCommands (#1538): Node and Python test runs. Where ruleGuard.testJobs is on (heavy works for this
 # machine's agents), each runs only as a heavy job (`heavy --kind <testKind> --mb <testMb> -- <command>`). A row's
-# "words" are read as heavyCommands' are (globs allowed after the first word; flags may stand between them)
-TEST_COMMANDS = [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
+# "words" are read as heavyCommands' are (globs allowed after the first word; flags may stand between them). A row of
+# these three lists may name its own "kind" and "mb" for the fix. #2840: `playwright test` takes 0.5 GB a worker (1.9 GB
+# with four, one worker per two cores by default), so the small price of a unit test does not fit it.
+TEST_COMMANDS = [{'words': ['playwright', 'test'], 'kind': 'test.playwright', 'mb': 2304}] + [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
     {'words': ['vp', 'test']}, {'words': ['bun', 'test']}, {'words': ['deno', 'test']}, {'words': ['node', '--test']},
 ] + [{'words': [py, *rest]} for py in ('python', 'python3', 'python3.*')
      for rest in (['-m', 'pytest'], ['-m', 'unittest'], ['*.test.py'], ['test_*.py'], ['*/test_*.py'],
@@ -280,7 +282,13 @@ TEST_COMMANDS = [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', '
 # type check where the lint config has typeAware). Where ruleGuard.typecheckJobs is on, each runs only as a heavy job
 # (`heavy --kind <typecheckKind> -- <command>`: no --mb, the kind's learned need). 12-18: a plain `heavy npx
 # effect-tsgo tsc` grew to 12 GB; plain heavy reserves and learns nothing, so it started with 2.5 GB free.
-TYPECHECK_COMMANDS = [{'words': [w]} for w in ('tsc', 'tsgo', 'tsrs', 'vue-tsc')] + [
+# #2840: a lint of named files has a kind of its own (one file 0.4 to 1.3 GB, 25 files 2.3 GB), or it would reserve what
+# the whole repo's type check needs (6 GB). The fork's two scripts that lint are rows by name: in a checkout from before
+# #2840 they start it bare.
+LINT_FILES = {'kind': 'typecheck.files', 'mb': 1536}
+TYPECHECK_COMMANDS = [{'words': [*pre, 'vp', 'lint', '*.ts*'], **LINT_FILES} for pre in ([], ['effect-tsgo'])] + [
+    {'words': ['node', '*lint-staged.ts'], **LINT_FILES},
+    {'words': ['node', '*check-changed.ts'], 'kind': 'typecheck.changed', 'mb': 5248}] + [{'words': [w]} for w in ('tsc', 'tsgo', 'tsrs', 'vue-tsc')] + [
     {'words': ['effect-tsgo', w]} for w in ('tsc*', 'tsrs*', 'oxlint')] + [
     {'words': ['oxlint', '--type-aware']}] + [
     {'words': [*pre, 'vp', w]} for pre in ([], ['effect-tsgo']) for w in ('check', 'lint')] + [
@@ -288,7 +296,11 @@ TYPECHECK_COMMANDS = [{'words': [w]} for w in ('tsc', 'tsgo', 'tsrs', 'vue-tsc')
 # rule-guard's renderCommands (#3131): renders without a window, which can take many GB. Where ruleGuard.renderJobs is on,
 # each runs only as a heavy job (`heavy --kind <renderKind> --mb <renderMb> -- <command>`), also when a shell script the
 # command runs starts it. A row's first word is the program, its other words stand anywhere before a `--`.
-RENDER_COMMANDS = [{'words': ['blender', '-b']}, {'words': ['blender', '--background']}]
+# #2840: headless Chrome too (one page 0.3 to 0.5 GB; several at once, or a loop of them, took 6 GB).
+RENDER_COMMANDS = [{'words': ['blender', '-b']}, {'words': ['blender', '--background']}] + [
+    {'words': words, 'kind': 'render.page', 'mb': 640} for words in (
+        *([w, '--headless*'] for w in ('chrome', 'google-chrome', 'google-chrome-stable', 'chromium',
+                                       'chromium-browser')), ['chrome-headless-shell'])]
 KIND_RE = re.compile(r'^(?=.{1,40}\Z)[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)*\Z')   # heavy_queue.KIND_RE
 
 
@@ -318,6 +330,18 @@ def _heavy_problem(k, v):
     if not all(isinstance(f, str) and re.match(r'^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$', f) for f in v.get('scopedBy', [])):
         return f'entry {k}: "scopedBy" must be options like --workspace'
     return None
+
+
+def _job_problem(k, v):
+    """The problem of one testCommands, typecheckCommands or renderCommands row: a heavyCommands row that may name the
+    heavy "kind" and "mb" of its own fix (#2840), or None."""
+    if not isinstance(v, dict):
+        return _heavy_problem(k, v)
+    if 'kind' in v and not (isinstance(v['kind'], str) and KIND_RE.match(v['kind'])):
+        return f'entry {k}: "kind" must be a heavy kind (lower-case letters, digits, _ -, dotted segments)'
+    if 'mb' in v and not (type(v['mb']) is int and v['mb'] > 0):
+        return f'entry {k}: "mb" must be a whole number above 0'
+    return _heavy_problem(k, {key: x for key, x in v.items() if key not in ('kind', 'mb')})
 
 
 def _budget_problem(k, v):
@@ -679,8 +703,8 @@ def _record_problem(k, v):
 
 
 ROW_CHECKS = {'refuseScripts': _row_problem, 'projects': _project_problem, 'records': _record_problem,
-              'heavyCommands': _heavy_problem, 'testCommands': _heavy_problem,
-              'typecheckCommands': _heavy_problem, 'renderCommands': _heavy_problem,
+              'heavyCommands': _heavy_problem, 'testCommands': _job_problem,
+              'typecheckCommands': _job_problem, 'renderCommands': _job_problem,
               'refuseCommands': _command_row_problem, 'files': _budget_problem}
 
 

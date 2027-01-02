@@ -1,0 +1,8 @@
+{
+  "why": "#2840: the commit hook's type-aware lint took 1 to 3 GB a commit outside any memory queue. CI's Lint job runs the same rules on every pull request, so the hook lints without type information (T3_STAGED_LINT, read in vite.config.ts) and does not report a directive of a rule it did not run.",
+  "added": [
+    "// Fork: no type information in the hook (1 to 3 GB a commit). CI's Lint job runs the type-aware rules.",
+    "env.T3_STAGED_LINT = \"1\";",
+    "\"--report-unused-disable-directives-severity=off\", // Fork: a type-aware rule's directive looks unused here."
+  ]
+}

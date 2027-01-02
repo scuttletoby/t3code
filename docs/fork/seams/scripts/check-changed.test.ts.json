@@ -1,6 +1,7 @@
 {
-  "why": "check:changed imports notForkOwned from .github/scripts/fork-owned-paths.cjs (docs/fork/seams/scripts/check-changed.ts.json). The launcher fixture copies only the files check-changed.ts loads into a throw-away repository, so the fork's line copies that script too; without it the script stops on a missing module before any step. The fixture has no .github/fork-owned-paths.txt, so every changed path stays, as upstream's detector had them. Drop this line with the check-changed.ts seam. Also #2546 (#2518, part of #2333 list-only seam sync): adds launcherFixture hang hooks and a regression test proving check:changed stops every step when its caller exits without forwarding a signal.",
+  "why": "check:changed imports notForkOwned from .github/scripts/fork-owned-paths.cjs (docs/fork/seams/scripts/check-changed.ts.json). The launcher fixture copies only the files check-changed.ts loads into a throw-away repository, so the fork's line copies that script too; without it the script stops on a missing module before any step. The fixture has no .github/fork-owned-paths.txt, so every changed path stays, as upstream's detector had them. Drop this line with the check-changed.ts seam. Also #2546 (#2518, part of #2333 list-only seam sync): adds launcherFixture hang hooks and a regression test proving check:changed stops every step when its caller exits without forwarding a signal. #2840: the fixture copies fork-heavy-run.ts, which check-changed.ts imports.",
   "added": [
+    "\"scripts/fork-heavy-run.ts\",",
     "\".github/scripts/fork-owned-paths.cjs\",",
     "import * as HostProcess from \"@t3tools/shared/HostProcess\";",
     "if (process.env.HANG_STEP === args[0]) {",

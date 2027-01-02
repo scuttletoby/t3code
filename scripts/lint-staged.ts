@@ -8,6 +8,8 @@ import * as NodePath from "node:path";
 
 const { NODE_PATH: _mainCheckoutPackages, ...env } = process.env;
 const root = NodePath.join(import.meta.dirname, "..");
+// Fork: no type information in the hook (1 to 3 GB a commit). CI's Lint job runs the type-aware rules.
+env.T3_STAGED_LINT = "1";
 const result = NodeChildProcess.spawnSync(
   process.execPath,
   [
@@ -15,6 +17,7 @@ const result = NodeChildProcess.spawnSync(
     "vp",
     "lint",
     "--no-error-on-unmatched-pattern",
+    "--report-unused-disable-directives-severity=off", // Fork: a type-aware rule's directive looks unused here.
     ...process.argv.slice(2),
   ],
   { cwd: root, env, stdio: "inherit" },
