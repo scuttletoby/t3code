@@ -10,6 +10,9 @@
 Facts only, no decision: what counts as a stalled or full machine is fork-ci-rerun.py's, from its config. The numbers:
 - the machine's memory pressure (/proc/pressure/memory, PSI): the share of the job's time that some or all tasks
   waited for memory (from the `total` counters), and the 10 s, 60 s and 300 s averages at the end;
+- the same share for the disk and the processor (/proc/pressure/io and cpu), in the log line only, not in the note
+  (#3381): with them a job that stood still for minutes shows whether the disk did it. A machine its host paused
+  shows neither;
 - /proc/meminfo's available memory and swap in use, and /proc/vmstat's OOM kill count since `start`;
 - the job's own cgroup (v2) and each ancestor with a memory limit (the box the job runs in: a systemd slice or
   unit with MemoryHigh or MemoryMax): limit, use, and memory.events' high, max and oom_kill since `start`, and its
@@ -106,6 +109,7 @@ def sample(proc='/proc', root='/sys/fs/cgroup', now=time.time):
     vm = keyed(read(os.path.join(proc, 'vmstat'))) or {}
     return {'t': now(), 'boot': (read(os.path.join(proc, 'sys/kernel/random/boot_id')) or '').strip() or None,
             'psi': psi(read(os.path.join(proc, 'pressure/memory'))),
+            'io': psi(read(os.path.join(proc, 'pressure/io'))), 'cpu': psi(read(os.path.join(proc, 'pressure/cpu'))),
             'mem_kb': keyed(read(os.path.join(proc, 'meminfo'))), 'oom_kill': vm.get('oom_kill'),
             'cgroups': cgroups(proc, root)}
 
@@ -126,12 +130,24 @@ def mb(n):
     return None if n is None else n // (1024 * 1024)
 
 
-def numbers(start, end):
-    """The note: what fork-ci-rerun.py reads. Every 'since start' number is null without a usable start sample."""
+def since(start, end):
+    """(start, seconds) of a start sample usable with `end` (same boot, earlier), or ({}, None)."""
     t = start.get('t') if isinstance(start, dict) else None
     same = isinstance(t, (int, float)) and start.get('boot') == end.get('boot') and end['t'] > t
-    start = start if same else {}
-    seconds = end['t'] - t if same else None
+    return (start, end['t'] - t) if same else ({}, None)
+
+
+def waits(start, end):
+    """The disk and processor shares, for the log line only."""
+    start, seconds = since(start, end)
+    return {name: share(start.get(key), end.get(key), kind, seconds)
+            for name, key, kind in (('io_full', 'io', 'full'), ('io_some', 'io', 'some'), ('cpu_some', 'cpu', 'some'))}
+
+
+def numbers(start, end):
+    """The note: what fork-ci-rerun.py reads. Every 'since start' number is null without a usable start sample."""
+    start, seconds = since(start, end)
+    same = seconds is not None
     psi_end, mem = end.get('psi') or {}, end.get('mem_kb') or {}
     full, some = psi_end.get('full') or {}, psi_end.get('some') or {}
     swap = (mem['SwapTotal'] - mem['SwapFree']) // 1024 if 'SwapTotal' in mem and 'SwapFree' in mem else None
@@ -153,12 +169,13 @@ def numbers(start, end):
     return {'seconds': None if seconds is None else int(seconds), 'host': host, 'cgroups': boxes}
 
 
-def line(status, n):
+def line(status, n, w):
     h = n['host']
     out = [f'fork-ci-pressure: job {status}', f'{n["seconds"]} s since start' if n['seconds'] is not None
            else 'no start sample (numbers since start unknown)',
            f'memory stall full {h["full_share"]}% some {h["some_share"]}% of the job',
            f'full avg10/60/300 {h["full_avg10"]}/{h["full_avg60"]}/{h["full_avg300"]}%',
+           f'disk stall full {w["io_full"]}% some {w["io_some"]}%, CPU wait some {w["cpu_some"]}% of the job',
            f'available {h["available_mb"]} MB, swap used {h["swap_used_mb"]} MB, OOM kills {h["oom_kill"]}']
     for c in n['cgroups']:
         out.append(f'cgroup {c["path"]}: high {c["high_mb"]} MB max {c["max_mb"]} MB use {c["current_mb"]} MB, '
@@ -189,9 +206,10 @@ def main(argv, env=os.environ, out=sys.stdout, proc='/proc', root='/sys/fs/cgrou
             start = json.loads(read(path) or 'null')
         except ValueError:
             start = None
-        n = numbers(start if isinstance(start, dict) else {}, now_sample)
+        start = start if isinstance(start, dict) else {}
+        n = numbers(start, now_sample)
         status = (env.get('JOB_STATUS') or 'unknown').strip()
-        print(line(status, n), file=out)
+        print(line(status, n, waits(start, now_sample)), file=out)
         if status != 'success':
             note = json.dumps({'status': status, **n}, separators=(',', ':'), sort_keys=True)
             print(f'::notice title={NOTE_TITLE}::{command(NOTE_HEAD + note)}', file=out)
