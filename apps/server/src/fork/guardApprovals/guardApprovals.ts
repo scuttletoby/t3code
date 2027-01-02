@@ -68,6 +68,8 @@ export interface GuardApprovalsWorld {
     requestId: string,
     text: string,
   ) => Effect.Effect<GuardNotify>;
+  /** Whether the thread stopped and waits for a request nobody asked for (an older guard kit's). */
+  readonly stoppedToWait?: (request: GuardRequest) => Effect.Effect<boolean>;
   /** The longest message `notify` sends whole. */
   readonly textMax: number;
 }
@@ -166,14 +168,28 @@ export const openRequests = (read: Extract<RequestsRead, { readonly ok: true }>,
   return { pending, skipped };
 };
 
+/**
+ * The requests that are cards (issue 3377): an agent asked for them, or an older guard kit filed them
+ * by itself and their thread stopped and waits. A refusal alone is the agent's business.
+ */
+export const cardsOnly = (
+  requests: ReadonlyArray<GuardRequest>,
+  stoppedToWait: (request: GuardRequest) => Effect.Effect<boolean> = () => Effect.succeed(true),
+) =>
+  Effect.filter(requests, (request) =>
+    request.ask !== null ? Effect.succeed(true) : stoppedToWait(request),
+  );
+
 export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function* (
   store: Pick<GuardApprovalsStore, "read">,
-  world: Pick<GuardApprovalsWorld, "shell" | "startedBy" | "projectTitles">,
+  world: Pick<GuardApprovalsWorld, "shell" | "startedBy" | "projectTitles" | "stoppedToWait">,
   now: number,
 ) {
   const read = yield* store.read;
   if (!read.ok) return { state: "unreadable", issue: read.issue } satisfies GuardApprovals;
-  const { pending, skipped } = openRequests(read, now);
+  const open = openRequests(read, now);
+  const { skipped } = open;
+  const pending = yield* cardsOnly(open.pending, world.stoppedToWait);
   const shown = pending.slice(0, LIST_MAX);
   const shells = cachedShells(world);
   const askingThreads = yield* Effect.forEach(shown, ({ threadId }) =>
@@ -214,6 +230,9 @@ export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function
         commandSha256: request.commandSha256,
         cwd: request.cwd,
         reason: request.reason,
+        ...(request.ask === null
+          ? {}
+          : { why: request.ask.why, ...(request.ask.tried ? { tried: request.ask.tried } : {}) }),
         createdAt: request.createdAt,
         threadId: request.threadId,
         threadTitle: asking?.title ?? null,
@@ -592,6 +611,28 @@ export const withdrawGuardRequest = Effect.fn("fork.guardApprovals.withdraw")(fu
       return (yield* store.request(id)).type === "none"
         ? ("withdrawn" as const)
         : ("unreadable" as const);
+    }),
+  );
+});
+
+/** One thread's open cards for refused commands at most, as the steps (needsYouSteps.ts). */
+const MAX_ASKED_PER_THREAD = 5;
+
+/** An agent asks the owner for a command a guard refused it, under the lock a tap takes. */
+export const askForRefused = Effect.fn("fork.guardApprovals.ask")(function* (
+  store: Pick<GuardApprovalsStore, "ask" | "ledger" | "read">,
+  input: Parameters<GuardApprovalsStore["ask"]>[0],
+) {
+  if (!isGuardApprovalId(input.id)) return "unknown" as const;
+  return yield* deciding.withPermits(1)(
+    Effect.gen(function* () {
+      if ((yield* store.ledger(input.id)).type !== "none") return "decided" as const;
+      const read = yield* store.read;
+      if (!read.ok) return yield* Effect.fail(read.issue);
+      const mine = openRequests(read, input.now).pending.filter(
+        (each) => each.threadId === input.threadId && each.ask !== null && each.id !== input.id,
+      );
+      return mine.length >= MAX_ASKED_PER_THREAD ? ("full" as const) : yield* store.ask(input);
     }),
   );
 });

@@ -1,6 +1,7 @@
 {
   "015b51f934e60310": [["lines"], " Zeilen"],
   "01f9121ad52ab43b": ["Der Ordner mit den Anfragen der Wächter ist nicht lesbar: ", ["issue"]],
+  "0b9a93d21198711a": "Was der Agent sonst versucht hat:",
   "0cb03483611df67c": [
     "Bis dahin wartet ",
     {
@@ -44,6 +45,7 @@
   "2b7d5234a4f581de": "wartet seit 1 Tag",
   "2e53db20632e7978": "Die Anfragen der Wächter konnten nicht gelesen werden (die Maschine ist offline oder nutzt ein älteres T3).",
   "311a221cf60bf4d2": [["count"], " Empfehlungen annehmen"],
+  "31d9cdd3f3f84140": "Nicht gespeichert. Versuche es noch einmal.",
   "32b9a8aee18479fd": "Wird gepostet …",
   "39e74f726b08b618": "Noch einmal prüfen: Die Frage nennt zu viele Issues und Dateien, um alle zu prüfen.",
   "3d1757e5e1c71f86": ["Nur die neuesten ", ["limit"], " offenen Issues wurden geprüft."],
@@ -77,6 +79,7 @@
   "5a4cbabc65786024": ["Öffne Einstellungen → Verbindungen auf ", ["machine"], "."],
   "5de55a5be6721538": "Nicht gepostet: Diese Frage ist schon beantwortet.",
   "5f6bda97ed03d9ec": "Schon vorher abgelehnt: Diese Entscheidung gilt.",
+  "61abca5e4391c937": ["Angefragt von ", ["thread"], " auf ", ["machine"]],
   "61b982b601f022d8": "Noch einmal prüfen: Seit dieser Frage kann sich etwas geändert haben.",
   "63a6e6f43bf1dfcb": "Nichts wartet auf dich.",
   "64198194d6366afc": "Nicht gepostet: Die Frage hat sich geändert. Lies sie zuerst noch einmal.",
@@ -91,6 +94,7 @@
   "719a3ba7f1191387": [["count"], " Sachen warten auf dich"],
   "73a48d391e30f558": ["wartet seit ", ["count"], " Min."],
   "73f70a205799532f": "Ganzen Befehl zeigen, um ihn zu genehmigen",
+  "7466cd815db7c53e": ["Angefragt von ", ["thread"]],
   "753d7c343e466fe5": "Starte T3 Code dort danach neu.",
   "796f4529dfb64795": [["count"], " halten gerade Arbeit auf"],
   "79c92b2ba4a97703": ["Nicht gesendet: ", ["problem"]],
@@ -116,8 +120,10 @@
   "9c97dabd1ebce7be": ["Noch einmal prüfen: ", ["issue"], " wurde nach dieser Frage entschieden."],
   "9ef8406d8f45e846": [["count"], " weitere Anfragen warten; entscheide zuerst diese."],
   "a4aa1d903043dd59": ["Gib „", ["thread"], "“ einen Kopplungscode für „", ["label"], "“"],
+  "a5bf95499c07acf1": "Ohne das steht still:",
   "a6aab0204119b0c4": ["Die Verknüpfung endet in ", ["count"], " Tagen"],
   "a7b237ea07c75137": ["Bis dahin läuft keine ", ["provider"], "-Arbeit auf ", ["machine"]],
+  "a881f20ee1d07f09": "Als erledigt markieren",
   "a98104eb15d946e8": ["Beantworte die Frage in „", ["thread"], "“"],
   "ab7d503a405b6c6a": "Stoppen",
   "abe3fe0f6f3bd800": "Diese Maschine konnte ihre Liste der Schritte nicht lesen oder speichern.",
@@ -139,6 +145,13 @@
   "cdeb20524193cd43": "Antwort posten",
   "d0d91ad3bac47ea6": ["Nicht gepostet: ", ["problem"]],
   "d1004d2626191a03": ["wartet seit ", ["count"], " Std."],
+  "d163d61b1116bec0": [
+    "Angefragt von ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "d2cc512708205db1": "Einige Antworten konnten nicht neu geprüft werden. Diese Fragen nutzen die zuletzt bekannten Antworten.",
   "d2ebeef61d64f220": "Als erledigt markiert",
   "d2fbf5796a829c67": "Ein Schritt, den nur du machen kannst",

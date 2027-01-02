@@ -16,6 +16,7 @@ import type { ReactNode } from "react";
 
 import { Button } from "../../ui/button";
 import { StepInstructions } from "../ownerQuestions/StepInstructions";
+import { StepFrom } from "./StepFrom";
 import { ComposerBanner } from "../../chat/ComposerBanner";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
 
@@ -213,6 +214,7 @@ function stepItem(
         <ChevronDownIcon className={expanded ? "size-3 shrink-0 rotate-180" : "size-3 shrink-0"} />
       </button>
     ),
+    description: <StepFrom entry={entry} />,
     actions: (
       <Button type="button" variant="ghost" size="xs" onClick={() => controls?.later(entry)}>
         Not now
@@ -223,10 +225,6 @@ function stepItem(
         <div className="flex min-w-0 flex-col gap-2 ps-7 pe-2 text-xs wrap-anywhere">
           {entry.why ? <p>{entry.why}</p> : null}
           <StepInstructions link={entry.link} code={entry.code} />
-          <p className="text-muted-foreground">
-            {entry.task ? `From ${entry.task} · ` : null}
-            {machineName(entry)}
-          </p>
           {answer?.card}
         </div>
       </ComposerBanner.Scroll>

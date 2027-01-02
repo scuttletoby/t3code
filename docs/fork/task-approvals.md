@@ -60,17 +60,49 @@ The rules read only the records at the time of the call; they keep no state of t
 that runs again sends the same command id; one that stops half-way has sent nothing or one command;
 an old task with no run marked owns only its original run; empty records refuse.
 
+## Cards for the owner
+
+A card is for the owner only when work stops without them (issue 3377). One rule decides for a step
+(`needs_you_step`) and for a command a guard refused
+(`apps/server/src/fork/needsYou/ownerAsk.ts`), from the fields of the call, never from words in a
+text:
+
+- The agent says what stops (`blocks`: `this_task`, or `more` when other work needs it too, such as a
+  sign-in), which work that is (`why`) and what would make the card unnecessary (`until`).
+- `blocks: "nothing"`, or a caller whose task was cancelled, makes no card. The text goes to the thread
+  that started the helper instead.
+- **A refusal is no card.** The guard kit keeps the refused command in `guard-approvals/refused/`. It
+  becomes a card when its own thread calls `needs_you_step` with `request` (the id in the refusal) and
+  also `tried`. The request then goes to `requests/`, and the owner's yes works as before: once, for
+  exactly that command.
+
+The parent hears of each card once (`taskCards.ts`, `linkedCardsNote.ts`): as a line inside its
+running turn, and in the helper's result. An idle parent is not woken. The card needs the owner, and a
+wake makes the parent read its whole conversation again; its next turn gets the line within seconds. A
+provider that cannot take a message between two steps hears it in the result. A linked helper's cards
+come with `GET /api/fork/task-prompts`; a machine from before this says nothing of them, and its cards
+still show to the owner.
+
 ## Cards nobody waits for
 
 Provider approvals, questions and secrets end with their run. A guard card and a step outlive it, so
-they need their own end (`apps/server/src/fork/guardApprovals/guardRequester.ts`, `openCards.ts`):
+they need their own end (`guardApprovals/guardRequester.ts`, `openCards.ts`):
 
-- A guard card leaves only on proof that nobody waits. An ended task alone is no proof: a helper
-  told to "end your turn, T3 wakes you" has an ended task and still waits. It must also have used a
-  tool again after it read the refusal, and its last message must not name the request.
-- A step stays when its task ends, because the person's action may still be needed. It leaves with
-  Done, when its chat is archived or deleted, or when an agent takes it back.
+- A card leaves by itself only on proof: its task was cancelled, or its task ended and went on without
+  it. An ended task alone is no proof: a helper told to "end your turn, T3 wakes you" has an ended task
+  and still waits. It must have used a tool again after it read the answer to its ask (looking at the
+  card or waiting does not count), and its last message must not name the card. After a compaction, a
+  handoff or a fresh session the thread may have forgotten the card, so that proves nothing.
+- That holds for a guard card and for a step with `blocks: "this_task"`. A step that other work needs
+  too, and a step from before this rule, leaves only with Done, when its chat is archived or deleted,
+  or when an agent takes it back.
 - An agent may take back a card of its own thread or of a thread below it (helpers, and
   sub-orchestrators by their mark), never one of a fork or of a thread it only launched.
 - Taking back and a person's tap use one lock, and the first one stands. Taking back only removes
   the request file, so no order of the two can let a command run without the person's yes.
+- A take-back for a linked machine that is away is kept in `card-withdrawals.json` and sent once the
+  machine answers, for up to 7 days. The agent is told that it waits.
+
+An older guard kit still files a request for each refusal. The server shows such a request only once
+its thread has stopped and nothing proves it went on. A newer kit with an older server shows no card
+for a refusal; `needs_you_step` without `request` then makes a plain step card, without Allow.

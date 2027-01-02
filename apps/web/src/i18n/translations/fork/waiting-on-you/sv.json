@@ -1,6 +1,7 @@
 {
   "015b51f934e60310": [["lines"], " rader"],
   "01f9121ad52ab43b": ["Mappen med vakternas begäranden kan inte läsas: ", ["issue"]],
+  "0b9a93d21198711a": "Annat som agenten har provat:",
   "0cb03483611df67c": [
     "Tills dess väntar ",
     {
@@ -44,6 +45,7 @@
   "2b7d5234a4f581de": "har väntat i 1 dag",
   "2e53db20632e7978": "Vakternas begäranden kunde inte läsas (datorn är offline eller kör ett äldre T3).",
   "311a221cf60bf4d2": ["Godta ", ["count"], " rekommendationer"],
+  "31d9cdd3f3f84140": "Inte sparat. Försök igen.",
   "32b9a8aee18479fd": "Publicerar …",
   "39e74f726b08b618": "Kontrollera igen: frågan nämner för många ärenden och filer för att kontrollera alla.",
   "3d1757e5e1c71f86": ["Bara de ", ["limit"], " senaste öppna ärendena kontrollerades."],
@@ -77,6 +79,7 @@
   "5a4cbabc65786024": ["Öppna Inställningar → Anslutningar på ", ["machine"], "."],
   "5de55a5be6721538": "Inte publicerat: den här frågan är redan besvarad.",
   "5f6bda97ed03d9ec": "Avböjdes tidigare: det beslutet gäller.",
+  "61abca5e4391c937": ["Begärt av ", ["thread"], " på ", ["machine"]],
   "61b982b601f022d8": "Kontrollera igen: något kan ha ändrats sedan den här frågan.",
   "63a6e6f43bf1dfcb": "Inget väntar på dig.",
   "64198194d6366afc": "Inte publicerat: frågan har ändrats. Läs den igen först.",
@@ -91,6 +94,7 @@
   "719a3ba7f1191387": [["count"], " saker väntar på dig"],
   "73a48d391e30f558": ["har väntat i ", ["count"], " min"],
   "73f70a205799532f": "Visa hela kommandot för att godkänna det",
+  "7466cd815db7c53e": ["Begärt av ", ["thread"]],
   "753d7c343e466fe5": "Starta sedan om T3 Code där.",
   "796f4529dfb64795": [["count"], " stoppar arbete nu"],
   "79c92b2ba4a97703": ["Skickades inte: ", ["problem"]],
@@ -116,8 +120,10 @@
   "9c97dabd1ebce7be": ["Kontrollera igen: ", ["issue"], " avgjordes efter den här frågan."],
   "9ef8406d8f45e846": [["count"], " till väntar; besluta om de här först."],
   "a4aa1d903043dd59": ["Ge ”", ["thread"], "” en parkopplingskod för ”", ["label"], "”"],
+  "a5bf95499c07acf1": "Står still utan det:",
   "a6aab0204119b0c4": ["Länken upphör om ", ["count"], " dagar"],
   "a7b237ea07c75137": ["Tills dess körs inget ", ["provider"], "-arbete på ", ["machine"]],
+  "a881f20ee1d07f09": "Markera som klart",
   "a98104eb15d946e8": ["Svara på frågan i ”", ["thread"], "”"],
   "ab7d503a405b6c6a": "Stoppa",
   "abe3fe0f6f3bd800": "Den datorn kunde inte läsa eller spara sin lista med steg.",
@@ -139,6 +145,13 @@
   "cdeb20524193cd43": "Publicera svar",
   "d0d91ad3bac47ea6": ["Inte publicerat: ", ["problem"]],
   "d1004d2626191a03": ["har väntat i ", ["count"], " h"],
+  "d163d61b1116bec0": [
+    "Begärt av ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "d2cc512708205db1": "Vissa svar kunde inte kontrolleras igen. De frågorna använder de senast kända svaren.",
   "d2ebeef61d64f220": "Markerat som klart",
   "d2fbf5796a829c67": "Ett steg som bara du kan göra",

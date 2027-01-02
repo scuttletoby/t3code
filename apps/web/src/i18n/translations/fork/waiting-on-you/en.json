@@ -1,6 +1,7 @@
 {
   "015b51f934e60310": [["lines"], " lines"],
   "01f9121ad52ab43b": ["The guard approvals folder cannot be read: ", ["issue"]],
+  "0b9a93d21198711a": "Other ways the agent tried:",
   "0cb03483611df67c": [
     "Until then",
     " ",
@@ -49,6 +50,7 @@
   "2b7d5234a4f581de": "waiting 1 day",
   "2e53db20632e7978": "The guard approvals could not be read (the machine is offline, or runs an older T3).",
   "311a221cf60bf4d2": ["Accept ", ["count"], " recommendations"],
+  "31d9cdd3f3f84140": "Not saved. Try again.",
   "32b9a8aee18479fd": "Posting…",
   "39e74f726b08b618": "Check again: it names too many issues and files to check them all.",
   "3d1757e5e1c71f86": ["Only the newest ", ["limit"], " open issues were checked for questions."],
@@ -83,6 +85,7 @@
   "5a4cbabc65786024": ["Open Settings → Connections on ", ["machine"], "."],
   "5de55a5be6721538": "Not posted: this question was answered already.",
   "5f6bda97ed03d9ec": "Declined earlier: that decision stands.",
+  "61abca5e4391c937": ["Asked by ", ["thread"], " on ", ["machine"]],
   "61b982b601f022d8": "Check again: things may have changed since this was asked.",
   "63a6e6f43bf1dfcb": "Nothing is waiting on you.",
   "64198194d6366afc": "Not posted: the question changed. Read it again first.",
@@ -97,6 +100,7 @@
   "719a3ba7f1191387": [["count"], " things wait on you"],
   "73a48d391e30f558": ["waiting ", ["count"], " min"],
   "73f70a205799532f": "Show the whole command to approve it",
+  "7466cd815db7c53e": ["Asked by ", ["thread"]],
   "753d7c343e466fe5": "Then restart T3 Code there.",
   "796f4529dfb64795": [["count"], " stop work now"],
   "79c92b2ba4a97703": ["Not sent: ", ["problem"]],
@@ -122,8 +126,10 @@
   "9c97dabd1ebce7be": ["Check again: ", ["issue"], " was decided after this was asked."],
   "9ef8406d8f45e846": [["count"], " more requests wait; decide these first."],
   "a4aa1d903043dd59": ["Give “", ["thread"], "” a pairing code for “", ["label"], "”"],
+  "a5bf95499c07acf1": "Stops without it:",
   "a6aab0204119b0c4": ["The link ends in ", ["count"], " days"],
   "a7b237ea07c75137": ["Until then no ", ["provider"], " work runs on ", ["machine"]],
+  "a881f20ee1d07f09": "Mark done",
   "a98104eb15d946e8": ["Answer the question in “", ["thread"], "”"],
   "ab7d503a405b6c6a": "Stop",
   "abe3fe0f6f3bd800": "That machine could not read or write its list of steps.",
@@ -145,6 +151,14 @@
   "cdeb20524193cd43": "Post answer",
   "d0d91ad3bac47ea6": ["Not posted: ", ["problem"]],
   "d1004d2626191a03": ["waiting ", ["count"], " h"],
+  "d163d61b1116bec0": [
+    "Asked by",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "d2cc512708205db1": "Some answers couldn’t be checked again. Those questions use the last known answers.",
   "d2ebeef61d64f220": "Marked done",
   "d2fbf5796a829c67": "A step only you can take",
