@@ -245,6 +245,15 @@ class Marker(Base):
         self.assertIn('not T3\'s handoff request', out['reason'])
         self.assert_passed(self.stop(busy=False, event=dict(ev, stop_hook_active=True)))
 
+    def test_notes_asked_by_a_refused_call_pass_and_a_quote_of_it_does_not(self):
+        """#3250: T3 moves a long turn by refusing its tool calls; the refusal asks for the notes."""
+        said = f'PreToolUse:Read hook error: T3 did not run this.\n\nStart the reply with this line, alone: {self.M}'
+        call = lambda **more: {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'content': said, **more}]}}
+        notes = ('Read the parts.', f'{self.M}\nRead 1 to 4.')
+        self.assert_passed(self.stop(busy=False, event=self.turn(*notes, call(is_error=True))))
+        r = self.stop(busy=False, event=self.turn(*notes, call()))
+        self.assertEqual(json.loads(r.stdout)['decision'], 'block', r.stderr)
+
     def test_the_handoff_turn_and_normal_replies_pass(self):
         ask = f'T3 is about to move this thread.\n\nStart your reply with this line, alone: {self.M}'
         feedback = {'type': 'user', 'message': {'content': 'Stop hook feedback: a background command runs'}}

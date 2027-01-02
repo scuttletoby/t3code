@@ -1,0 +1,7 @@
+{
+  "why": "#3250: A working turn's size is stored at once near its compact point, so a fast turn still moves to a fresh session before it compacts.",
+  "added": [
+    "import { nearCompaction } from \"../fork/handoff/handoffFacts.ts\"; // Fork",
+    "!nearCompaction(turn.tokenUsage) && // Fork: the handoff reads the stored size"
+  ]
+}

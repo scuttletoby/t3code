@@ -1,6 +1,8 @@
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Equal from "effect/Equal";
 
+import { nearCompaction } from "../fork/handoff/handoffFacts.ts"; // Fork
+
 type TurnUpdate = Extract<ProviderAdapter.ProviderAdapterEvent, { type: "provider_turn.updated" }>;
 const CHECKPOINT_MS = 10_000;
 
@@ -31,6 +33,7 @@ export function makeTurnUsageCheckpoints() {
       const turn = event.providerTurn;
       if (
         !immediate &&
+        !nearCompaction(turn.tokenUsage) && // Fork: the handoff reads the stored size
         turn.status === "running" &&
         turn.tokenUsage &&
         previous?.tokenUsage &&

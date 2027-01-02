@@ -1,0 +1,5 @@
+- Change: A Claude turn that fills its context moves to a fresh session in the middle of its work, in place of a compaction. The agent ends the turn with notes and the fresh session finishes the request. A parent still gets one result.
+- Why: Most compactions come inside one long turn, which the handoff at a turn's end does not reach.
+- Setting: `server.handoff`
+- Default: on, with the handoff mode `off` ("When full")
+- PR: [#3250](https://github.com/scuttletoby/t3code/issues/3250)

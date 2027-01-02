@@ -30,6 +30,7 @@ import { slotFillerLine, type SlotFillerLine } from "../slotFiller/slotFillerLin
 /** The server's handoff message id: `handoff:<thread>:<run>`, then optional `:loud` and `:retry1`. */
 const HANDOFF_MESSAGE_PREFIX = "handoff:";
 const HANDOFF_LOUD_SUFFIX = ":loud";
+const HANDOFF_TURN_SUFFIX = ":turn";
 const HANDOFF_RETRY_SUFFIX = ":retry1";
 /** The handoff message's first line names its number in the thread, from 1 (server `handoffMessageText`). */
 const HANDOFF_HEADER = /^\[T3 handoff ([1-9]\d{0,8})\]/;
@@ -57,13 +58,14 @@ export interface HandoffFoldSection {
   readonly rowId?: string;
 }
 
-/** Parses `handoff:<thread>:<run>[:loud][:retry1]` for `threadId`; null for any other id. */
+/** Parses `handoff:<thread>:<run>[:turn][:loud][:retry1]` for `threadId`; null for any other id. */
 export function parseHandoffMessageId(threadId: string, messageId: string): string | null {
   const prefix = `${HANDOFF_MESSAGE_PREFIX}${threadId}:`;
   if (!messageId.startsWith(prefix)) return null;
   let rest = messageId.slice(prefix.length);
-  if (rest.endsWith(HANDOFF_RETRY_SUFFIX)) rest = rest.slice(0, -HANDOFF_RETRY_SUFFIX.length);
-  if (rest.endsWith(HANDOFF_LOUD_SUFFIX)) rest = rest.slice(0, -HANDOFF_LOUD_SUFFIX.length);
+  for (const suffix of [HANDOFF_RETRY_SUFFIX, HANDOFF_LOUD_SUFFIX, HANDOFF_TURN_SUFFIX]) {
+    if (rest.endsWith(suffix)) rest = rest.slice(0, -suffix.length);
+  }
   return rest === "" ? null : rest;
 }
 
