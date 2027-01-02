@@ -1,0 +1,170 @@
+[
+  { "name": "smoke ubuntu-22.04", "os": "ubuntu-22.04", "run": "host smoke" },
+  { "name": "smoke ubuntu-24.04", "os": "ubuntu-24.04", "run": "host smoke" },
+  { "name": "smoke ubuntu-26.04", "os": "ubuntu-26.04", "run": "host smoke" },
+  {
+    "name": "smoke debian-12",
+    "os": "ubuntu-24.04",
+    "run": "vm https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2 smoke"
+  },
+  {
+    "name": "smoke debian-13",
+    "os": "ubuntu-24.04",
+    "run": "vm https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2 smoke"
+  },
+  {
+    "name": "smoke fedora-44",
+    "os": "ubuntu-24.04",
+    "run": "vm https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2 smoke"
+  },
+  {
+    "name": "smoke opensuse-tumbleweed",
+    "os": "ubuntu-24.04",
+    "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 smoke"
+  },
+  {
+    "name": "smoke arch",
+    "os": "ubuntu-24.04",
+    "run": "vm https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2 smoke"
+  },
+  {
+    "name": "smoke almalinux-9",
+    "os": "ubuntu-24.04",
+    "run": "vm https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2 smoke"
+  },
+  { "name": "firewalls ubuntu-24.04", "os": "ubuntu-24.04", "run": "host wall firewalld" },
+  { "name": "work ubuntu-22.04", "os": "ubuntu-22.04", "run": "host work browser" },
+  { "name": "work ubuntu-24.04", "os": "ubuntu-24.04", "run": "host work browser" },
+  { "name": "work ubuntu-26.04", "os": "ubuntu-26.04", "run": "host work browser" },
+  { "name": "groups ubuntu-24.04", "os": "ubuntu-24.04", "run": "host groups" },
+  { "name": "rules files 1", "os": "ubuntu-24.04", "run": "host rules files 1/4" },
+  { "name": "rules files 2", "os": "ubuntu-24.04", "run": "host rules files 2/4" },
+  { "name": "rules files 3", "os": "ubuntu-24.04", "run": "host rules files 3/4" },
+  { "name": "rules files 4", "os": "ubuntu-24.04", "run": "host rules files 4/4" },
+  { "name": "rules localhost 1", "os": "ubuntu-24.04", "run": "host rules localhost 1/4" },
+  { "name": "rules localhost 2", "os": "ubuntu-24.04", "run": "host rules localhost 2/4" },
+  { "name": "rules localhost 3", "os": "ubuntu-24.04", "run": "host rules localhost 3/4" },
+  { "name": "rules localhost 4", "os": "ubuntu-24.04", "run": "host rules localhost 4/4" },
+  { "name": "rules refusals 1", "os": "ubuntu-24.04", "run": "host rules refusals 1/2" },
+  { "name": "rules refusals 2", "os": "ubuntu-24.04", "run": "host rules refusals 2/2" },
+  { "name": "rules check 1", "os": "ubuntu-24.04", "run": "host rules check 1/3" },
+  { "name": "rules check 2", "os": "ubuntu-24.04", "run": "host rules check 2/3" },
+  { "name": "rules check 3", "os": "ubuntu-24.04", "run": "host rules check 3/3" },
+  { "name": "rules order 1", "os": "ubuntu-24.04", "run": "host rules order 1/4" },
+  { "name": "rules order 2", "os": "ubuntu-24.04", "run": "host rules order 2/4" },
+  { "name": "rules order 3", "os": "ubuntu-24.04", "run": "host rules order 3/4" },
+  { "name": "rules order 4", "os": "ubuntu-24.04", "run": "host rules order 4/4" },
+  {
+    "name": "vm debian-12 doors",
+    "os": "ubuntu-24.04",
+    "run": "vm https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2 doors,race,wall"
+  },
+  {
+    "name": "vm debian-12 life",
+    "os": "ubuntu-24.04",
+    "run": "vm https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2 life,watch,work"
+  },
+  {
+    "name": "vm debian-12 power",
+    "os": "ubuntu-24.04",
+    "run": "vm https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2 boot"
+  },
+  {
+    "name": "vm debian-13 doors",
+    "os": "ubuntu-24.04",
+    "run": "vm https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2 doors,race,wall"
+  },
+  {
+    "name": "vm debian-13 life",
+    "os": "ubuntu-24.04",
+    "run": "vm https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2 life,watch,work"
+  },
+  {
+    "name": "vm debian-13 power",
+    "os": "ubuntu-24.04",
+    "run": "vm https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2 boot"
+  },
+  {
+    "name": "vm fedora-44 doors",
+    "os": "ubuntu-24.04",
+    "run": "vm https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2 doors,race,wall"
+  },
+  {
+    "name": "vm fedora-44 life",
+    "os": "ubuntu-24.04",
+    "run": "vm https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2 life,watch,work"
+  },
+  {
+    "name": "vm fedora-44 power",
+    "os": "ubuntu-24.04",
+    "run": "vm https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2 boot"
+  },
+  {
+    "name": "vm opensuse-tumbleweed doors",
+    "os": "ubuntu-24.04",
+    "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 doors,race,wall"
+  },
+  {
+    "name": "vm opensuse-tumbleweed life",
+    "os": "ubuntu-24.04",
+    "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 life,watch,work"
+  },
+  {
+    "name": "vm opensuse-tumbleweed power",
+    "os": "ubuntu-24.04",
+    "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 boot"
+  },
+  {
+    "name": "vm arch doors",
+    "os": "ubuntu-24.04",
+    "run": "vm https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2 doors,race,wall"
+  },
+  {
+    "name": "vm arch life",
+    "os": "ubuntu-24.04",
+    "run": "vm https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2 life,watch,work"
+  },
+  {
+    "name": "vm arch power",
+    "os": "ubuntu-24.04",
+    "run": "vm https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2 boot"
+  },
+  {
+    "name": "vm almalinux-9 doors",
+    "os": "ubuntu-24.04",
+    "run": "vm https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2 doors,race,wall"
+  },
+  {
+    "name": "vm almalinux-9 life",
+    "os": "ubuntu-24.04",
+    "run": "vm https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2 life,watch,work"
+  },
+  {
+    "name": "vm almalinux-9 power",
+    "os": "ubuntu-24.04",
+    "run": "vm https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2 boot"
+  },
+  {
+    "name": "restarts opensuse-tumbleweed",
+    "os": "ubuntu-24.04",
+    "run": "vm https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 restarts"
+  },
+  {
+    "name": "refuse ubuntu-20.04",
+    "os": "ubuntu-24.04",
+    "run": "vm https://cloud-images.ubuntu.com/focal/current/focal-server-cloudimg-amd64.img refuse=systemd_245"
+  },
+  {
+    "name": "refuse almalinux-8",
+    "os": "ubuntu-24.04",
+    "run": "vm https://repo.almalinux.org/almalinux/8/cloud/x86_64/images/AlmaLinux-8-GenericCloud-latest.x86_64.qcow2 refuse=systemd_239"
+  },
+  {
+    "name": "refuse alpine",
+    "os": "ubuntu-24.04",
+    "run": "vm https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/cloud/nocloud_alpine-3.23.4-x86_64-bios-cloudinit-r0.qcow2 refuse=without_systemd"
+  },
+  { "name": "refuse ARM", "os": "ubuntu-24.04-arm", "run": "host refuse kind-not-built aarch64" },
+  { "name": "refuse container", "os": "ubuntu-24.04", "run": "container" },
+  { "name": "refuse WSL", "os": "windows-2025", "run": "wsl" }
+]

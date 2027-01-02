@@ -1,0 +1,5 @@
+- Change: The Linux part of protected projects: one program that sets up, checks, repairs, stops and undoes a second system account for the agents of all other projects. They run in a locked systemd unit that shows them only the system and their own home; the protected folder and the person's home are closed to them, `localhost` is closed by a firewall rule of its own, and a watcher tests a file the moment it arrives. It refuses WSL, containers, ARM, old systemd, network drives and every system nobody tested, with a plain reason. It also runs from a terminal with `sudo`, for a host without a window.
+- Why: No setting of Codex or Claude keeps an agent out of a folder; the system itself can.
+- Setting: none
+- Default: off. Nothing in the app calls the program yet and nothing can be selected
+- PR: [#3229](https://github.com/scuttletoby/t3code/issues/3229)
