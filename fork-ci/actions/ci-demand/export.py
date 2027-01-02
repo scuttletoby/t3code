@@ -12,9 +12,9 @@ half-way changes nothing and a run again gives the same bytes:
   Keep recorded ranges when the repository prunes old releases.
 - releases/<project>/verified.jsonl: one `verified` row per release, from the records of verified installs (a t3-golive
   journal, --installs) or passed smoke tests (--smoke). A release that was skipped counts at the switch that installed
-  a later one. A row once written stays, also when its install record is trimmed. With ciDemand.export.module (one
-  repository releasing several modules), a skip counts only inside one module, and the release tags on one commit are
-  one deploy, verified when each of its modules is.
+  a later one, also when GitHub no longer lists it. A row once written stays, also when its install record is trimmed.
+  With ciDemand.export.module (one repository releasing several modules), a skip counts only inside one module, and the
+  release tags on one commit are one deploy, verified when each of its modules is.
 - events/<project>/accepted.jsonl: one `accepted` row per merged change, at the launch of the work for it (a slot-filler
   started record, --launches). A change with no launch record gets no row: none is made up. A record counts only for
   the config's `repo`: its own `repo`, else the OWNER/NAME given with its folder (the slot filler's config `repo`, which
@@ -478,9 +478,16 @@ def main(argv=None):
         print(f'export: {shown(e)}', file=sys.stderr)
         return 2
     has_row = {r['release'] for r in released}
-    found = verified_at(rels, sources, module_of(module))
+    # A recorded release GitHub no longer lists keeps its changes, so a switch that skips it must still verify it.
+    # With `module` an id is its whole tag; without it the tag is not asked for.
+    listed = {rid for _, _, rid in rels}
+    pruned = [(when(r['at']), r['release'], r['release']) for r in released if r['release'] not in listed]
+    every, of = sorted(rels + pruned), module_of(module)
+    found = verified_at(every, sources, of)
     if module:
-        found = deploys_verified(rels, found, history.commit, module_of(module))
+        alone = {rid: found[rid] for _, _, rid in pruned if rid in found and rid not in history.commit}
+        found = {**alone, **deploys_verified(every, found, history.commit, of),
+                 **deploys_verified(rels, found, history.commit, of)}   # a listed one never waits for a pruned one
     verified = merge(kept(paths['verified'], 'verified'), [
         {'project': project, 'event': 'verified', 'at': iso(at), 'release': rid}
         for rid, at in found.items() if rid in has_row], 'release')

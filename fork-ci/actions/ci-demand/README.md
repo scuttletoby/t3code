@@ -308,7 +308,8 @@ tags; it is only read. Its GitHub reads are the release list and the newest issu
   its changes count in the next release until the tag is fetched.
 - **Verified.** `--installs` is a t3-golive `journal.jsonl` (one per machine): a `verify` step done, or a `settle`
   naming the build the owner verified. `--smoke` is JSONL of `{"release", "at", "status": "passed"}`. Per file, in time
-  order, a switch up from the release before installs every release it skipped: they count at that switch. A file's
+  order, a switch up from the release before installs every release it skipped: they count at that switch, also a
+  recorded release that GitHub no longer lists. A file's
   first record counts only its own release, as what ran before it is not known. The earliest time wins, and a row once
   written stays when the journal is moved aside or trimmed. The same record twice changes nothing.
 - **Modules.** With `module`, one repository releases several modules (tags such as `mod-a/v1.2.3+iabc`), the

@@ -18,7 +18,7 @@ nothing.
 GitHub gives such a job a start too, so batch mode counted its waiting as running. A run with a cancelled job that has
 time between its start and its end is now read by REST, one request each, inside the same limits. Batch pages already
 saved are refused by the same rule: until REST has read them, their runs are `runs without jobs` (exit 3) and a day with
-nothing else read has `ci_hours` `null`.
+nothing else read has `ci_hours` `null`. `export.py` also verifies a skipped release that GitHub no longer lists.
 
 **Upgrade**: a reader of `--json` must accept `ci_hours` `null`. With a ledger the old days are corrected by themselves,
 up to three older days on each `demand --days` pass. Without one, run `ci_demand.py --since DAY --until DAY` for them.
