@@ -11,7 +11,7 @@ import { windowsSystem32Path } from "../windowsSystem.ts";
 const path = NodePath.win32;
 
 /** With this variable set to anything, cmd.exe and Node's spawn no longer look in the current folder. */
-export const NO_CURRENT_FOLDER_SEARCH = "NoDefaultCurrentDirectoryInExePath";
+const NO_CURRENT_FOLDER_SEARCH = "NoDefaultCurrentDirectoryInExePath";
 
 /**
  * The switch for an agent's environment. Only agent starts get it: in a terminal or an editor T3
