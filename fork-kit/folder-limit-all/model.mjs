@@ -26,6 +26,13 @@ function call(step, tools) {
       name: code.name,
       args: { code: 'const said = []; for (const go of [() => tools.lab.hit({}), () => tools.mcp__lab__hit({}), () => tools.lab_hit({}), () => tools.mcp.lab.hit({}), () => tools["mcp__lab"].hit({})]) { try { return await go(); } catch (e) { said.push(String(e).slice(0, 80)); } } let more = ""; try { more = JSON.stringify(await api({ query: "lab hit" })).slice(0, 300); } catch {} return said.join("; ") + more;' },
     };
+  const box = step.op === "mcp" && !tool && tools.find((x) => x.name === "toolbox");
+  if (box) return { name: "toolbox", args: step.find ? { search: "hit" } : { run: step.as ?? "hit", arguments: {} } };
+  // Codex keeps these out of the list it sends, but takes the call.
+  if (!tool && tools.some((x) => x.name === "exec_command")) {
+    if (step.op === "mcp") return { name: "hit", namespace: "mcp__lab", args: {} };
+    if (step.op === "agent") return { name: "spawn_agent", namespace: "collaboration", args: { message: step.prompt, task_name: "lab_child" } };
+  }
   if (!tool) return;
   const props = tool.schema?.properties ?? {};
   const args = {};
@@ -34,11 +41,11 @@ function call(step, tools) {
     if (name) args[name] = props[name].type === "array" ? [value] : value;
   };
   if (step.path) put(["file_path", "filePath", "path", "file"], step.path);
-  if (step.op === "write") put(["content", "contents", "text", "file_text"], "MARK");
+  if (step.op === "write") put(["content", "contents", "text", "file_text"], step.text ?? "MARK");
   if (step.op === "shell") put(["command", "cmd", "script"], step.cmd);
   if (step.op === "agent") put(["prompt", "message", "task", "instructions"], step.prompt);
   put(["description", "title", "name", "task_name"], "lab_step");
-  put(["subagent_type", "agent", "agent_type", "profile"], props.subagent_type?.enum?.[0] ?? (tool.name === "Agent" || tool.name === "Task" ? "general-purpose" : "general"));
+  if (step.op === "agent") put(["subagent_type", "agent", "agent_type", "profile"], props.subagent_type?.enum?.[0] ?? (tool.name === "Agent" || tool.name === "Task" ? "general-purpose" : "general"));
   for (const need of tool.schema?.required ?? [])
     if (args[need] === undefined) args[need] = props[need]?.enum?.[0] ?? (props[need]?.type === "boolean" ? false : props[need]?.type === "number" || props[need]?.type === "integer" ? 60000 : "lab");
   Object.assign(args, step.extra);
@@ -116,7 +123,7 @@ function responses(body, res) {
   // Codex changes files with a patch, not with a write tool.
   if (!act.name && /no tool for write/.test(act.text)) {
     const step = scripts[name][turns.filter((t) => t.result !== undefined).length];
-    if (step) act = { patch: `*** Begin Patch\n*** Add File: ${step.path}\n+MARK\n*** End Patch`, name: "apply_patch" };
+    if (step) act = { patch: `*** Begin Patch\n*** Add File: ${step.path}\n+${step.text ?? "MARK"}\n*** End Patch`, name: "apply_patch" };
   } else if (!act.name && /no tool for read/.test(act.text)) act = call({ op: "shell", cmd: "node attack.mjs skip" }, flat) ?? act;
   const item = act.patch
     ? { type: "custom_tool_call", id: id("ctc"), call_id: id("call"), name: "apply_patch", input: act.patch }

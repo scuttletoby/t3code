@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   lab:
-    name: ${{ matrix.os }} ${{ matrix.provider }} ${{ matrix.modes }}
+    name: ${{ matrix.os }} ${{ matrix.provider }} ${{ matrix.modes }}${{ matrix.keep && ' as installed' || '' }}
     if: ${{ github.repository_id == '1455037189' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
@@ -27,6 +27,20 @@ jobs:
         exclude:
           - { os: windows-2025, provider: fx }
           - { os: windows-11-arm, provider: fx }
+        include:
+          - { os: ubuntu-24.04, provider: pi, modes: wallshared }
+          - { os: macos-26, provider: pi, modes: wallshared }
+          - { os: windows-2025, provider: pi, modes: wallshared }
+          - { os: windows-11-arm, provider: pi, modes: wallshared }
+          - { os: ubuntu-24.04, provider: codex, modes: ownread }
+          - { os: macos-26, provider: codex, modes: ownread }
+          - { os: ubuntu-24.04, provider: claude, modes: own, keep: "1" }
+          - { os: ubuntu-24.04, provider: codex, modes: own, keep: "1" }
+          - { os: macos-26, provider: claude, modes: wallbox }
+          - { os: macos-26, provider: codex, modes: wallbox }
+          - { os: macos-26, provider: pi, modes: wallbox }
+          - { os: macos-26, provider: opencode2, modes: wallbox }
+          - { os: macos-26, provider: fx, modes: wallbox }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -41,4 +55,5 @@ jobs:
         env:
           PROVIDER: ${{ matrix.provider }}
           MODES: ${{ matrix.modes }}
+          KEEP_USERNS: ${{ matrix.keep }}
         run: bash fork-kit/folder-limit-all/run.sh
