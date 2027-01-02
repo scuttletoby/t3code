@@ -28,13 +28,9 @@ const sameText = (left: string, right: string) => {
 
 /**
  * The listener's half: answers a caller's question before the listener's own code sees any data.
- * A caller that asks nothing is refused when `required`, else served as before (an older one).
+ * A caller that asks nothing is served as before: the question protects the caller, not T3.
  */
-export const answerPipeProof = (
-  socket: NodeNet.Socket,
-  key: string,
-  { required }: { readonly required: boolean },
-): void => {
+export const answerPipeProof = (socket: NodeNet.Socket, key: string): void => {
   const emit = socket.emit.bind(socket) as Emit;
   const held: Array<unknown> = [];
   let settled = false;
@@ -48,7 +44,6 @@ export const answerPipeProof = (
     const received = held.map(String).join("");
     const end = received.indexOf("\n");
     if (!received.startsWith(HELLO.slice(0, received.length))) {
-      if (required) return refuse();
       settled = true;
       return held.map((chunk) => emit("data", chunk)).some(Boolean);
     }

@@ -131,7 +131,7 @@ describe("t3 app", () => {
       const { baseDir, target, makeKey } = yield* withApp;
       let key: string | undefined;
       const { received } = yield* listener(target.address, opened, (socket) => {
-        if (key !== undefined) answerPipeProof(socket, key, { required: false });
+        if (key !== undefined) answerPipeProof(socket, key);
       });
       assert.strictEqual((yield* openApp(baseDir))._tag, "Success");
       key = yield* makeKey;

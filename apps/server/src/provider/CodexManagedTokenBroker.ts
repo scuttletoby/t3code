@@ -135,7 +135,7 @@ const acquireListener = Effect.gen(function* () {
       return;
     }
     sockets.add(socket);
-    answerPipeProof(socket, tokenPipeKey, { required: true }); // Fork
+    answerPipeProof(socket, tokenPipeKey); // Fork
     socket.once("close", () => sockets.delete(socket));
     let transferred = false;
     runConnection(

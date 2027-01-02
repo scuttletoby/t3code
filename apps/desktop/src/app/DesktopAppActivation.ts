@@ -125,7 +125,7 @@ export async function startDesktopAppControlServer(input: {
   const sockets = new Set<NodeNet.Socket>();
   const handleConnection = (socket: NodeNet.Socket) => {
     sockets.add(socket);
-    if (pipeKey !== undefined) answerPipeProof(socket, pipeKey, { required: false }); // Fork
+    if (pipeKey !== undefined) answerPipeProof(socket, pipeKey); // Fork
     socket.setEncoding("utf8");
     let buffer = "";
     let handled = false;
