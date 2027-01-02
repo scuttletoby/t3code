@@ -14,6 +14,7 @@ import packageJson from "../../package.json" with { type: "json" };
 import { compareExactServiceVersions, isExactServiceVersion } from "../cloud/serviceProtocol.ts";
 import * as DesktopUpdateMarker from "../desktopUpdate/DesktopUpdateMarker.ts";
 import { ownerElsewhere } from "../serverOwnerMachine.ts";
+import { orchestrationProtocol } from "../fork/sshProtocolHelper.ts";
 import { serviceLauncherIsServing, stateDirOwned } from "../serviceLauncher.ts";
 
 const canBind = (port: number) =>
@@ -226,5 +227,6 @@ export const sshHelperCommand = Command.make("__ssh-helper").pipe(
     homeOwned,
     ownerElsewhereCommand,
     keepServer,
+    orchestrationProtocol,
   ]),
 );
