@@ -214,7 +214,7 @@ its scope as a job).
   raised by what the kind has used. While a queued job runs, heavy samples its scope's memory every second and once
   more when the command ends; the highest sample of every run (or, when higher, its need from the kernel's
   `memory.peak`) goes into the kind's history (`peaks.json`, last 20 runs), failed and OOM-killed runs too (they
-  often peak highest). The reservation is the highest of those peaks x 1.15, rounded up to 128 MB, never below the
+  often peak highest). The reservation is the **booked peak** of those (next point) x 1.15, rounded up to 128 MB, never below the
   start value, at most the capacity rule's `learnedBounds.maxPercent` of it (400 %: 4x; `heavy` says when this
   clips a run's value, pass `--mb` then), and a learned value at most the budget minus `vmReserveMb`. That last cap
   keeps one run that leaked (and hit the slice's `memory.high`) from learning a value at or above the budget, which
@@ -228,6 +228,17 @@ its scope as a job).
   capacity-rule kind's start cost, whatever its `--mb` (`--mb` only raises it), and a kind the rule does not know (nor a dotted `A.B` of one) as
   `unknownKinds.job`, 3072 MB, on purpose (unknown kinds fail closed). `heavy` says so in one line when `--mb` is below
   that floor; a project that measured a light job names its kind after a known one (`test.pitest`, not `pitest`).
+- **Booked peak (#2850):** the highest of the last 5 runs, or the 90th percentile (nearest rank) of the last 20 if that
+  is more. One outlier no longer holds its memory for 20 runs, only for the next 5. A need that really grows is
+  booked from the next run on. A size that at least 3 of the last 20 runs reach stays booked. With fewer than 10 runs
+  the percentile is the highest run, so a young history books as before. A failed or stopped run counts like any
+  other. The queue and the capacity rule use one function (`heavy_queue.booked_peak`).
+  - The price: a kind with no steps that mixes small and big commands (`test`, `test.unit`) books too little for a
+    big one that comes less than about once in 10 runs. Give the big one its own `--step`.
+  - To go back: `"booking": "highest"` in `heavy.queue` books the highest of all 20, as before. It counts from the
+    next job on, for the queue and the capacity rule, and changes no history file.
+  - Not covered: a hold's starts (`--hold --containers`) still book the highest of their last 20, and what a running
+    job can still grow ("Giving back") is still judged by its whole measured history.
 - **Dotted sub-kinds (`A.B`):** a queue kind may have dot-separated segments (lower-case letters, digits, `_`, `-`,
   each segment starting with a letter or digit, at most 40 chars; leading/trailing dots and empty segments are
   refused). It keeps its own peak history in `peaks.json` (and `measured.jsonl` / `waits.log`) under its full name
@@ -242,7 +253,7 @@ its scope as a job).
   arguments. A step keeps its own last 20 peaks in `peaks.json`, next
   to its kind's (every run still goes into the kind's history too). A step's peak is the job's need from the
   kernel's `memory.peak` (a new high can reveal a spike between samples), at least the highest sample.
-  Once one of a step's last 20 runs exited 0 by itself with such a figure, that step reserves its own highest peak
+  Once one of a step's last 20 runs exited 0 by itself with such a figure, that step reserves its own booked peak
   x 1.15, rounded up to 128 MB, **below the start value too**, with the same `maxPercent` and budget caps; a new step, or one
   with only failed or stopped runs (they may have ended before their real peak) or runs without `memory.peak` (an
   older kernel, a `HEAVY_KEEP=1` job), gets the kind's reservation as its first-run default. Those runs still raise a
@@ -255,8 +266,8 @@ its scope as a job).
     history with different arguments too, so a `file:` step counts only from 4 runs on. Inline code (`sh -c ...`), a
     command with no script and a script outside every checkout have no step: the kind's value. A caller that runs such
     a job again and again names it: `heavy --kind build --step app:jar -- ./gradlew jar --deadline 1767000000`.
-  - The highest of the last 20 runs decides, so a step that is usually small and sometimes big (a cache hit vs a
-    cold run) drops to its small value after 20 small runs, and its next big run reserves too little. Give the big
+  - A step that is usually small and sometimes big (a cache hit vs a cold run) drops to its small value after 5
+    small runs, unless 3 of its last 20 were big, and its next big run reserves too little. Give the big
     case its own `--step` (for example `build:cold`).
   - A step that has learned a value ignores a later, higher `--mb` (that only moves its `maxPercent` cap). To start
     one step over (after an out-of-memory kill, or a raised start value), give it a new `--step` key (`engine:2`):
@@ -264,8 +275,8 @@ its scope as a job).
 - **Sampling limits:** a spike shorter than a second can be missed, and a job that is killed for memory is seen at its
   last sample, not at the moment it was killed. That is why a kind's reservation keeps a margin and never drops
   under the start value: set the start value from a real peak, not a typical run. A step may drop under it because
-  it learns only from a successful run with a kernel high-water mark. The highest of the last 20 runs covers a
-  spike once one run sees it. See [Measured need](#measured-need-and-the-capacity-front) for the sampling limits.
+  it learns only from a successful run with a kernel high-water mark. The booked peak covers a
+  spike for 5 runs once one run sees it. See [Measured need](#measured-need-and-the-capacity-front) for the sampling limits.
 - **When it fits:** reservation <= budget - used - owed, and <= MemAvailable - `vmReserveMb` - owed, the slice is
   not under memory pressure, and swap free is at least `swapFreeMinMb` or, short of that, the machine's memory
   pressure level is ok by the capacity rule (the level `heavy facts` and t3-capacity give, with its hold-down: one
@@ -286,8 +297,8 @@ its scope as a job).
   (`heavy facts --kind <kind> --step <step> --mb <reservation> --fresh`; a fresh reading, so a job admitted a second
   ago counts). Not free is not now, as for the admit command (below: the job keeps its place, the jobs behind it keep
   no room for it). `capacityCheck: false` turns it off. The rule charges a job its kind's start value, raised to the
-  kind's learned peak (the highest of the kind's last 20 runs x 1.15). A job whose step has learned (#2650: the
-  queue's own rule above, one function, `heavy_queue.step_runs`) is charged its step's own highest peak x 1.15
+  kind's learned peak (the kind's booked peak x 1.15). A job whose step has learned (#2650: the
+  queue's own rule above, one function, `heavy_queue.step_runs`) is charged its step's own booked peak x 1.15
   instead, never under the kind's start value (the floor the queue may go under, the rule does not), at most
   `learnedBounds.maxPercent` of it: when it asks, and while it runs (its ticket names its step), so later asks count
   it the same way. A build kind that one 3458 MB run taught 4096 MB charges its usual 615 MB step the start value
@@ -456,6 +467,7 @@ The optional `queue` object in the machine file's `heavy` section; without the f
       "passLimitSeconds": 600,
       "passLimitJobs": 10,
       "tinyPass": "off",
+      "booking": "recent",
       "firstKinds": [],
       "nextKinds": [],
       "restartableKinds": [],

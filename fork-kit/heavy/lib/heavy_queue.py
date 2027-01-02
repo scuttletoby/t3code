@@ -64,12 +64,12 @@ Wait log: every admission, give-up and stop is one JSON line in ~/.local/state/h
 (the same as in measured.jsonl) and what refused it for how long, kept 60 days (lib/heavy_history.py); `heavy waits`
 sums it per day. Peaks: while an admitted job runs, its scope's `used` is
 sampled every few seconds and once more when it ends; the highest sample of every run (failed and killed runs too)
-goes into ~/.local/state/heavy/peaks.json (the last 20 per kind). The reservation is the highest of those x 1.15,
+goes into ~/.local/state/heavy/peaks.json (the last 20 per kind). The reservation is their booked_peak() x 1.15,
 rounded up to 128 MB, never below the start value, at most the capacity rule's learnedBounds.maxPercent of it
 (400: 4x), and a learned value at most the budget minus vmReserveMb (one leaky run must not learn a value that is
 never admitted while other jobs use the slice). Each
 job's step (--step, else the script it runs) has its own last 20 runs too (the Measurer's memory.peak-based need):
-once one of them exited 0 with that figure, that step reserves its own highest x 1.15, below the start value too; a
+once one of them exited 0 with that figure, that step reserves its own booked_peak() x 1.15, below the start value too; a
 new step gets the kind's value. Sampling can miss a spike shorter than the
 interval, so a kind with short spikes should get a start value above its spikes.
 
@@ -122,6 +122,8 @@ CHECK_ERROR_MAX = 300       # the error of a waiter's capacity check kept in its
 LEARN_KEEP = 20
 LEARN_MARGIN = 1.15
 LEARN_ROUND_MB = 128
+BOOK_RECENT = 5             # booked_peak: the last runs whose highest always counts...
+BOOK_PERCENT = 90           # ...and the percentile of all kept runs (LEARN_KEEP) that counts when it is more
 LEARN_MAX_PERCENT = 400     # learnedBounds.maxPercent when the capacity rule cannot be read (its shipped value)
 MAX_PEAK_MB = 1 << 30       # discard impossible/corrupt peak samples in peaks.json before float conversion
 STEPS_KEEP = 200            # steps kept per kind in peaks.json (the least recently run go first)
@@ -236,6 +238,9 @@ def runnable(path):
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
+BOOKINGS = ('recent', 'highest')        # booked_peak's rules; the first is the default
+
+
 SETTINGS = {
     'budgetMb': (int, 0, _at_least(0)),                    # 0: from the slice's memory.high / memory.max
     'headroomMb': (int, 512, _at_least(0)),
@@ -255,6 +260,7 @@ SETTINGS = {
     'admitCommand': (list, [], _argv),                      # the machine's own check: exit 0 = admit now
     'admitTimeoutSeconds': ((int, float), 20, _at_least(1, 300)),
     'capacityCheck': (bool, True, None),                    # heavy facts must say free too (#866); false: off
+    'booking': (str, BOOKINGS[0], lambda v: None if v in BOOKINGS else 'expected recent or highest'),   # booked_peak
     'classes': (dict, {}, _classes),                        # at most maxJobs jobs of a class at once; {}: no cap
 }
 SECTION = {'sweep': (dict, None, None), 'queue': (dict, None, None), 'capacity': (dict, None, None),  # heavy_facts.py
@@ -1681,7 +1687,7 @@ class Queue:
         cap = self.box.facts(self.cfg)['budget'] // MB - self.cfg['vmReserveMb']
         start_mb = (class_of(self.cfg, kind)[1] or {}).get('mb') or start_mb     # the machine's figure first
         return reservation(kind, start_mb, self.box.state_dir, self.out, cap_mb=cap, step=step,
-                           max_percent=learned_max_percent())
+                           max_percent=learned_max_percent(), booking=self.cfg.get('booking', BOOKINGS[0]))
 
     def hold_reservation(self, kind, mb, containers):
         """hold_reservation() from this user's peaks.json: (MB, how, the key its start is learned under)."""
@@ -2307,6 +2313,26 @@ def read_steps(state_dir, out=say):
     return load_peaks(state_dir, out)[1]
 
 
+def booked_peak(runs, booking=BOOKINGS[0]):
+    """(MB, how): the peak a kind or step is booked for, from its kept runs (MB, oldest first, at least one), before the
+    margin. The one rule for the queue (reservation) and the capacity check (heavy_facts._learned_mb), so a job is
+    never charged by another rule than it reserves.
+
+    recent: the highest of the last BOOK_RECENT runs, or the BOOK_PERCENT nearest-rank percentile of all of them if
+    that is more. A need that grows counts from its first run; one outlier is forgotten after BOOK_RECENT more runs
+    instead of LEARN_KEEP; a size that at least 3 of 20 runs reach stays booked. With fewer than 10 runs the
+    percentile is the highest, so a young history books as before.
+    highest: the highest of all of them, the rule before #2850's replay (heavy.queue.booking goes back to it)."""
+    high = max(runs)
+    if booking != 'highest':
+        usual = sorted(runs)[(BOOK_PERCENT * len(runs) + 99) // 100 - 1]
+        recent = max(runs[-BOOK_RECENT:])
+        if max(usual, recent) < high:
+            return ((recent, f'highest of the last {BOOK_RECENT} runs') if recent >= usual else
+                    (usual, f'p{BOOK_PERCENT} of the last {len(runs)} runs'))
+    return high, f'highest of the last {len(runs)} runs'
+
+
 def _learned(top):
     return int(math.ceil(top * LEARN_MARGIN / LEARN_ROUND_MB)) * LEARN_ROUND_MB
 
@@ -2469,31 +2495,32 @@ def history_of(history, kind, step):
     return own if own and len(own) >= GROWTH_MIN_RUNS else history.get(kind)
 
 
-def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None, max_percent=LEARN_MAX_PERCENT):
-    """(MB to reserve, how it was chosen): the highest peak of the kind's recent runs x 1.15, rounded up to 128 MB;
+def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None, max_percent=LEARN_MAX_PERCENT,
+                booking=BOOKINGS[0]):
+    """(MB to reserve, how it was chosen): booked_peak() of the kind's recent runs x 1.15, rounded up to 128 MB;
     never below the start value (learning only ever raises it), at most max_percent of it (the capacity rule's
     learnedBounds.maxPercent: Queue.reservation), and at most cap_mb (Queue.reservation: the budget minus
     vmReserveMb), so one run that leaked cannot learn a value that is never admitted. A clipped value says so in how.
 
     step: the job's step (one command of a kind that runs many). Once one of the step's last 20 runs exited 0 by
-    itself, the step's own highest peak x 1.15 decides, below the start value too (a light kind's start value is a
+    itself, the step's own booked_peak() x 1.15 decides, below the start value too (a light kind's start value is a
     guess for its largest step); until then (a new step, or only failed and stopped runs, which may have ended
     before their real peak) the kind's value is its first-run default. The same caps hold."""
     kinds, steps, _ = load_peaks(state_dir, out)
     own = step_runs(steps, kind, step)
     if own:
-        top = max(own)
+        top, which = booked_peak(own, booking)
         mb = _learned(top)
-        how = f'learned for this step (highest of its last {len(own)} runs: {top} MB, x {LEARN_MARGIN})'
+        how = f'learned for this step ({which}: {top} MB, x {LEARN_MARGIN})'
     else:
         runs = kinds.get(kind, [])
         if not runs:
             return start_mb, 'start value (no measured runs yet)'
-        top = max(runs)
+        top, which = booked_peak(runs, booking)
         mb = _learned(top)
         if mb <= start_mb:
-            return start_mb, f'start value (highest of the last {len(runs)} runs: {top} MB)'
-        how = f'learned (highest of the last {len(runs)} runs: {top} MB, x {LEARN_MARGIN})'
+            return start_mb, f'start value ({which}: {top} MB)'
+        how = f'learned ({which}: {top} MB, x {LEARN_MARGIN})'
     top_mb = max(start_mb, start_mb * max_percent // 100)
     if mb > top_mb:
         mb = top_mb
@@ -2515,7 +2542,7 @@ def hold_step(mb, containers):
 
 def hold_reservation(mb, runs, cap_mb=None, min_percent=100, max_percent=LEARN_MAX_PERCENT):
     """#3427: (MB a `--hold --containers` books, how it was chosen). The caller's --mb until HOLD_RUNS of its last starts
-    exited 0 (runs: [[MB, 0 or 1], ...]), then the highest of all of them x 1.15, rounded up to 128 MB, as every job.
+    exited 0 (runs: [[MB, 0 or 1], ...]), then the highest of all of them x 1.15, rounded up to 128 MB (not booked_peak).
     A start that stopped half-way used too little and can still exit 0: the highest counts, five are needed, and it
     is never below min_percent of --mb. Raised at most to max_percent of --mb and to cap_mb (reservation())."""
     if sum(ok for _mb, ok in runs) < HOLD_RUNS:
