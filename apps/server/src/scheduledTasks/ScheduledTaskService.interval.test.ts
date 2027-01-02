@@ -461,39 +461,3 @@ it.effect("a gate that fails after the clock steps back does not reopen its slot
     }).pipe(Effect.provide(gatedLayer));
   }),
 );
-
-// Fork
-it.effect("runs no gate script while the record of protected projects cannot be used", () =>
-  Effect.gen(function* () {
-    yield* TestClock.setTime(Date.parse("2026-11-01T08:00:00.000Z"));
-    const ran = yield* Ref.make(0);
-    const layer = makeScheduledTaskServiceLayer({
-      decorateLaunch: (real) => ({
-        ...real,
-        launch: () => Ref.update(ran, (n) => n + 1).pipe(Effect.andThen(Effect.die("launched"))),
-        isNonGitProject: () => Effect.succeed(false),
-      }),
-      processRunner: {
-        run: () => Ref.update(ran, (n) => n + 1).pipe(Effect.as(processRunOutput(0))),
-      },
-      policy: { schemaVersion: 1, organization: "Example", protectedProjects: {} as never },
-    });
-    yield* Effect.gen(function* () {
-      const service = yield* ScheduledTaskService.ScheduledTaskService;
-      const { task } = yield* service.upsert(
-        yield* decodeInput({
-          ...input,
-          gateScript: "test -f ready",
-          workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
-          schedule: { type: "interval", everyMs: 60_000 },
-        }),
-      );
-      yield* TestClock.adjust("66 seconds");
-      yield* service.subscribeList().pipe(
-        Stream.filter(({ tasks }) => tasks[0]?.nextRunAt !== task.nextRunAt),
-        Stream.runHead,
-      );
-      expect(yield* Ref.get(ran)).toBe(0);
-    }).pipe(Effect.provide(layer));
-  }),
-);

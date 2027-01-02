@@ -459,7 +459,9 @@ describe("programs start only for a protected project once one is recorded", () 
     }
     // Terminals get the gated adapter; the other layer is the sign-in of a provider.
     const server = read("server.ts");
-    expect(server).toMatch(/Layer\.provide\(ForkLayers\.gatedPty\(layerPtyAdapter\)/);
+    expect(server).toMatch(
+      /Layer\.provide\(ForkLayers\.gatedPty[\s\S]{0,80}\s+Layer\.provide\(layerPtyAdapter\),/,
+    );
     expect(server.match(/\blayerPtyAdapter\b/g)).toHaveLength(3);
   });
 });

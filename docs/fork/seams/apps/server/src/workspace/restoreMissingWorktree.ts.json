@@ -1,0 +1,11 @@
+{
+  "why": "#3229: With a protected project recorded, a missing worktree is made again only for one (fork/protectedGate.ts).",
+  "added": [
+    "import type { ProtectedAccountError } from \"../fork/protectedAccount.ts\"; // Fork",
+    "import { assertProjectStarts } from \"../fork/protectedGate.ts\"; // Fork",
+    "import * as ServerSettings from \"../serverSettings.ts\"; // Fork",
+    "const settings = yield* ServerSettings.ServerSettingsService; // Fork",
+    "yield* assertProjectStarts(settings, thread.projectId); // Fork",
+    "| ProtectedAccountError // Fork"
+  ]
+}

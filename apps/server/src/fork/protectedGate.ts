@@ -4,6 +4,7 @@
  * asks nothing. workAdmission.startPaths.test.ts turns red for a start nobody judged.
  */
 import { ProjectId } from "@t3tools/contracts";
+import type { DesktopAppControlAddress } from "@t3tools/shared/desktopAppControl";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { PtyAdapter, PtySpawnError } from "@t3tools/shared/PtyAdapter";
 import * as Effect from "effect/Effect";
@@ -66,7 +67,7 @@ export const assertProjectStarts = (settings: RecordCarrier, projectId: ProjectI
  * Whether a protected project is recorded, for a command in a process of its own that has no
  * settings. A policy T3 cannot use counts only when it names protected projects.
  */
-export const recordIsThere = Effect.gen(function* () {
+const recordIsThere = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   return yield* ManagedPolicy.ManagedPolicy.pipe(
     Effect.provide(ManagedPolicy.layer),
@@ -84,12 +85,19 @@ export const recordIsThere = Effect.gen(function* () {
   );
 });
 
-/**
- * For `t3 app`: the app's key file is what tells the real app from another program on its address.
- * Without a key nobody can prove that, which a computer with a protected project does not accept.
- */
 export const APP_NOT_PROVEN =
   "This computer has a protected project, and T3 cannot make sure that the app that answers is T3 Code. Start or update the T3 Code app on this computer, then run `t3 app` again.";
+
+/**
+ * For `t3 app`, before it connects: the key in the app's folder tells the real app from another
+ * program on its address. Without one nobody can prove that, so nothing is sent.
+ */
+export const requireAppProof = Effect.fn("ProtectedGate.requireAppProof")(function* (
+  ...addresses: ReadonlyArray<DesktopAppControlAddress | undefined>
+) {
+  if (!(yield* recordIsThere)) return;
+  for (const address of addresses) if (address !== undefined) address.keyNeeded = true;
+});
 
 /** For `t3 triage`, an agent that knows no projects: with a record it does not start. */
 export const assertNoneProtected = Effect.gen(function* () {
@@ -107,26 +115,25 @@ class RefusedSpawnError extends PtySpawnError {
   }
 }
 
-/** The terminals' way to a shell. Scripts of a project run in terminals too. */
-export const gatedPty = <E, R>(pty: Layer.Layer<PtyAdapter, E, R>) =>
-  Layer.effect(
-    PtyAdapter,
-    Effect.gen(function* () {
-      const adapter = yield* PtyAdapter;
-      const settings = yield* ServerSettings.ServerSettingsService;
-      if (recordIn(settings).kind === "none") return adapter;
-      return PtyAdapter.of({
-        spawn: Effect.fnUntraced(function* (input) {
-          const reason = yield* startRefusal(settings, input.cwd);
-          if (reason === undefined) return yield* adapter.spawn(input);
-          return yield* new RefusedSpawnError({
-            adapter: "protected-project",
-            cause: new ProtectedAccountError({ reason }),
-          });
-        }),
-      });
-    }),
-  ).pipe(Layer.provide(pty));
+/** The terminals' way to a shell, in front of the real one. Scripts of a project run there too. */
+export const gatedPty = Layer.effect(
+  PtyAdapter,
+  Effect.gen(function* () {
+    const adapter = yield* PtyAdapter;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    if (recordIn(settings).kind === "none") return adapter;
+    return PtyAdapter.of({
+      spawn: Effect.fnUntraced(function* (input) {
+        const reason = yield* startRefusal(settings, input.cwd);
+        if (reason === undefined) return yield* adapter.spawn(input);
+        return yield* new RefusedSpawnError({
+          adapter: "protected-project",
+          cause: new ProtectedAccountError({ reason }),
+        });
+      }),
+    });
+  }),
+);
 
 const projectsOn = Effect.fn("ProtectedGate.projectsOn")(function* (sql: SqlClient.SqlClient) {
   const fs = yield* FileSystem.FileSystem;

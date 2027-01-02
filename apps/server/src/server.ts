@@ -601,7 +601,8 @@ const layerPortScanner = PortScanner.layer.pipe(
 const layerTerminal = TerminalManager.layer(
   ProviderInstanceRegistryHydration.deriveProviderInstanceConfigMap,
 ).pipe(
-  Layer.provide(ForkLayers.gatedPty(layerPtyAdapter).pipe(Layer.provide(layerServerSettings))), // Fork
+  Layer.provide(ForkLayers.gatedPty.pipe(Layer.provide(layerServerSettings))), // Fork
+  Layer.provide(layerPtyAdapter),
   Layer.provide(layerPortScanner),
   Layer.provide(layerNativeTelemetry),
 );

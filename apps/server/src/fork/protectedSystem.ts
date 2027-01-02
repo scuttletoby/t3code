@@ -60,6 +60,9 @@ export const KIND_NAMES: Readonly<Record<ProtectedHostKind, string>> = {
   wsl: "WSL",
 };
 
+/** Folder and account numbers, read by this file on Windows, Windows Server and Ubuntu. */
+const IDENTITY_RUN = "https://github.com/scuttletoby/t3code/actions/runs/53242116446";
+
 type Spawner = ChildProcessSpawner.ChildProcessSpawner["Service"];
 
 /** A system program's output, by its full path: an earlier PATH entry must not answer. */
@@ -86,7 +89,7 @@ const windows = (spawner: Spawner): ProtectedSystem => {
   return {
     kind: /\bserver\b/i.test(system) ? "windows-server" : "windows-pc",
     recordPath: managedPolicyPath("win32"),
-    identityProvenBy: undefined,
+    identityProvenBy: IDENTITY_RUN,
     version: Effect.succeed({ system, version: NodeOS.release() }),
     account: ask(spawner, "C:\\Windows\\System32\\whoami.exe", ["/user", "/fo", "csv", "/nh"]).pipe(
       Effect.map((answer) => {
@@ -149,7 +152,7 @@ const LINUX_ONE_NUMBER = new Set(["ext2", "ext3", "ext4", "xfs"]);
 const linux = (kind: "linux" | "wsl"): ProtectedSystem => ({
   kind,
   recordPath: managedPolicyPath("linux"),
-  identityProvenBy: undefined,
+  identityProvenBy: kind === "linux" ? IDENTITY_RUN : undefined,
   version: textOf("/etc/os-release").pipe(
     Effect.map((text) => {
       const field = (name: string) =>

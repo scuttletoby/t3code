@@ -50,3 +50,13 @@ export const settingsWithRecord = <E, R>(
         Object.assign(Object.create(service), { protectedProjects: record }),
     ),
   ).pipe(Layer.provide(settings));
+
+const ownSettings = Layer.effect(
+  ServerSettings.ServerSettingsService,
+  ServerSettings.ServerSettingsService,
+);
+/** For a fixture's list of overrides: its own settings, with a record T3 cannot read if asked. */
+export const settingsOverride = (recordUnreadable = false) =>
+  recordUnreadable
+    ? settingsWithRecord(ownSettings, { kind: "unreadable", reason: "The record is damaged." })
+    : ownSettings;

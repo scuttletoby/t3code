@@ -229,7 +229,9 @@ const make = Effect.gen(function* () {
       lockedSettings: policy.summary.lockedSettings,
     });
   }
-  return yield* withProtectedRecord(policy, platform); // Fork
+  const judged = yield* withProtectedRecord(policy, platform); // Fork
+  if (judged !== policy) return judged; // Fork
+  return policy;
 });
 
 // A single-executable server resolves packages on disk only through `require`.

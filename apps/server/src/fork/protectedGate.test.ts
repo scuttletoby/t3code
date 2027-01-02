@@ -15,6 +15,7 @@ import {
   protectedReasonText,
   ProviderDriverKind,
   ProviderInstanceId,
+  ScheduledTaskUpsertInput,
 } from "@t3tools/contracts";
 import { managedPolicyPath, readManagedPolicyFile } from "@t3tools/shared/managedPolicyFile";
 import { PtyAdapter } from "@t3tools/shared/PtyAdapter";
@@ -23,11 +24,16 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
+import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
+import { makeScheduledTaskServiceLayer } from "../../testkit/ScheduledTaskHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProtectedGate from "./protectedGate.ts";
 import { windowsPolicyInWsl, withProtectedRecord } from "./protectedPolicy.ts";
@@ -40,6 +46,7 @@ import {
   ProtectedSystemForTests,
 } from "./protectedSystem.ts";
 
+const decodeTask = Schema.decodeEffect(ScheduledTaskUpsertInput);
 const APP = ProjectId.make("app");
 const GAME = ProjectId.make("game");
 const PICKED = ProviderInstanceId.make("codex");
@@ -519,7 +526,7 @@ describe("the gate", () => {
         adapter.spawn({ shell: "sh", cwd, cols: 80, rows: 24, env: {} }),
       );
       return { result, spawned: [...spawned] };
-    }).pipe(Effect.provide(ProtectedGate.gatedPty(pty).pipe(Layer.provide(settingsOf(record)))));
+    }).pipe(Effect.provide(ProtectedGate.gatedPty.pipe(Layer.provide([pty, settingsOf(record)]))));
   const record = recordOfPicks({ app: "codex" }, { "/app": "app", "/game": "game" });
 
   it.effect("opens a terminal only in a protected project", () =>
@@ -542,8 +549,8 @@ describe("the gate", () => {
       const own = PtyAdapter.of({ spawn: () => Effect.die("not used") });
       const gated = yield* PtyAdapter.pipe(
         Effect.provide(
-          ProtectedGate.gatedPty(Layer.succeed(PtyAdapter, own)).pipe(
-            Layer.provide(settingsOf(undefined)),
+          ProtectedGate.gatedPty.pipe(
+            Layer.provide([Layer.succeed(PtyAdapter, own), settingsOf(undefined)]),
           ),
         ),
       );
@@ -553,6 +560,51 @@ describe("the gate", () => {
       assert.isUndefined(yield* ProtectedGate.startRefusal(settings, undefined));
       assert.isUndefined(yield* ProtectedGate.projectStartRefusal(settings, GAME));
     }),
+  );
+
+  it.effect(
+    "a schedule runs no gate script while the record of protected projects cannot be used",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-11-01T08:00:00.000Z"));
+        const ran = yield* Ref.make(0);
+        const layer = makeScheduledTaskServiceLayer({
+          decorateLaunch: (real) => ({
+            ...real,
+            launch: () =>
+              Ref.update(ran, (n) => n + 1).pipe(Effect.andThen(Effect.die("launched"))),
+            isNonGitProject: () => Effect.succeed(false),
+          }),
+          processRunner: {
+            run: () => Ref.update(ran, (n) => n + 1).pipe(Effect.andThen(Effect.die("ran"))),
+          },
+          policy: { schemaVersion: 1, organization: "Example", protectedProjects: {} as never },
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          const { task } = yield* service.upsert(
+            yield* decodeTask({
+              commandId: "gate",
+              title: "Review",
+              prompt: "Review the open pull requests.",
+              enabled: true,
+              projectId: "gate",
+              modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              gateScript: "test -f ready",
+              workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
+              schedule: { type: "interval", everyMs: 60_000 },
+            }),
+          );
+          yield* TestClock.adjust("66 seconds");
+          yield* service.subscribeList().pipe(
+            Stream.filter(({ tasks }) => tasks[0]?.nextRunAt !== task.nextRunAt),
+            Stream.runHead,
+          );
+          assert.strictEqual(yield* Ref.get(ran), 0);
+        }).pipe(Effect.provide(layer));
+      }),
   );
 
   it.effect(
