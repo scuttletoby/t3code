@@ -33,7 +33,8 @@ say("filter by port", bash("sudo pfctl -a com.apple/t3 -f /tmp/pf.conf 2>&1 | gr
 for (const [n, text] of Object.entries({
   "tag without state": `pass out on lo0 proto tcp from any to any user ${FREE} no state tag T3FREE\nblock in quick on lo0 proto tcp tagged T3FREE user != ${FREE}\n`,
   "tag, all of it refused (does a tag travel at all?)": `pass out on lo0 proto tcp from any to any user ${FREE} no state tag T3FREE\nblock in quick on lo0 proto tcp tagged T3FREE\n`,
-  "everything local refused except a range of its own": `pass out quick on lo0 proto tcp from any to any port 18778:18799 user ${FREE}\nblock return out quick on lo0 proto tcp from any to any user ${FREE}\n` })) {
+  "everything local refused except a range of its own": `pass out quick on lo0 proto tcp from any to any port 18778:18799 user ${FREE}\nblock return out quick on lo0 proto tcp from any to any user ${FREE}\n`,
+  "the same for the start of a connection only": `block return out quick on lo0 proto tcp from any to any port != 18778 flags S/SA user ${FREE}\n` })) {
   fs.writeFileSync("/tmp/pf.conf", text); bash("sudo pfctl -a com.apple/t3 -f /tmp/pf.conf");
   rows.push([n + ": the person's page", await curl("free", 18777)], [n + ": its own page", await curl("free", 18778)], [n + ": the person asks the free-time page", await curl("person", 18778)]);
 }
@@ -41,10 +42,10 @@ bash("sudo pfctl -a com.apple/t3 -F all"); theirs.end();
 // Two ways to names that need time: Spotlight, and the search of the disk's catalogue.
 const d = "/Users/Shared/lab-find/secret", f = `findme${process.pid}plan.txt`; fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(`${d}/${f}`, "MARKWORD" + process.pid + "\n");
 say("Spotlight", bash(`sudo mdutil -i on / /System/Volumes/Data 2>&1 | tr '\n' ' '; mdimport '${d}/${f}' 2>&1 | tail -2; ps -axo command | grep -c '[m]ds_stores'; mdls -name kMDItemFSName '${d}/${f}' 2>&1`).text);
-const spot = () => sh("mdfind", ["-name", f], { timeout: 9000 }).out.includes(f); for (let i = 0; i < 25 && !spot(); i++) await wait(1500);
+const spot = () => sh("mdfind", ["-name", f], { timeout: 9000 }).out.includes(f); for (let i = 0; i < 60 && !spot(); i++) await wait(1500);
 const finds = async (when) => { const mine = spot(), theirs_ = await free(["/usr/bin/mdfind", "-name", f], { timeout: 15000 }), cat = (t) => t.trim().split("\n").at(-1); rows.push([when + ": Spotlight", `the person ${mine ? "finds it" : "finds nothing"}; free time ${theirs_.text.includes(f) ? "FINDS IT" : "finds nothing"}`]);
   const [a, b] = [sh("/opt/lab/native", ["search", f, "45"], { timeout: 60000 }).text, (await free(["/opt/lab/native", "search", f, "45"], { timeout: 60000 })).text]; rows.push([when + ": catalogue of the disk", `the person: ${cat(a)}; free time: ${cat(b)}`]); };
-await finds("before"); say("protect", acct("protect", d).text); await finds("protected");
+await finds("before"); say("protect", acct("protect", d).text); await finds("protected"); say("undo", acct("undo").text); await finds("opened again");
 // 3. Places every program of the Mac may use, with their rights, and what this account may plant there.
 for (const p of ["/usr/local/bin", "/opt/homebrew/bin", "/Applications", "/Library/LaunchDaemons", "/Library/LaunchAgents", "/Library/Application Support", "/Library/PrivilegedHelperTools", "/Users/Shared", "/private/tmp", "/private/var/tmp", "/Volumes", "/etc", "/etc/paths.d", "/Library/Preferences", "/cores"]) { const r = root("-n", "-u", FREE, "touch", p + "/lab-plant"); rows.push(["free time writes in " + p, `${r.status === 0 ? "YES" : "refused"} (${sh("stat", ["-f", "%Sp %Su:%Sg", p]).text})`]); root("rm", "-f", p + "/lab-plant"); }
 table(["question", "answer"], rows); acct("remove"); process.exit(0);

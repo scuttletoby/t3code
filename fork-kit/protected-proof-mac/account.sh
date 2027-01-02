@@ -55,7 +55,7 @@ install() { # person's short name
   chmod +a "user:$1 allow list,search,readattr,readextattr,readsecurity" $FHOME
   chmod +a "user:$1 allow list,search,add_file,add_subdirectory,delete_child,read,write,append,execute,delete,readattr,writeattr,readextattr,writeextattr,readsecurity,file_inherit,directory_inherit" $FHOME/projects
   step no timed jobs
-  for f in cron at; do touch /private/var/at/$f.deny; grep -qx $FREE /private/var/at/$f.deny || echo $FREE >> /private/var/at/$f.deny; done
+  for f in cron at; do [ -e /private/var/at/$f.deny ] || { put made-$f yes; touch /private/var/at/$f.deny; }; grep -qx $FREE /private/var/at/$f.deny || echo $FREE >> /private/var/at/$f.deny; done
   step programs
   cp "$0" "$PROG/.account.new"; chmod 755 "$PROG/.account.new"; mv -f "$PROG/.account.new" "$PROG/account.sh"
   [ -f "$PROG/free.sh" ] || { printf '#!/bin/bash\nexec /bin/sleep 100000\n' > "$PROG/.free.new"; chmod 755 "$PROG/.free.new"; mv -f "$PROG/.free.new" "$PROG/free.sh"; }
@@ -89,6 +89,10 @@ missing() { # files without our entry, or where an entry that lets somebody in i
     /^ [0-9]+: / { if (/ allow /) early=1; else if (!early && index($0,f) && / deny (read|list),/ && /,chown/ && !/limit_inherit/) ok=1 }
     END { if (seen && !ok) bad++; printf "%d\n", bad }'
 }
+# A snapshot keeps the rights of its day, and every account may mount one. So none from an open time may stay.
+volume() { df "$1" | awk 'NR==2{ $1=$2=$3=$4=$5=$6=$7=$8=""; sub(/^ +/,""); print}'; }
+copies() { diskutil apfs listSnapshots "$(volume "$1")" 2>/dev/null | sed -n 's/^.*Name: *//p'; }
+leftover() { copies "$1" | grep -Fxf "$REC/old-copies" 2>/dev/null | grep -c .; }
 protect() {
   local d; d=$(cd "$1" && pwd -P) || return 1
   refuse "$d" || return 1
@@ -113,6 +117,9 @@ protect() {
   step home of the person
   chmod -a "user:$FREE deny list,search,readattr,readextattr,readsecurity" "$(phome)" 2>/dev/null
   chmod +a "user:$FREE deny list,search,readattr,readextattr,readsecurity" "$(phome)"
+  step old copies on the same disk
+  copies "$d" > "$REC/.old.new"; mv -f "$REC/.old.new" "$REC/old-copies"
+  local c; while read -r c; do [ -z "$c" ] || diskutil apfs deleteSnapshot "$(volume "$d")" -name "$c" >/dev/null 2>&1; done < "$REC/old-copies"
   step check
   put state protected
   check || { put state broken; return 1; }
@@ -143,6 +150,7 @@ check() {
   x=$(find -x "$d" -user $FREE 2>/dev/null | wc -l | tr -d ' '); [ "$x" = 0 ] || bad="$bad; $x files belong to free time"
   closed "$(phome)" search || bad="$bad; home open"
   while read -r p; do closed "$p" delete_child || bad="$bad; folder above open"; done < <(parents "$d")
+  [ -f "$REC/old-copies" ] && { x=$(leftover "$d"); [ "$x" = 0 ] || bad="$bad; $x old copies of the disk"; } || bad="$bad; old copies not looked at"
   # The last word is a real try as the account itself.
   x=$(sudo -n -u $FREE /bin/ls "$d" 2>&1) && bad="$bad; free time can list it"
   x=$(find -x "$d" -type f -print -quit); [ -z "$x" ] || { sudo -n -u $FREE /bin/cat "$x" >/dev/null 2>&1 && bad="$bad; free time can read it"; }
@@ -174,7 +182,7 @@ undo() {
   step folders above and home
   while read -r p; do chmod -a "user:$FREE deny add_file,add_subdirectory,delete_child,delete,writeattr,writesecurity,chown" "$p" 2>/dev/null; done < <(parents "$d")
   chmod -a "user:$FREE deny list,search,readattr,readextattr,readsecurity" "$(phome)" 2>/dev/null
-  step forget the folder; rm -f "$REC/folder" "$REC/folder-id" "$REC/old-mode"; put state installed
+  step forget the folder; rm -f "$REC/old-copies" "$REC/folder" "$REC/folder-id" "$REC/old-mode"; put state installed
 }
 remove() {
   [ -d "$REC" ] || { echo "nothing to remove"; return 0; }
@@ -185,7 +193,7 @@ remove() {
   for v in start check repair; do launchctl bootout system/$CTL.$v 2>/dev/null; done
   rm -f /Library/LaunchDaemons/{$JOB,$CTL.{start,check,repair}}.plist /Library/LaunchDaemons/.codes.t3.*
   step timed jobs
-  for f in cron at; do [ -f /private/var/at/$f.deny ] && { grep -vx $FREE /private/var/at/$f.deny > /private/var/at/.$f.new; if [ -s /private/var/at/.$f.new ]; then cat /private/var/at/.$f.new > /private/var/at/$f.deny; else rm -f /private/var/at/$f.deny; fi; rm -f /private/var/at/.$f.new; }; done
+  for f in cron at; do [ -f /private/var/at/$f.deny ] && { grep -vx $FREE /private/var/at/$f.deny > /private/var/at/.$f.new; cat /private/var/at/.$f.new > /private/var/at/$f.deny; [ "$(get made-$f)" = yes ] && [ ! -s /private/var/at/$f.deny ] && rm -f /private/var/at/$f.deny; rm -f /private/var/at/.$f.new; }; done
   step temp folder
   exists && { t=$(sudo -n -u $FREE getconf DARWIN_USER_TEMP_DIR); case "$t" in /var/folders/*/*/T/) rm -rf "/private${t%/T/}";; esac; }
   step home; rm -rf $FHOME

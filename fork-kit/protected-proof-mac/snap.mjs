@@ -23,16 +23,21 @@ const through = async (when, snap) => {
 };
 if (part === "local") {
   const old = shot(); say("snapshot before the protection", old); await through("snapshot from before the protection", old);
-  say("protect", acct("protect", d).text); await through("the same old snapshot, project protected now", old);
+  // First only the rights, as a setup without the step for old copies would leave it.
+  acct("protect", d); root("sh", "-c", "true"); const gone = !names().includes(old); say("the setup removed the old snapshot", gone);
+  acct("undo"); const again = shot(); bash(`chmod 700 '${d}'; chmod -R +a "user:${FREE} deny read,write,execute,append,delete" '${d}'`); await through("old snapshot, rights closed but the snapshot kept", again);
+  say("check while an old copy is there", acct("check").text); const pr = acct("protect", d); say("protect", `${pr.ms} ms ${pr.text}`); say("left", names());
   const fresh = shot(); say("snapshot after", fresh); await through("snapshot from after the protection", fresh);
-  const t = performance.now(); say("delete the old one", root("tmutil", "deletelocalsnapshots", old.match(/\d{4}-\d\d-\d\d-\d{6}/)[0]).text + ` ${Math.round(performance.now() - t)} ms`); say("left", names());
-  say("free time deletes or makes snapshots", (await free(["/bin/sh", "-c", `tmutil deletelocalsnapshots ${fresh.match(/\d{4}-\d\d-\d\d-\d{6}/)[0]}; tmutil localsnapshot; tmutil listlocalsnapshots /System/Volumes/Data`])).text); say("left then", names());
+  // Somebody opens the folder, the Mac takes its hourly snapshot, then T3 repairs.
+  bash(`chmod -R -N '${d}'; chmod -R 755 '${d}'`); const open = shot(); say("repair", acct("repair").text); say("the snapshot from the open time is gone", !names().includes(open)); const last = shot(); await through("snapshot from after the repair", last);
+  say("free time deletes or makes snapshots", (await free(["/bin/sh", "-c", `tmutil deletelocalsnapshots ${last.match(/\d{4}-\d\d-\d\d-\d{6}/)[0]}; tmutil localsnapshot; tmutil listlocalsnapshots /System/Volumes/Data`])).text); say("left then", names());
 }
 if (part === "backup") {
   // A small backup: everything big is left out, the two made-up folders stay in.
   say("disk", bash("hdiutil create -size 12g -type SPARSE -fs APFS -volname TMDisk /tmp/tm >/dev/null; hdiutil attach /tmp/tm.sparseimage | tail -1; sudo diskutil enableOwnership /Volumes/TMDisk; sudo tmutil setdestination /Volumes/TMDisk; sudo tmutil destinationinfo").text);
   bash(`for p in /Applications /Library /opt /private /usr /System /cores /Users/Shared/* /Users/*/* /Users/*/.[a-zA-Z]*; do case "$p" in /Users/Shared/lab-snap|${home}/.codex|${home}/.t3) ;; *) sudo tmutil addexclusion -p "$p" 2>/dev/null;; esac; done`);
-  const save = async (name) => { const r = root("perl", "-e", "alarm 240; exec @ARGV", "tmutil", "startbackup", "--block"); say(name, `${r.status} ${r.ms} ms ${r.text.slice(-300)}`); await wait(2000); const l = root("tmutil", "listbackups").text.split("\n"); say("  backups", l); return l.at(-1); };
+  bash("sudo sysctl debug.lowpri_throttle_enabled=0");
+  const save = async (name) => { const r = sh("sudo", ["tmutil", "startbackup", "--block"], { timeout: 330000 }); if (r.status !== 0) say("  state", root("tmutil", "status").text); say(name, `${r.status} ${r.ms} ms ${r.text.slice(-300)}`); await wait(2000); const l = root("tmutil", "listbackups").text.split("\n"); say("  backups", l); return l.at(-1); };
   const look = async (when, path) => {
     say("  mounted", bash("mount | grep -i -E 'timemachine|TMDisk|backup'; ls -lde /Volumes/.timemachine /Volumes/.timemachine/* /Volumes/TMDisk /Volumes/TMDisk/* 2>&1").text);
     const found = bash(`sudo find /Volumes/TMDisk /Volumes/.timemachine -path '*lab-snap/secret/plan.txt' -maxdepth 12 2>/dev/null | head -3`).text; say("  copy", found);
