@@ -15,7 +15,12 @@ put("/srv/swap.py", SWAP)
 
 def fill():
     """The same names on both sides: in the project they have to be closed, or belong to Free time; the victim's are the administrator's."""
-    sh("rm -rf %s %s/swap %s/swap-link /srv/open/second; mkdir -p /srv/open/second" % (VICTIM, P2, P2))
+    for _ in range(50):  # the watcher is at work too: a copy it makes at that moment keeps the folder from going
+        sh("rm -rf %s %s/swap %s/swap-link /srv/open/second" % (VICTIM, P2, P2))
+        if not any(map(os.path.lexists, (VICTIM, P2 + "/swap", P2 + "/swap-link"))):
+            break
+        time.sleep(0.1)
+    os.makedirs("/srv/open/second")
     for base in (VICTIM, P2 + "/swap"):
         os.makedirs(base + "/sub")
         for i in range(N):

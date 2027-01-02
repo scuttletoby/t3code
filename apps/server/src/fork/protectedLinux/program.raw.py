@@ -1433,8 +1433,13 @@ def watch():
     os.makedirs(RUN, 0o755, exist_ok=True)
     fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
     known, roots, full = {}, {}, []  # by the number the kernel gives each watched folder
+    # All programs of root share one allowance. Without any left, sshd lets nobody in and systemctl hangs: half stays free.
+    most = int(text_of("/proc/sys/fs/inotify/max_user_watches") or 8192) // 2
 
     def add(folder, path, mask):
+        if len(known) >= most:
+            full.append(path)
+            return -1
         number = libc.inotify_add_watch(fd, os.fsencode(it(folder)), mask | 0x01000000)  # IN_ONLYDIR
         if number >= 0:
             known[number] = path

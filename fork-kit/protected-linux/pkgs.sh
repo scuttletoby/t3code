@@ -3,7 +3,7 @@
 exec 3>&1
 if command -v apt-get >/dev/null; then
   export DEBIAN_FRONTEND=noninteractive; echo "packages: the lists" >&3; timeout 120 apt-get -qq -o Acquire::http::Timeout=20 update || echo "packages: the lists did not come whole" >&3
-  names=(); for p in acl attr at cron btrfs-progs exfatprogs dosfstools curl git gcc libc6-dev python3-venv xz-utils psmisc "$@"; do apt-cache show "$p" >/dev/null && names+=("$p"); done
+  names=(); for p in acl attr at cron btrfs-progs exfatprogs dosfstools curl git gcc libc6-dev python3-venv xz-utils psmisc nftables "$@"; do apt-cache show "$p" >/dev/null && names+=("$p"); done
   # Only the download can hang on a mirror, and only a download can be ended without harm.
   for n in 1 2 3; do echo "packages: download, try $n" >&3; timeout 100 apt-get -qq -y -d -o Acquire::http::Timeout=20 install --no-install-recommends "${names[@]}" && break; done
   echo "packages: install" >&3; apt-get -qq -y install --no-install-recommends "${names[@]}"; echo "packages: done ($?)" >&3

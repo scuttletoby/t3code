@@ -40,7 +40,7 @@ subprocess.Popen(as_person + [sys.executable, "/srv/other.py"], cwd="/", stdout=
 print("| what | as wanted | answer |\n| --- | --- | --- |")
 # Counters and handle numbers move by themselves.
 rules = lambda: re.sub(r"counter packets \d+ bytes \d+|# handle \d+|expires \S+", "", sh("nft list ruleset")[1])
-first = rules()
+must("nft 'table inet persons_own { chain c { type filter hook input priority 0; policy accept; tcp dport 9 drop; }; }'")  # a rule of the person from before
 r = setup(); expect("setup", good(r), why(r))
 
 
@@ -74,6 +74,7 @@ os.chmod(FREE, 0o711); r = start(); expect("Free time starts, and nothing is tol
 must("nft delete table inet t3code_free; systemctl stop t3code-watch"); time.sleep(0.5); seen = tries()
 expect("control: without the rule Free time opens them too", all(seen.get(k) for k in THEIRS + OWN), seen); r = program("look"); expect("  and the check tells it, and is still closed", good(r) and "localhost-open" in str(r), why(r))
 sh("systemctl start t3code-watch"); time.sleep(3); program("test"); closed("with the rule", tries())
+expect("the person's own rule from before is still there", "tcp dport 9 drop" in sh("nft list table inet persons_own")[1])
 
 
 def comes_back(title, command):
@@ -83,7 +84,6 @@ def comes_back(title, command):
     expect(title, code == 0 and time.time() - began < 15, [out[-120:], "looked %.1f s" % (time.time() - began)]); closed("  after it", tries())
 
 
-must("nft 'table inet persons_own { chain c { type filter hook input priority 0; policy accept; tcp dport 9 drop; }; }'")
 comes_back("somebody empties the whole firewall (nft flush ruleset)", "nft flush ruleset")
 must("nft 'table inet persons_own { chain c { type filter hook input priority 0; policy accept; tcp dport 9 drop; }; }'")
 if os.path.exists("/etc/nftables.conf"):

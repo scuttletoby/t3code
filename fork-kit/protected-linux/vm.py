@@ -56,7 +56,8 @@ def power_cut():
 
 print("## first start took %d s" % boot(), flush=True); vin("cloud-init status --wait", 200)
 must("scp -q -r %s -P 2222 %s root@127.0.0.1:/root/lab" % (SSH, HERE))
-vin("sh -c 'command -v bash && bash /root/lab/pkgs.sh || touch /etc/t3-lab-disposable'", 600)
+began = time.time(); code, out = vin("sh -c 'if command -v bash; then bash /root/lab/pkgs.sh; else touch /etc/t3-lab-disposable; fi'", 1200)
+print("## the packages took %d s (%d) %s" % (time.time() - began, code, out[-200:] if code else ""), flush=True)
 PY = vin("command -v python3 || ls /usr/libexec/platform-python")[1].split("\n")[-1]
 PROGRAM = PY + " -I /etc/t3code/protected/program.py "
 DRIVE = PY + " -I /root/lab/drive.py /srv/t3app/program.raw.py "

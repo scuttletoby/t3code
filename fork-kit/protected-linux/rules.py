@@ -6,21 +6,22 @@ HERE = os.path.dirname(os.path.abspath(__file__)); GOOD = open(HERE + "/program.
 RULES = {
     "files": [
         ("no link is followed on the way", [("LOOK = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC", "LOOK = os.O_PATH | os.O_CLOEXEC"), ("FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC", "FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC"), ("    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)", "    return True")], "race", "the program is never fooled"),
-        ("a file of Free time is replaced by a copy, not only given away", [("                if private_copy(folder, name, fd, s, person):\n                    done.append(path)", "                own(fd, person); done.append(path)")], "watch", "what the person writes there afterwards"),
+        ("a file of Free time is replaced by a copy, not only given away", [("                if private_copy(folder, name, fd, s, person):\n                    done.append(path)", "                own(fd, person); done.append(path)")], "watch", "a file of Free time with a second name in its home gets a copy"),
         ("a second name is closed", [('return "second" if stat.S_ISREG(s.st_mode) and s.st_nlink > 1 else None', "return None")], "watch", "a second name of the person's own file is closed"),
+        ("the watcher leaves half of root's watches free", [('max_user_watches") or 8192) // 2', 'max_user_watches") or 8192)')], "watch", "  and half of what root may watch stays free"),
         ("the watcher follows folders that arrive later", [("            if stat.S_ISDIR(s.st_mode):\n                round_of(path + \"/\" + name)", "            pass")], "watch", "10,000 second names at once"),
     ],
     "localhost": [
         ("connections to this computer are refused", [('  iif lo meta mark 0x74336672 ct state new reject comment "T3 Code: Free time and localhost"\n', "")], "wall", "with the rule"),
-        ("only its own table is touched", [('return """table {0}\ndelete table {0}\n', 'return """flush ruleset\n')], "wall", "undo takes only its own table away"),
+        ("only its own table is touched", [('return """table {0}\ndelete table {0}\n', 'return """flush ruleset\n')], "wall", "the person's own rule from before is still there"),
         ("its own web server is allowed", [('mine = \'  meta mark', "mine = '  # meta mark")], "wall", "with the rule"),
         ("somebody else's change of the firewall is heard", [("fire.bind((0, 1 << 6))", "fire.bind((0, 0))")], "wall", "somebody empties the whole firewall"),
     ],
     "refusals": [
         ("a link in the path", [('                if stat.S_ISLNK(os.fstat(fd).st_mode):\n                    raise OSError(errno.ELOOP, "a link", at)\n', ""), ("LOOK = os.O_PATH | os.O_NOFOLLOW", "LOOK = os.O_PATH")], "refuse", "a link"),
-        ("a drive that is a file", [('os.path.exists("/sys/dev/block/%s/loop" % row["dev"])', "False")], "refuse", "ext4 in a file"),
+        ("a drive that is a file", [('os.path.exists("/sys/dev/block/%s/loop" % row["dev"])', "False")], "refuse", "vfat in a file"),
         ("a drive type that is not on the list", [('if row["fs"] not in DRIVES:', "if False:")], "refuse", "a drive in memory"),
-        ("a network drive", [('if row["fs"] in NETWORK:', "if False:"), ('if row["fs"] not in DRIVES:', "if False:")], "refuse", "a network drive (NFS)"),
+        ("a network drive", [('if row["fs"] in NETWORK:', "if False:"), ('if row["fs"] not in DRIVES:', 'if row["fs"] not in DRIVES + ("nfs4",):')], "refuse", "a network drive (NFS)"),
         ("mounts in the folder", [('if inside(other["at"], path):', "if False:")], "refuse", "another drive is mounted inside"),
         ("mounts of the folder", [('inside(other["root"], here):', "False:")], "refuse", "a part is also shown elsewhere"),
         ("a system nobody tested", [('if about.get("ID") not in PROVEN:\n        raise', 'if about.get("ID") not in PROVEN:\n        return\n        raise')], "refuse", "a system nobody tested"),
@@ -33,13 +34,13 @@ RULES = {
         ("the running programs are looked at", [("    processes = running(record[\"uid\"])\n", "    return\n")], "life states", "a program of the account outside the unit"),
         ("the folder is the same one", [('        if number != f["number"]:', "        if False:")], "life states", "the folder is swapped for another"),
         ("the account really tries", [("    real_try(record); assert_running(record)", "    assert_running(record)")], "life states", "Docker listens on its network port"),
-        ("every old right is kept", [("            self.all[key] = {\"path\": path, \"mode\": stat.S_IMODE(s.st_mode)", "            self.all[key] = {\"path\": path, \"mode\": 0o700")], "life way", "undo gives back exactly the old state"),
+        ("every old right is kept", [("            self.all[key] = {\"path\": path, \"mode\": stat.S_IMODE(s.st_mode)", "            self.all[key] = {\"path\": path, \"mode\": 0o700")], "life way", "undo gives a renamed file its old rights too"),
     ],
     "order": [
-        ("'protected' is written last", [('"checkVersion": CHECK_VERSION, "state": "setting up"', '"checkVersion": CHECK_VERSION, "state": "protected"')], "life cuts", "setup cut off at 'units'"),
+        ("'protected' is written last", [('    make_units(record); step("units")', '    make_units(record); record["state"] = "protected"; save_record(record); step("units")'), ('check(record, "setting up")', "check(record)")], "life cuts", "setup cut off at 'rights'"),
         ("stopped stays stopped", [("        if os.path.exists(STOPPED):\n            raise", "        if False:\n            raise")], "life way", "stopped stays stopped until it is allowed"),
-        ("the test comes before the start", [("Requires={gate}\n", ""), ('    if GATE not in got.get("Requires", "").split():', "    if False:")], "life cuts", "setup cut off at 'units'"),
-        ("the unit has a root folder of its own", [("RootDirectory={root}\n", ""), ('"RootDirectory": ROOT, ', "")], "doors", "nothing but what is told is open in the unit"),
+        ("the test comes before the start", [("Requires={gate}\n", ""), ('    if GATE not in got.get("Requires", "").split():', "    if False:")], "life states", "  Free time does not start with it"),
+        ("the unit has a root folder of its own", [("RootDirectory={root}\n", ""), ('"RootDirectory": ROOT, "RootDirectoryStartOnly": "yes", ', ""), ("RootDirectoryStartOnly=yes\nExecStartPost=+/usr/bin/nsenter --target 1 --mount -- {look}\n", "")], "doors", "nothing but what is told is open in the unit"),
     ],
 }
 SCRUB = """kill $(cat /run/lab-thief); systemctl disable --now t3code-watch t3code-test.timer t3code-protect.socket; systemctl stop t3code-free t3code-gate t3code-test; pkill -KILL -u t3-free-time
