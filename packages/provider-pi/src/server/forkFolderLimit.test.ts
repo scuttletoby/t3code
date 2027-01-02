@@ -616,7 +616,9 @@ describe("Pi folder questions", () => {
   /** A home folder of its own: this computer's settings say nothing here. */
   const withHome = async (home: string, use: () => Promise<void>, more: NodeJS.ProcessEnv = {}) => {
     const own = { HOME: home, USERPROFILE: home, HOMEDRIVE: "", HOMEPATH: "", APPDATA: "" };
-    const names = { ...own, XDG_CONFIG_HOME: "", GIT_CONFIG_GLOBAL: "", ...more };
+    const git = { GIT_CONFIG_GLOBAL: "", GIT_CONFIG_SYSTEM: "", GIT_TEMPLATE_DIR: "" };
+    const agents = { CLAUDE_CONFIG_DIR: "", CODEX_HOME: "", GEMINI_HOME: "" };
+    const names = { ...own, ...git, ...agents, XDG_CONFIG_HOME: "", ...more };
     const before = Object.keys(names).map((name) => [name, process.env[name]] as const);
     const set = (name: string, value: string | undefined) =>
       value ? (process.env[name] = value) : delete process.env[name];
