@@ -23,6 +23,16 @@ USER = {'model': 'opus', 'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [
 
 
 class UserInstall(unittest.TestCase):
+    def test_a_job_rule_that_is_on_is_refused_where_heavy_runs_no_jobs(self):
+        """#3444: a Mac's heavy only answers facts."""
+        err = io.StringIO()
+        with mock.patch.object(sys, 'platform', 'darwin'), mock.patch.object(os, 'geteuid', lambda: 501), \
+                mock.patch.object(tool.config, 'load', lambda hook: ({'testJobs': True}, None)), \
+                mock.patch.object(tool.jobrules, 'runs_jobs', lambda: (False, 'facts only')), \
+                mock.patch.object(tool, 'run', side_effect=AssertionError('wrote')), mock.patch.object(sys, 'stderr', err):
+            self.assertEqual(tool.main([]), 2)
+        self.assertIn('ruleGuard.testJobs cannot be on here', err.getvalue())
+
     def test_install_twice_run_and_uninstall(self):
         home = tempfile.mkdtemp(prefix='speed-hooks-')
         self.addCleanup(shutil.rmtree, home, True)
