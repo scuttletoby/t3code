@@ -17,6 +17,12 @@ that starts with its label and a colon (bold or a heading is fine):
   gives up.
 - **If no answer:** what happens when the owner never answers, and from when (the default, or that the work waits).
 - **Not checked:** what you did not check, and what would change the recommendation.
+- **Quick yes:** optional. Write `yes` only for a choice that can be undone and is not about money, keys, access, design
+  or anything public. The question then goes in the **Quick yes** group of Waiting on you, where one press can accept
+  several recommendations after showing each answer. Without this line it is in **Needs your thought**.
+
+Write the recommendation's first line so that it can stand alone as the answer, as it is posted without its
+"(sure)". Write **If no answer** so that it reads on after "Until then".
 
 ### Keeping the waiting list current
 
@@ -66,6 +72,7 @@ reports: it never fails the step, never labels or comments for it, and an answer
 | `option costs`         | an option whose text (sub-items too) does not say `cost` or `costs`           |
 | `if no answer`         | no `If no answer:` part with text                                             |
 | `not checked`          | no `Not checked:` part with text                                              |
+| `quick yes`            | a `Quick yes:` line that says neither yes nor no (leaving it out is fine)     |
 
 Text in a code block (fenced, or indented 4 spaces or a tab) is not read, so a quoted template does not count. An
 option holds the lines below it up to the next option; the list ends at a blank line followed by text that is not

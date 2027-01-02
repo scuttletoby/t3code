@@ -3,104 +3,38 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { ownerViewCache } from "../ownerViews/ownerViewCache.logic";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { doneNotSaved, needsYouStepsView } from "./needsYouSteps.logic";
+import { doneSaved, needsYouStepsView } from "./needsYouSteps.logic";
 
-const step = (id: string, extra: { why?: string; threadTitle?: string | null } = {}) => ({
+const step = (id: string, threadTitle: string | null = "Build") => ({
   id,
   step: `Do ${id}`,
-  why: extra.why ?? "",
+  why: "",
   threadId: ThreadId.make(`thread:${id}`),
-  threadTitle: extra.threadTitle === undefined ? "Build" : extra.threadTitle,
+  threadTitle,
   createdAt: 1,
 });
 
 describe("needsYouStepsView", () => {
-  it("shows nothing while loading", () => {
-    expect(needsYouStepsView({ type: "loading" }, "Desk")).toEqual({
-      rows: [],
-      problem: null,
-      nothingWaits: false,
+  it("lists the steps whose asking thread is known, and says when some or all are not read", () => {
+    const steps = [step("a"), step("b", null)];
+    expect(needsYouStepsView({ state: "read", steps })).toEqual({
+      rows: [step("a")],
+      loading: false,
+      unread: true,
     });
-  });
-
-  it("gives each open step a row naming the machine, with why and the asking thread", () => {
-    const view = needsYouStepsView(
-      {
-        type: "loaded",
-        answer: {
-          state: "read",
-          steps: [
-            step("a", { why: "Screen capture needs it", threadTitle: "Build" }),
-            step("b", { why: "It asked for a key!" }),
-            step("c", { threadTitle: null }),
-          ],
-        },
-      },
-      "Desk",
-    );
-    expect(view.problem).toContain("Some steps at Desk are hidden");
-    expect(view.rows).toEqual([
-      {
-        id: "a",
-        threadId: "thread:a",
-        title: "Needs you at Desk",
-        step: "Do a",
-        detail: 'Screen capture needs it. Asked by the thread "Build".',
-      },
-      {
-        id: "b",
-        threadId: "thread:b",
-        title: "Needs you at Desk",
-        step: "Do b",
-        detail: 'It asked for a key! Asked by the thread "Build".',
-      },
-    ]);
-  });
-
-  it("names a failed read and an unreadable file, never showing them as nothing waiting", () => {
-    expect(needsYouStepsView({ type: "loaded", answer: null }, "Desk").problem).toContain(
-      "Could not read the steps that need you at Desk",
-    );
-    expect(
-      needsYouStepsView(
-        { type: "loaded", answer: { state: "unreadable", issue: "it is not JSON" } },
-        "Desk",
-      ).problem,
-    ).toBe("The steps that need you at Desk cannot be read: it is not JSON.");
+    expect(needsYouStepsView({ state: "read", steps: [] }).unread).toBe(false);
+    expect(needsYouStepsView(undefined)).toEqual({ rows: [], loading: true, unread: false });
+    for (const answer of [null, { state: "unreadable" as const, issue: "it is not JSON" }]) {
+      expect(needsYouStepsView(answer)).toEqual({ rows: [], loading: false, unread: true });
+    }
   });
 });
 
-describe("nothingWaits", () => {
-  it("is true only when the steps were read and none is open", () => {
-    const read = (steps: ReadonlyArray<ReturnType<typeof step>>) =>
-      needsYouStepsView({ type: "loaded", answer: { state: "read", steps } }, "Desk");
-    expect(read([]).nothingWaits).toBe(true);
-    expect(read([step("a")]).nothingWaits).toBe(false);
-    expect(read([step("a", { threadTitle: null })]).nothingWaits).toBe(false);
-    // Loading, a failed read and an unreadable file are not known to be empty.
-    expect(needsYouStepsView({ type: "loading" }, "Desk").nothingWaits).toBe(false);
-    expect(needsYouStepsView({ type: "loaded", answer: null }, "Desk").nothingWaits).toBe(false);
-    expect(
-      needsYouStepsView(
-        { type: "loaded", answer: { state: "unreadable", issue: "it is not JSON" } },
-        "Desk",
-      ).nothingWaits,
-    ).toBe(false);
-  });
-});
-
-describe("doneNotSaved", () => {
-  it("is null when the step no longer waits", () => {
-    expect(doneNotSaved({ state: "done" })).toBeNull();
-    expect(doneNotSaved({ state: "already" })).toBeNull();
-    expect(doneNotSaved({ state: "unknown" })).toBeNull();
-  });
-
-  it("names a Done the server could not write", () => {
-    expect(doneNotSaved({ state: "unreadable" })).toBe(
-      "that machine could not read or write its steps file",
-    );
-  });
+it("takes a Done as saved when the step no longer waits", () => {
+  const saved = (["done", "already", "unknown", "unreadable"] as const).map((state) =>
+    doneSaved({ state }),
+  );
+  expect(saved).toEqual([true, true, true, false]);
 });
 
 it("shares reads, streams each machine and never restores a step from before Done", async () => {

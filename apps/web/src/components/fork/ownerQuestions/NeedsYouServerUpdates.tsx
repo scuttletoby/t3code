@@ -3,8 +3,8 @@
  * server is behind this app, or whose update failed, with the step and upstream's own Update (or
  * copy-the-command) button. serverUpdates.logic.ts decides the rows.
  */
-/* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
+import { T, useGT } from "gt-react";
 import { CircleArrowUpIcon } from "lucide-react";
 
 import { APP_VERSION } from "~/branding";
@@ -15,11 +15,12 @@ import { environmentUpdateStatesAtom } from "~/state/server";
 import { resolveServerSelfUpdateCapability, supportsDesktopAppUpdate } from "~/versionSkew";
 
 import {
+  type ServerUpdateRow,
   serverUpdatesNeedYou,
-  serverUpdatesTitle,
   type ServerUpdatesView,
 } from "./serverUpdates.logic";
-import { NEEDS_YOU_ROW, NEEDS_YOU_ROW_TEXT } from "./needsYouRow";
+import type { WaitingPlace } from "./waitingList.logic";
+import { WaitingRow } from "./WaitingRow";
 
 export function useServerUpdatesNeedingYou(
   environments: ReadonlyArray<EnvironmentPresentation>,
@@ -39,54 +40,49 @@ export function useServerUpdatesNeedingYou(
   );
 }
 
-export function NeedsYouServerUpdates({
-  view,
-  environments,
+export function UpdateRow({
+  place,
+  row,
+  serverConfig,
 }: {
-  readonly view: ServerUpdatesView;
-  readonly environments: ReadonlyArray<EnvironmentPresentation>;
+  readonly place: WaitingPlace;
+  readonly row: ServerUpdateRow;
+  readonly serverConfig: EnvironmentPresentation["serverConfig"] | undefined;
 }) {
-  if (view.rows.length === 0) return null;
-  const configOf = new Map(environments.map((e) => [e.environmentId, e.serverConfig] as const));
+  const gt = useGT();
+  const { machineLabel: machine, serverVersion: version, targetVersion: target } = row;
   return (
-    <section aria-label="T3 updates on your machines" className="flex flex-col gap-1">
-      <h2 className="px-3 text-xs font-medium text-muted-foreground">
-        {serverUpdatesTitle(view.rows)}
-      </h2>
-      {view.rows.map((row) => {
-        const serverConfig = configOf.get(row.environmentId);
-        return (
-          <div key={row.environmentId} className={NEEDS_YOU_ROW}>
-            <CircleArrowUpIcon
-              className={`mt-0.5 size-4 shrink-0 ${row.kind === "failed" ? "text-destructive" : "text-warning"}`}
-              aria-hidden
-            />
-            <div className={`${NEEDS_YOU_ROW_TEXT} gap-0.5`}>
-              <p className="text-sm">
-                T3 on {row.machineLabel} is {row.serverVersion}, not {row.targetVersion}
-              </p>
-              {row.state ? (
-                <div className="text-xs text-muted-foreground">
-                  <ServerUpdateProgress state={row.state} />
-                </div>
-              ) : null}
-              <p className="text-xs text-muted-foreground">{row.step}</p>
-            </div>
-            {row.kind === "running" ? null : (
-              <ServerUpdateAction
-                environmentId={row.environmentId}
-                serverLabel={row.machineLabel}
-                selfUpdate={resolveServerSelfUpdateCapability(serverConfig)}
-                installation={serverConfig?.environment.capabilities.serverInstallation}
-                desktopAppUpdate={supportsDesktopAppUpdate(serverConfig)}
-                targetVersion={row.targetVersion}
-                size="sm"
-                {...(row.kind === "failed" ? { label: "Retry" } : {})}
-              />
-            )}
-          </div>
-        );
-      })}
-    </section>
+    <WaitingRow
+      place={place}
+      icon={CircleArrowUpIcon}
+      title={gt`Update T3 Code on ${{ machine }}`}
+      project={gt`All projects`}
+      until={gt`Until then it runs ${{ version }}, not ${{ target }}`}
+      button={
+        row.kind === "running" ? null : (
+          <ServerUpdateAction
+            environmentId={row.environmentId}
+            serverLabel={machine}
+            selfUpdate={resolveServerSelfUpdateCapability(serverConfig)}
+            installation={serverConfig?.environment.capabilities.serverInstallation}
+            desktopAppUpdate={supportsDesktopAppUpdate(serverConfig)}
+            targetVersion={target}
+            size="sm"
+            {...(row.kind === "failed" ? { label: gt`Retry` } : {})}
+          />
+        )
+      }
+    >
+      {row.state ? (
+        <div className="text-xs text-muted-foreground">
+          <ServerUpdateProgress state={row.state} />
+        </div>
+      ) : null}
+      {row.route === "manual" && row.kind !== "running" ? (
+        <p className="text-xs text-muted-foreground">
+          {gt`Run this command on ${{ machine }}.`} <T>Then restart T3 Code there.</T>
+        </p>
+      ) : null}
+    </WaitingRow>
   );
 }

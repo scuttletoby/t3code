@@ -48,6 +48,8 @@ export const GuardApproval = Schema.Struct({
   threadId: Schema.NullOr(Schema.String),
   /** Its title now; `null` when it is gone or cannot be read. */
   threadTitle: Schema.NullOr(Schema.String),
+  /** Its project's title; absent when it cannot be read, and from older builds. */
+  project: Schema.optionalKey(Schema.String),
   /** Its top orchestrator thread (parents walked up); the thread itself when it has no parent. */
   /** `null` when the thread is not known here: the request shows on the page alone. */
   topThreadId: Schema.NullOr(Schema.String),

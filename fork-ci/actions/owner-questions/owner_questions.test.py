@@ -456,6 +456,11 @@ class TemplateCases(unittest.TestCase):
             with self.subTest(case['name']):
                 self.assertEqual(oq.template_gaps(body), case['missing'])
 
+    def test_quick_yes_shared_cases(self):
+        for case in CASES['quickYes']:
+            with self.subTest(case['//']):
+                self.assertEqual(oq.quick_yes(case['body']), case['expect'])
+
     def test_no_text_lacks_every_part(self):
         self.assertEqual(oq.template_gaps(None), ['recommendation', 'options', 'if no answer', 'not checked'])
 
