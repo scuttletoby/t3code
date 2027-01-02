@@ -16,7 +16,7 @@ checkout-cleanup event --branch NAME [--config FILE] # a pull request from branc
 checkout-cleanup event --path FOLDER [--config FILE] # a folder T3 is done with (a worktree it removed, its clone)
 checkout-cleanup run [--config FILE]                 # every checkout in the roots (by hand)
 ... --dry-run                                        # print what it would delete and why the rest stays; changes nothing
-checkout-cleanup check [--config FILE]               # only: can it read its settings and T3's databases (exit 2: no)
+checkout-cleanup check [--config FILE]               # only: can it read its settings, its roots and T3's databases (exit 2: no)
 ```
 
 `event` takes `--thread`, `--branch` and `--path` as often as needed. A thread event checks the thread's own
@@ -213,12 +213,15 @@ sparse or compacted.
   the folder stays or is put back. One that opens a file after that second look keeps an open file without a name.
 - **a journal is from an older version:** an intact, unchecked move is put back for fresh judgment. A checked
   move may already be partly deleted. It and its journal stay in place for inspection, with exit 1.
+- **a `git fetch` or `git status` runs in a worktree during a run:** the worktree is put back, exit 1. The next run judges
+  it again.
 - **a thread takes a checkout during a run:** the look after the rename reads T3 again and puts the folder back.
 - **another job removes a checkout during a run:** logged as `gone during the scan`, exit code unchanged. Only when the
   folder it was listed in is still there; a missing parent folder or an unmounted disk stays a failure.
 - **a root is missing or empty:** the other roots run. If a missing root appears during a run, deletion
   waits for the next run to check it for borrowers. A root that disappears, changes directory identity
-  or resolves to a different target also stops deletion.
+  or resolves to a different target also stops deletion. While a root may not be opened, every checkout stays, exit 1;
+  `check` names that root and exits 2, so the installer installs nothing.
 - **a checkout or a root is a btrfs subvolume** (a folder kept out of snapshots that way): it is renamed and
   deleted like a plain folder; the kernel lets its owner delete an emptied subvolume. A subvolume or mount further
   inside a checkout keeps it.

@@ -1303,6 +1303,12 @@ class Keeps(Case):
             check = ['check', '--config', self.at('machine.json')]
             self.assertEqual(tool.main(check), 0)
             self.assertIn('1 roots, 1 folders', out.getvalue())
+            self.section['roots'] += [{'path': '~/file/one'}, {'path': '~/file/two'}]
+            self.write(self.at('home', 'file'), 'no folder')
+            self.settings_file()
+            self.assertEqual(tool.main(check), 2)
+            for name in ('one', 'two'):
+                self.assertRegex(out.getvalue(), f'root may not be opened, .*{self.at("home", "file", name)}')
             self.write(self.database, 'no database')
             self.assertEqual(tool.main(check), 2)
             self.section['roots'] = []
@@ -2051,6 +2057,18 @@ class Stops(Case):
             self.kept(path, 'a commit or ref in it changed during the check')
         self.assertEqual(os.listdir(self.root), ['one'])
         self.kept(path, 'only a reflog has')
+        shutil.rmtree(path)
+
+        path, judge = self.worktree(), tool.Run.judge
+
+        def fetches(run, checkout, borrowed):
+            judge(run, checkout, borrowed)
+            self.git(path, 'fetch', '-q')
+        with mock.patch.object(tool.Run, 'judge', fetches):
+            code, text = self.run_tool()
+        self.assertEqual((code, os.listdir(self.root)), (1, ['tree']), text)
+        self.assertIn('worktree registration changed', text)
+        self.goes(path)
 
     def test_a_worktree_added_during_deletion_keeps_the_owner_even_on_recovery(self):
         for stopped in ('before', 'after', 'live'):

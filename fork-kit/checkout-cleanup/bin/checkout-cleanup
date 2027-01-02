@@ -1709,6 +1709,8 @@ class Run:
                 if replay:
                     tips = self.replay_history(entry, gone, git_dir)
                 taken = goes_with(nothing_inside(gone, ignored))
+                if not clone and entry.get('registration') is not None:
+                    check_registration(entry, tips)     # here a git fetch or git status since the first look puts it back
             except (Keep, OSError, ValueError):
                 if not checked:
                     self.restore(record, entry)
@@ -2047,8 +2049,10 @@ def main(argv):
                 raise Refused(str(ex)) from None
             for root in settings.missing:
                 print(f'root not there, skipped: {root}')
+            for why in settings.inaccessible:
+                print(f'root may not be opened, every checkout is kept: {why}')
             print(f'settings read: {len(settings.roots)} roots, {len(threads.folders)} folders of T3 threads')
-            return 0
+            return 2 if settings.inaccessible else 0
         if args.dry_run:
             return Run(settings, False, print).whole(pick)
         os.makedirs(settings.state, mode=0o700, exist_ok=True)
