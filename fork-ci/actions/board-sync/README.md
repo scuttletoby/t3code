@@ -22,6 +22,8 @@ or adds a "Current state" line. On close or merge, an open issue goes from `work
 trusted pull request names it or it has `status:in-progress`. Mapped status labels still take precedence. A status
 set after the close survives a rerun, except where a label or `labelOnly` controls it. The comparison uses the Status
 field's update time and the pull request's close time. Changes in the same second count as preceding the close.
+After a run sets an issue's card to `working`, it reads the open pull requests once more: when the last one closed in
+the meantime, it takes the card back to `new`, unless someone has moved it since.
 
 Only a pull request from a branch of the repository whose author has write access (`OWNER`, `MEMBER`,
 `COLLABORATOR`) moves, closes or edits the issues it names. A fork or an author without write access gets its own

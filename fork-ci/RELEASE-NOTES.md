@@ -25,6 +25,10 @@ release published while the list is read no longer stops it.
 up to three older days on each `demand --days` pass. Without one, run `ci_demand.py --since DAY --until DAY` for them.
 Then make snapshots that are already `final` again with `scorecard.py --day DAY`.
 
+### board-sync: two pull requests of one issue that close together no longer leave its card on `working` (#3091)
+
+After a run sets a card to `working` it reads the open pull requests again and plans once more.
+
 ### issue-state: a pull request says how it behaves on each kind of machine (#3374)
 
 With a new `machines` section beside `state` ([its keys](actions/issue-state/README.md#kinds-of-machines)), `check` wants
