@@ -1,0 +1,7 @@
+{
+  "why": "Migration 172 holds its own SQL text instead of importing a constant from live code, so an edit of that code or of the contracts files it reaches is no longer a schema change (#2995). Remove once upstream's own text holds the SQL.",
+  "added": [
+    "    WHERE deleted_at IS NULL AND archived_at IS NULL",
+    "  AND (instr(payload_json, '\"watch\"') > 0 OR instr(payload_json, char(92) || 'u00') > 0)"
+  ]
+}
