@@ -3208,6 +3208,15 @@ class OwnerOverride(unittest.TestCase):
         self.assertEqual(out_broken['hookSpecificOutput']['permissionDecision'], 'deny')
         self.assertEqual(called, [])
 
+    def test_only_a_call_within_the_policy_takes_back_the_card_of_the_refused_one(self):
+        # #3364: the same work passed another way, so nobody waits for the owner's click any more.
+        for effort, heard in (('low', 0), ('high', 1)):
+            passed = []
+            inp = {'model': 'claude-opus-4-6', 'effort': effort, 'prompt': 'work'}
+            self.m.decide({'tool_name': 'Agent', 'tool_input': inp}, lambda: (self.cfg, self.policy),
+                          passed=passed.append)
+            self.assertEqual(passed, [inp] * heard)
+
     def test_a_call_that_only_leaves_a_value_out_is_refused_without_asking_the_owner(self):
         # #2714: a missing model or effort is the agent's to add, so no override request (no card); a call that
         # also names a value outside the policy still asks.

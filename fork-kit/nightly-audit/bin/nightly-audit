@@ -1051,7 +1051,12 @@ class Audit:
         with os.fdopen(fd, 'w') as f:
             json.dump(item, f)
         try:
-            done = subprocess.run(self.filler + ['--json', 'add', path], capture_output=True, text=True, timeout=600)
+            # The briefs quote findings and titles: a path only this machine has keeps the item off the others, no more.
+            for option in (['--allow-brief-refusal'], []):
+                done = subprocess.run([*self.filler, '--json', *option, 'add', path], capture_output=True, text=True,
+                                      timeout=600)
+                if not (option and done.returncode == 2 and option[0] in done.stderr):
+                    break                           # else an older slot filler that does not know the option
         finally:
             os.unlink(path)
         try:
@@ -1063,7 +1068,8 @@ class Audit:
             about = ans.get('state') == 'refused' and ans.get('id') == item['id']
             raise (Refused if about else Problem)(
                 f'slot-filler refused {item["id"]}: {ans.get("why") or done.stderr.strip()[:300]}')
-        self.log(p['name'], f'queued {item["id"]} ({ans.get("state")})')
+        self.log(p['name'], f'queued {item["id"]} ({ans.get("state")})'
+                 + (f'; warning: {" ".join(str(ans["warning"]).split())}' if ans.get('warning') else ''))
 
     def lens_brief(self, p, cur, g, iid, seat):
         repo, cfg = p['repo'], cur['config']

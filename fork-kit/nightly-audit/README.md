@@ -44,9 +44,12 @@ Per project, once a night, inside the project's window (UTC, from its config):
    model counts. A late report from its failed predecessor cannot give out work.
 
    Text others wrote (titles, paths, findings, errors) stands in every brief as a code span, so the slot filler's
-   brief rules read it as data. An item the slot filler still refuses stops nothing else: its group is shown on the
-   report issue as not reviewed, each tick writes its brief anew and tries again (and the run ends as failed), and
-   when the window is over the night ends without it. `lastAudited` then stays and the next night reviews the group.
+   brief rules read it as data. A finding may name a file only this machine has: the item is then queued for the
+   machines that take its brief, and the log names the others (`slot-filler add --allow-brief-refusal`; an older slot
+   filler without that option refuses the item as before). An item the slot filler still refuses stops nothing else:
+   its group is shown on the report issue as not reviewed, each tick writes its brief anew and tries again (and the
+   run ends as failed), and when the window is over the night ends without it. `lastAudited` then stays and the next
+   night reviews the group.
 
 4. **Findings become work**. A blocker gets a fix writer as soon as its report is read, even while the other
    reviewer is still working. The remaining findings wait for the group. A later brief names the earlier job so

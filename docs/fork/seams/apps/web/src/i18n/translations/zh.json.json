@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all. #3116: A message sent while its account is known to be out of usage waits in the queue; the note's texts.",
   "added": [
     "\"a135458db20815f8\": \"本地模型\",",
     "\"2ff1149c36eb04b0\": \"在此计算机上运行\",",
@@ -175,6 +175,13 @@
     "\"b168d2ff1cdedc15\": \"你没有权限更改此 issue 的标签。\",",
     "\"890b403d88d95060\": \"“完成”未保存。\",",
     "\"3d9a5f0a58c2fd27\": \"打开其会话\",",
-    "\"d2ebeef61d64f220\": \"已标记为完成\","
+    "\"d2ebeef61d64f220\": \"已标记为完成\",",
+    "\"85763292411f761e\": [[\"account\"], \" 的用量已用完，恢复时间：\", [\"time\"], \"。\"],",
+    "\"31bd5c3727b8b831\": \"这些消息尚未发送，届时将自动发送。\",",
+    "\"ced6378dab22abb7\": \"这条消息尚未发送，届时将自动发送。\",",
+    "\"17d92bc7d0d96b75\": \"切换账号\",",
+    "\"6613dec18998c6c2\": \"仍然发送\",",
+    "\"8b208b812f0b175b\": \"等待同一账号\",",
+    "\"1fde8e922113f4b4\": \"无法切换账号\","
   ]
 }

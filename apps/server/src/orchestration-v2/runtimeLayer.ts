@@ -79,6 +79,7 @@ import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as ForkQueuedAlarm from "../fork/supervise/queuedAlarm.ts";
 import * as ForkThreadQueueGate from "../fork/threadQueueGate.ts";
+import * as ForkUsageHold from "../fork/usageHold.ts";
 
 export const layerEventInfrastructure = Layer.mergeAll(
   OrchestrationEventStore.layer,
@@ -238,6 +239,7 @@ const layerRunFinalizationServiceProvided = RunFinalizationService.layer.pipe(
 );
 
 const layerOrchestratorProvided = Orchestrator.layer.pipe(
+  ForkUsageHold.aroundDispatch, // Fork: typed messages wait for their account's usage
   // Fork: the queue gate the handoff service owns (a due handoff runs first); memoized by reference.
   Layer.provide(ForkThreadQueueGate.layer),
   Layer.provide(ForkQueuedAlarm.layer), // Fork: the supervisor looks at its queued alarms again (issue 3213)

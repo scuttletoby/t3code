@@ -59,6 +59,7 @@
     ".github/secret_scanning.yml",
     ".gitleaks.toml",
     ".gitleaksignore",
+    ".t3code/briefs/*",
     "apps/desktop/src/settings/DesktopClientSettings.removedKeys.test.ts",
     "apps/server/benchmarks/ForkWireBenchmarkAllowance*",
     "apps/server/src/cli/connect.holdWork.test.ts",

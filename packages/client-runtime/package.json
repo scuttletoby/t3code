@@ -335,6 +335,7 @@
     "./fork/remote-task": "./src/fork/remoteTask.ts",
     "./fork/task-permissions": "./src/fork/scheduledTaskPermissions.ts",
     "./fork/update-pause": "./src/fork/updatePause.ts",
+    "./fork/usage-hold": "./src/fork/usageHold.ts",
     "./state/auth": {
       "types": "./src/state/auth.ts",
       "default": "./src/state/auth.ts"

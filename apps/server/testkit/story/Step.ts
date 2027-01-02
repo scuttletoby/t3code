@@ -67,6 +67,7 @@ export type Step =
       readonly expected: boolean;
     }
   | { readonly _tag: "ResumeQueuedRuns" }
+  | { readonly _tag: "Act"; readonly label: string; readonly run: Effect.Effect<void> } // Fork
   | { readonly _tag: "Advance"; readonly by: Duration.Input }
   | {
       readonly _tag: "Reconcile";
@@ -212,3 +213,6 @@ export const runningTurn = (threadId: ThreadId, prompt: string): ReadonlyArray<S
   when(Thread.send(threadId, prompt)),
   ...turnStarts(threadId, prompt),
 ];
+
+/** Fork: something outside the server happens, such as a new usage reading. */
+export const act = (label: string, run: Effect.Effect<void>): Step => ({ _tag: "Act", label, run });

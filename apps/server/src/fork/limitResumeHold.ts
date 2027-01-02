@@ -35,7 +35,7 @@ export const isLimitResume = (command: OrchestrationV2ServerCommand): command is
   command.type === "message.dispatch" && command.usageLimitContinuationOfRunId !== undefined;
 
 /** Items that show a run worked; an automatic resume that only met the limit again has none. */
-const WORK_ITEMS: ReadonlyArray<OrchestrationV2TurnItem["type"]> = [
+export const WORK_ITEMS: ReadonlyArray<OrchestrationV2TurnItem["type"]> = [
   "assistant_message",
   "reasoning",
   "command_execution",

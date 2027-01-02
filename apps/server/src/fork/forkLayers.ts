@@ -39,6 +39,7 @@ import * as DelegatedResultReminder from "./delegatedResults/DelegatedResultRemi
 import * as FactsCommands from "./factsCommand.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
 import * as FleetUsage from "./fleetUsage/fleetUsage.ts";
+import * as UsageHold from "./usageHold.ts";
 import * as UsagePaceFile from "./fleetUsage/usagePace.ts";
 import * as WeeklyCost from "./fleetUsage/weeklyCost.ts";
 import * as ForkFeatures from "./forkFeatures.ts";
@@ -157,6 +158,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   // A thread stopped at its account's limit, its resume armed, resumes now on the next account
   // in the order with room (issue 881), instead of waiting for the reset.
   LimitResumeAccount.layer,
+  // A typed message whose account is out of usage waits in its queue and goes at the reset (issue 3116).
+  UsageHold.layer.pipe(Layer.provide(RuntimeLayer.layerEventSink)),
   // The lane store tells run records which lane a run worked for, and serves the lane tools
   // (issue 1156; off by default). One store, so one lock, for both.
   RunRecorder.layer.pipe(Layer.provideMerge(LaneStore.layer)),

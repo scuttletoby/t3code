@@ -3,9 +3,11 @@
 
   python3 -I -B issue_state.py check --repo OWNER/NAME --pr N [--config .t3code/issues.json]
   python3 -I -B issue_state.py check --repo OWNER/NAME --body-file FILE|- [--pr N] [--head BRANCH] [--config ..]
+                                 [--files-from FILE]
   python3 -I -B issue_state.py merge --repo OWNER/NAME [--config .t3code/issues.json] [--dry-run]
 
 Off unless the config has a `state` section. The texts are in issue_text.py, the rules in README.md next to this file.
+With a `machines` section beside it, `check` also wants the body's `## Machines` section (machines.py).
 `check` only reads. `merge` takes no pull request: every run looks at all pull requests merged into the default branch
 in the last DAYS days and does what is not done yet, so a run that failed, stopped or never started is made up for by
 the next one. What is done is written in the issue itself, in the same write as the change: the block's `applied` line,
@@ -16,6 +18,7 @@ import argparse, datetime, fnmatch, json, os, re, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import issue_text as it   # noqa: E402
+import machines as mc   # noqa: E402
 from issue_text import rc   # noqa: E402
 
 DAYS = 7
@@ -54,7 +57,9 @@ def load_config(path):
         return None
     except (OSError, ValueError) as e:
         raise ConfigError(f'{path}: {e}') from e
-    section = raw.get('state') if isinstance(raw, dict) else raw
+    section, machines = (raw.get('state'), raw.get('machines')) if isinstance(raw, dict) else (raw, None)
+    if machines is not None and (wrong := mc.problem_of(machines) or (section is None and 'machines needs the state section')):
+        raise ConfigError(f'{path}: {wrong}')
     if section is None:
         return None
     if not isinstance(section, dict) or set(section) - set(CONFIG_KEYS):
@@ -69,7 +74,7 @@ def load_config(path):
     if not isinstance(c['mergedSince'], str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', c['mergedSince']):
         raise ConfigError(f'{path}: state.mergedSince must be the day this was switched on, YYYY-MM-DD (pull requests '
                           'merged before it are left alone, so the first run does not comment on a week of old ones)')
-    return c
+    return {**c, 'machines': machines and {**mc.KEYS, **machines}}
 
 
 def exempt(pr, config):
@@ -110,6 +115,23 @@ def judge(number, body, repo, issues, owner_label):
         if not c.unclear:
             effects.append(f'#{n}: ' + _effect(number, c, issue, block, owner_label))
     return problems, effects
+
+
+def judge_machines(body, files, unread, config):
+    """What the body's `## Machines` section lacks for these changed files; `unread` more were not read, so what they
+    are is not known: they count as something a person can use."""
+    use = mc.usable(files, config)
+    lacks = mc.lacking(body, config) if use or unread else []
+    if lacks:
+        what = use[0] if use else f'{unread} more files than are read'
+        lacks[0] += f' (needed because this changes {what}' + (f' and {len(use) - 1} more)' if len(use) > 1 else ')')
+    return [f'Machines: {x}' for x in lacks]
+
+
+def machines_for(number, config):
+    """The `machines` config when it counts for this pull request (None: a new one), else None."""
+    c = config['machines']
+    return c if c and (number is None or number >= c['from']) else None
 
 
 def _judge_one(n, c, issue, block, owner_label):
@@ -435,51 +457,72 @@ class GitHub:
 
 
 def check(github, number, config):
-    """(status, problems, effects, related, what of the related issues was not looked up)."""
+    """(status, problems with the issues, problems with the machines, effects, related, what was not looked up)."""
     pr = github.query(f'pullRequest(number: {number}) {{ {PR} state changedFiles }}')['pullRequest']
     if not pr:
         raise rc.Unclear(f'no pull request #{number}')
     why = 'closed' if pr['state'] != 'OPEN' else exempt(pr, config)
     if why:
-        return f'not checked ({why})', [], [], [], ''
+        return f'not checked ({why})', [], [], [], [], ''
     claims, _, closing = it.claims(pr['body'], github.repo)
     named = list(dict.fromkeys([*claims, *closing]))
     issues = github.issues(named[:MAX_ISSUES]) if named else {}
     problems, effects = judge(number, pr['body'], github.repo, issues, config['ownerLabel'])
+    files, lacks, machines = None, [], machines_for(number, config)
+    if machines:   # decides the result, so a list that cannot be read is could-not-read
+        files = changed_files(github, number)
+        lacks = judge_machines(pr['body'], files, max(0, pr['changedFiles'] - len(files)), machines)
     try:
-        near, unread = nearby(github, number, pr['changedFiles'], named)
+        near, unread = nearby(github, changed_files(github, number) if files is None else files, pr['changedFiles'], named)
     except Exception as e:   # noqa: BLE001 - this list only warns, so it never changes the result
         near, unread = [], f'the open issues were not searched for the changed files: {e}'
-    return ('lacking' if problems else 'ok'), problems, effects, near, unread
+    return ('lacking' if problems or lacks else 'ok'), problems, lacks, effects, near, unread
 
 
-def check_body(github, body, number, head, config):
+def check_body(github, body, number, head, config, files=None):
     """check() of a body that is not on GitHub yet: agent-guards' issues-named-guard runs it before `gh pr create|edit`
     (#2484). One query at most, for the named issues and pull request `number` (None: a new one from the branch
-    `head`). The open issues are not searched for the changed files: that part only warns."""
+    `head`, which changes `files`; None: not known, so its machines are left to CI). The open issues are not searched
+    for the changed files: that part only warns."""
     claims, _, closing = it.claims(body, github.repo)
     named = [] if len(claims) > MAX_ISSUES else list(dict.fromkeys([*claims, *closing]))[:MAX_ISSUES]
     if len(named) > BATCH:
         raise rc.Unclear(f'the body names {len(named)} issues, more than one query reads ({BATCH})')
-    fields = ([f'pullRequest(number: {number}) {{ {PR} state }}'] if number else []) + ([issue_fields(named)] if named else [])
+    machines = machines_for(number, config)
+    more = ' changedFiles files(first: 100) { nodes { path } }' if machines else ''
+    fields = ([f'pullRequest(number: {number}) {{ {PR} state{more} }}'] if number else []) + ([issue_fields(named)] if named else [])
     found = github.query(' '.join(fields)) if fields else {}
     pr = found.get('pullRequest') if number else {'author': None, 'headRefName': head or '', 'state': 'OPEN'}
     if not pr:
         raise rc.Unclear(f'no pull request #{number}')
     why = 'closed' if pr['state'] != 'OPEN' else exempt(pr, config)
     if why:
-        return f'not checked ({why})', [], [], [], ''
+        return f'not checked ({why})', [], [], [], [], ''
     problems, effects = judge(number or 0, body, github.repo, issues_in(found, named), config['ownerLabel'])
-    return ('lacking' if problems else 'ok'), problems, effects, [], ''
+    lacks, unread = [], ''
+    if machines:
+        if number:
+            files = [f['path'] for f in pr['files']['nodes']]
+            files = None if pr['changedFiles'] > len(files) and not mc.usable(files, machines) else files
+        if files is None:
+            unread = 'the changed files are not known here, so the Machines section was not checked'
+        else:
+            lacks = judge_machines(body, files, 0, machines)
+    return ('lacking' if problems or lacks else 'ok'), problems, lacks, effects, [], unread
 
 
-def nearby(github, number, changed, named):
+def changed_files(github, number):
+    """The paths a pull request changes, MAX_FILES or a few more at most."""
     files = []
     for nodes in github.pages(f'pullRequest(number: {number}) {{ files(first: 100, after: $after) {{ pageInfo '
                               '{ hasNextPage endCursor } nodes { path } } }', 'pullRequest.files'):
         files += [f['path'] for f in nodes]
         if len(files) >= MAX_FILES:
             break
+    return files
+
+
+def nearby(github, files, changed, named):
     opened = [i for nodes in github.pages('issues(states: OPEN, first: 100, after: $after) { pageInfo { hasNextPage '
                                           'endCursor } nodes { number title body } }', 'issues') for i in nodes]
     left = max(0, changed - len(files))
@@ -577,17 +620,21 @@ def cli(argv=None, env=None, gh=None, out=print, now=None):
     p.add_argument('--dry-run', action='store_true')
     p.add_argument('--body-file', help='check only: this body instead of the pull request\'s on GitHub (- is stdin)')
     p.add_argument('--head', help='with --body-file and no --pr: the branch of the new pull request')
+    p.add_argument('--files-from', help='with --body-file and no --pr: a file with the paths it changes (`git diff -z`)')
     a = p.parse_args(argv)
     if not rc.REPOSITORY.match(a.repo) or (a.command == 'check' and not a.pr and a.body_file is None):
         p.error('--repo must be owner/name, and check needs --pr or --body-file')
-    body = None
+    body = files = None
     if a.command == 'check' and a.body_file is not None:
         try:
             with (open(0, encoding='utf-8', closefd=False) if a.body_file == '-' else
                   open(a.body_file, encoding='utf-8')) as f:
                 body = f.read()
+            if a.files_from:
+                with open(a.files_from, encoding='utf-8', errors='replace') as f:
+                    files = [x for x in f.read().split('\0') if x]
         except (OSError, ValueError) as e:
-            p.error(f'--body-file: {e}')
+            p.error(f'--body-file, --files-from: {e}')
     try:
         config = load_config(a.config)
     except ConfigError as e:
@@ -607,18 +654,23 @@ def cli(argv=None, env=None, gh=None, out=print, now=None):
     strict = config['mode'] == 'require' and (a.pr or config['requireFrom']) >= config['requireFrom']
     level, which = ('error' if strict else 'warning'), f'#{a.pr}' if a.pr else 'the new pull request'
     try:
-        status, problems, effects, near, unread = (check(github, a.pr, config) if body is None else
-                                                   check_body(github, body, a.pr, a.head, config))
+        status, problems, lacks, effects, near, unread = (check(github, a.pr, config) if body is None else
+                                                          check_body(github, body, a.pr, a.head, config, files))
     except Exception as e:   # noqa: BLE001 - an unforeseen error is a "could not read", never a quiet pass
         why = str(e) if isinstance(e, rc.Unclear) else f'unexpected {type(e).__name__}: {e}'
-        status, problems, effects, near, unread = 'could-not-read', [why], [], [], ''
+        status, problems, lacks, effects, near, unread = 'could-not-read', [why], [], [], [], ''
     lines = [f'### issue-state: {which} {status}', '']
-    for problem in problems:
+    for problem in problems + lacks:
         out(f'::{level}::issue-state: {rc.escape(problem)}')
         lines.append(f'- {problem}')
-    if status == 'lacking':
+    if status == 'lacking' and problems:
         out('issue-state: the body needs an Issues part, one line per issue:\n' + '\n'.join(f'  {h}' for h in HELP))
         lines += ['', 'The body needs an Issues part, one line per issue:', '', '```', *HELP, '```']
+    if lacks:
+        want = mc.help_of(config['machines'])
+        out('issue-state: a change people can use needs a Machines part, one line per kind of machine:\n'
+            + '\n'.join(f'  {h}' for h in want))
+        lines += ['', 'A change people can use needs a Machines part, one line per kind of machine:', '', '```', *want, '```']
     for effect in effects:
         out(f'issue-state: merging does this to {rc.escape(effect)}')
         lines.append(f'- Merging does this to {effect}')
@@ -633,7 +685,7 @@ def cli(argv=None, env=None, gh=None, out=print, now=None):
     out(f'issue-state: {which} {status}')
     rc.append(env.get('GITHUB_STEP_SUMMARY'), '\n'.join(lines) + '\n')
     rc.append(env.get('GITHUB_OUTPUT'), f'status={status.split(" (")[0].replace(" ", "-")}\n')
-    return 1 if strict and problems else 0
+    return 1 if strict and (problems or lacks) else 0
 
 
 if __name__ == '__main__':

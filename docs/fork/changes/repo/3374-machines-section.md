@@ -1,0 +1,5 @@
+- Change: fork-ci action **issue-state** also checks a `## Machines` section: a pull request that changes more than documentation, tests and CI says for each kind of machine "works" and how that was proven, or "refuses" and the sentence the person sees; agent-guards' `issues-named-guard` refuses a new pull request without it before it is opened.
+- Why: a feature that only worked on one kind of machine could merge without anyone saying so.
+- Setting: none
+- Default: when a project adds a `machines` section to its issues config
+- PR: [#3374](https://github.com/scuttletoby/t3code/issues/3374)

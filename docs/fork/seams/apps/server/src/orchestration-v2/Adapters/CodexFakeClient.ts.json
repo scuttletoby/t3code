@@ -1,0 +1,8 @@
+{
+  "why": "Supervised lists a Codex thread's tool servers before each turn (#3229), so the fake answers that request with none.",
+  "added": [
+    "// Fork: issue 3229, each turn in Supervised lists the thread's tool servers",
+    "case \"mcpServerStatus/list\":",
+    "return Effect.succeed({ data: [], nextCursor: null }); // Fork: issue 3229"
+  ]
+}

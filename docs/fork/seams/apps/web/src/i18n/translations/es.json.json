@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all. #3116: A message sent while its account is known to be out of usage waits in the queue; the note's texts.",
   "added": [
     "\"a135458db20815f8\": \"Modelo local\",",
     "\"2ff1149c36eb04b0\": \"Ejecutar en este equipo\",",
@@ -175,6 +175,13 @@
     "\"b168d2ff1cdedc15\": \"No tienes permiso para cambiar las etiquetas de esta issue.\",",
     "\"890b403d88d95060\": \"No se guardó «Hecho».\",",
     "\"3d9a5f0a58c2fd27\": \"Abrir su hilo\",",
-    "\"d2ebeef61d64f220\": \"Marcado como hecho\","
+    "\"d2ebeef61d64f220\": \"Marcado como hecho\",",
+    "\"85763292411f761e\": [[\"account\"], \" no tiene uso disponible hasta: \", [\"time\"], \".\"],",
+    "\"31bd5c3727b8b831\": \"Estos mensajes aún no se han enviado. Se enviarán entonces.\",",
+    "\"ced6378dab22abb7\": \"Este mensaje aún no se ha enviado. Se enviará entonces.\",",
+    "\"17d92bc7d0d96b75\": \"Cambiar de cuenta\",",
+    "\"6613dec18998c6c2\": \"Enviar de todos modos\",",
+    "\"8b208b812f0b175b\": \"Espera a la misma cuenta\",",
+    "\"1fde8e922113f4b4\": \"No se pudo cambiar de cuenta\","
   ]
 }

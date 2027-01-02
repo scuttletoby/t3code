@@ -1363,6 +1363,44 @@ os.read(0, 1)
             self.assertGreaterEqual(running, 1, r.stdout)
         self.stop(p)
 
+    def test_heavy_facts_counts_an_admitted_job_whose_scope_is_not_made_yet(self):
+        """#3367: on a busy machine systemd-run takes a while to make the scope. A copy of the kit whose systemd-run
+        for the job waits for a file holds that moment for as long as the question takes, with no timing in it."""
+        kit, asked, go = (os.path.join(self.dir, n) for n in ('kit', 'asked', 'go'))
+        for part in ('heavy', 'common'):
+            shutil.copytree(os.path.join(os.path.dirname(KIT), part), os.path.join(kit, part),
+                            ignore=shutil.ignore_patterns('tests', '__pycache__'))
+        wrapper = os.path.join(kit, 'heavy', 'bin', 'heavy')
+        os.mkdir(os.path.join(self.dir, 'bin'))
+        self.script('bin/systemd-run', f'case "$*" in *scope-guard-*) ;; *) touch {asked}; '
+                                       f'while [ ! -e {go} ]; do sleep 0.05; done ;; esac\n'
+                                       'exec /usr/bin/systemd-run "$@"')
+        with open(wrapper) as f:
+            source = f.read()
+        folders = "for folder in ('/usr/bin', '/bin'):"
+        self.assertEqual(source.count(folders), 1)
+        with open(wrapper, 'w') as f:
+            f.write(source.replace(folders, f"for folder in ({os.path.join(self.dir, 'bin')!r}, '/usr/bin', '/bin'):"))
+
+        def running():
+            return json.loads(self.heavy('facts', '--fresh').stdout)['queue']['running']
+        before = running()
+        p = subprocess.Popen([wrapper, 'sh', '-c', f'exec {self.sleeper}'], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=self.isolated(self.env), cwd=self.dir,
+                             start_new_session=True)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        wait_for(lambda: os.path.exists(asked), what='heavy to start systemd-run')
+        starting = running()
+        with open(go, 'w'):
+            pass
+        wait_for(lambda: self.scopes(), what='the scope')
+        started = running()
+        self.stop(p)
+        if REQUIRED:                                # CI: nothing else runs in the slice
+            self.assertEqual((before, starting, started), (0, 1, 1))
+        else:
+            self.assertGreaterEqual(starting, 1)
+
     def test_heavy_facts_inside_a_job_names_it_as_its_own_and_outside_does_not(self):
         # the caller's own job is not owed against its own ask (its held MB count toward it): it is found from the
         # real cgroup of the caller, for a plain job and for a queued --kind one (whose ticket names its scope)

@@ -1,4 +1,13 @@
 {
-  "why": "Scheduled tasks (#3265) explain when supervised runs may pause.",
-  "added": ["\"fef9e6c7e62340b5\": \"受监督的任务可能会暂停，等待你回答问题。\","]
+  "why": "Scheduled tasks (#3265) explain when supervised runs may pause. #3116: A message sent while its account is known to be out of usage waits in the queue; the note's texts.",
+  "added": [
+    "\"fef9e6c7e62340b5\": \"受监督的任务可能会暂停，等待你回答问题。\",",
+    "\"85763292411f761e\": [[\"account\"], \" 的用量已用完，恢复时间：\", [\"time\"], \"。\"],",
+    "\"31bd5c3727b8b831\": \"这些消息尚未发送，届时将自动发送。\",",
+    "\"ced6378dab22abb7\": \"这条消息尚未发送，届时将自动发送。\",",
+    "\"17d92bc7d0d96b75\": \"切换账号\",",
+    "\"6613dec18998c6c2\": \"仍然发送\",",
+    "\"8b208b812f0b175b\": \"等待同一账号\",",
+    "\"1fde8e922113f4b4\": \"无法切换账号\","
+  ]
 }

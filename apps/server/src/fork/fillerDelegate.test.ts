@@ -39,6 +39,7 @@ import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter, HttpServerRequest } from "effect/http";
@@ -70,6 +71,7 @@ import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import { ServerActivation } from "../serverActivation.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
+import { Waits } from "../waits/WaitWorker.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
 import * as HeldMessages from "./heldMessages.ts";
@@ -446,6 +448,7 @@ const layerStore = (store: Store) =>
   Layer.mergeAll(
     NodeSqliteClient.layer({ filename: ":memory:" }).pipe(Layer.orDie),
     Layer.mock(ThreadManagement.ThreadManagementService)({
+      streamDomainEvents: Stream.empty,
       getThreadShell: () =>
         Effect.succeed(
           store.shell === null
@@ -652,6 +655,7 @@ const serveWith = (layerServices: ReturnType<typeof layerStore>, mcp: FillerDele
     const services = yield* Layer.build(
       HttpRouter.serve(layerApp, { disableListenLog: true, disableLogger: true }).pipe(
         Layer.provideMerge(layerFakeAuth),
+        Layer.provideMerge(Layer.mock(Waits)({})),
         Layer.provide(
           Layer.mock(ProjectStore.ProjectStoreV2)({ listShells: () => Effect.succeed([]) }),
         ),
@@ -1223,6 +1227,7 @@ describe("the slot filler routes in the server's router", () => {
           [null, "not_found"],
         ] as const) {
           const layerUnread = Layer.mock(ThreadManagement.ThreadManagementService)({
+            streamDomainEvents: Stream.empty,
             getThreadShell: () => Effect.succeed(shell as never),
             getThreadRecords: () => Effect.fail("down" as never),
           });
@@ -1849,6 +1854,7 @@ describe("a slot filler start on the real orchestrator", () => {
         Layer.succeed(SqlClient.SqlClient, yield* SqlClient.SqlClient),
         Layer.mock(ThreadManagement.ThreadManagementService)({
           readShellSnapshot: orchestrator.readShellSnapshot,
+          streamDomainEvents: Stream.empty,
           getThreadShell: orchestrator.getThreadShell,
           getThreadRecords: orchestrator.getThreadRecords,
           dispatch: (command) => {

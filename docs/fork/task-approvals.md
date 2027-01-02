@@ -59,3 +59,18 @@ Every rule fails closed: when something cannot be read or proven, the owner answ
 The rules read only the records at the time of the call; they keep no state of their own. A call
 that runs again sends the same command id; one that stops half-way has sent nothing or one command;
 an old task with no run marked owns only its original run; empty records refuse.
+
+## Cards nobody waits for
+
+Provider approvals, questions and secrets end with their run. A guard card and a step outlive it, so
+they need their own end (`apps/server/src/fork/guardApprovals/guardRequester.ts`, `openCards.ts`):
+
+- A guard card leaves only on proof that nobody waits. An ended task alone is no proof: a helper
+  told to "end your turn, T3 wakes you" has an ended task and still waits. It must also have used a
+  tool again after it read the refusal, and its last message must not name the request.
+- A step stays when its task ends, because the person's action may still be needed. It leaves with
+  Done, when its chat is archived or deleted, or when an agent takes it back.
+- An agent may take back a card of its own thread or of a thread below it (helpers, and
+  sub-orchestrators by their mark), never one of a fork or of a thread it only launched.
+- Taking back and a person's tap use one lock, and the first one stands. Taking back only removes
+  the request file, so no order of the two can let a command run without the person's yes.

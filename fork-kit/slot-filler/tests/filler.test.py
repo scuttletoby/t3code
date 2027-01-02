@@ -4299,6 +4299,32 @@ class AddItem(Base):
         self.assertEqual((rc, err), (0, ''))
         self.assertIn('already in the queue', out)
         self.assertIn(self.rules, out)
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [], 'it waits for the machine that takes its brief')
+        self.cfg['machines']['local']['maxAgents'] = 3
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['here', 'w1'])
+        self.assertEqual([b['task']['target'].get('environmentId') for b in self.w.api.starts], [None, None])
+
+    def test_an_allowed_brief_refusal_still_needs_one_machine_that_can_run_the_item(self):
+        self.cfg['serverOnlyPaths'] = [self.tmp]
+        self.cfg['machines']['east'] = {'environmentId': 'env-east'}
+        self.write('briefs/w1.md', 'x')
+        it = self.spec('w1', machines=['north', 'east'])
+        self.write('briefs/w1.md', f'Read {self.rules}.\n')
+        cases = ((it, {}),                                                      # every listed machine refuses it
+                 (dict(it, machines=['local', 'north']), {'kinds': ['lens']}),  # the one that reads it takes no writer
+                 (dict(it, machines=['local', 'north']), {'accounts': {'claudeAgent': None}}))     # or has no account
+        local = self.cfg['machines']['local']
+        for item, change in cases:
+            with self.subTest(change=change), patch.dict(local, change):
+                rc, out, _ = self.add(item, allow_brief_refusal=True, as_json=True)
+                no = json.loads(out)
+                self.assertEqual((rc, no['id'], no['state']), (3, 'w1', 'refused'))
+                self.assertIn('north refuses the brief', no['why'])
+                self.assertNotIn('--allow-brief-refusal', no['why'])
+                self.assertEqual(self.queue_names(), [])
 
     def test_the_item_fields_the_timer_takes_are_known_to_add(self):
         it = self.spec('w2', parentThreadId='thread-sub', excludeFamilies=['openai'], soleReviewer=True,

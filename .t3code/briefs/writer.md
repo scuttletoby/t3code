@@ -20,5 +20,9 @@ issue.
   half-way, or meets old or empty state? Answer it in the pull request body.
 - Work in a fresh worktree from origin/main, one branch, ONE pull request. Its body has a `## Issues` section, one line
   per issue: `Fixes #N` when finished, `Part of #N: done S2, S3` when partial.
+- Every feature works on every kind of machine, or the app refuses and says so. Unless only documentation, tests or CI
+  change, the body has a `## Machines` section, one line each for `Windows PC:`, `Windows Server without a window:`,
+  `Mac:` and `Linux:`, with `works: how it was proven there` or `refuses: "the sentence the person sees"`. "Not tried",
+  "later" and an empty line fail the check, so plan that proof before you build.
 - Label `fork:merge-ready` when CI is green. Final report: the pull request link, what each issue got, what is left,
   and what must be installed afterwards (kit release, which machines) for it to be live.

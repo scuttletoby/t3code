@@ -1,5 +1,5 @@
 {
-  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all.",
+  "why": "#3226: Local model setup messages in the web translation catalog. #3227: Translate the first-run agent setup messages; explain assistant permissions, the issues page and the sidebar. Scheduled tasks (#3265) explain when supervised runs may pause. #3249: Account switching and idle update controls. #3229: Identify shared project folders in the composer. #3290: The Waiting on you list: what to do, how long it waits, what it blocks, Accept all. #3116: A message sent while its account is known to be out of usage waits in the queue; the note's texts.",
   "added": [
     "\"a135458db20815f8\": \"Lokal modell\",",
     "\"2ff1149c36eb04b0\": \"Kör på den här datorn\",",
@@ -175,6 +175,13 @@
     "\"b168d2ff1cdedc15\": \"Du har inte behörighet att ändra etiketter på det här ärendet.\",",
     "\"890b403d88d95060\": \"”Klart” sparades inte.\",",
     "\"3d9a5f0a58c2fd27\": \"Öppna dess tråd\",",
-    "\"d2ebeef61d64f220\": \"Markerat som klart\","
+    "\"d2ebeef61d64f220\": \"Markerat som klart\",",
+    "\"85763292411f761e\": [[\"account\"], \" har slut på användning till \", [\"time\"], \".\"],",
+    "\"31bd5c3727b8b831\": \"De här meddelandena är inte skickade än. De skickas då.\",",
+    "\"ced6378dab22abb7\": \"Det här meddelandet är inte skickat än. Det skickas då.\",",
+    "\"17d92bc7d0d96b75\": \"Byt konto\",",
+    "\"6613dec18998c6c2\": \"Skicka ändå\",",
+    "\"8b208b812f0b175b\": \"Väntar på samma konto\",",
+    "\"1fde8e922113f4b4\": \"Det gick inte att byta konto\","
   ]
 }

@@ -1,4 +1,9 @@
 {
-  "why": "#2931: Exercise typed delivery at provider startup and in front of older wakes.",
-  "added": ["import { typedQueueStories } from \"./forkTypedQueue.ts\";", "typedQueueStories();"]
+  "why": "#2931: Exercise typed delivery at provider startup and in front of older wakes. #3116: A message sent while its account is known to be out of usage waits in the queue; its stories (stories/forkUsageHold.ts).",
+  "added": [
+    "import { typedQueueStories } from \"./forkTypedQueue.ts\";",
+    "typedQueueStories();",
+    "import { usageHoldStories } from \"./forkUsageHold.ts\";",
+    "usageHoldStories();"
+  ]
 }

@@ -29,6 +29,17 @@ Delete this section only when the PR touches no client, contract or user-trigger
 - Shared logic in `client-runtime`:
 - Agents (MCP tool):
 
+## Machines
+
+<!-- Fork only, checked ("Issues named"). One line per kind of machine T3 runs on: "works:" and how that was proven there,
+or "refuses:" and the sentence the person sees, in quotes. "Not tried", "later" or an empty line fails.
+Delete this section only when the PR changes nothing but documentation, tests or CI. -->
+
+- Windows PC:
+- Windows Server without a window:
+- Mac:
+- Linux:
+
 ## Scope
 
 <!-- We accept bug fixes, not features. Link the issue that shows the bug. For a

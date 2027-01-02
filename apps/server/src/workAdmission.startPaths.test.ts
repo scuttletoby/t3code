@@ -214,6 +214,8 @@ describe("agent turn start paths stay behind the work gate", () => {
         "fork/agentSlotRoutes.ts",
         // Fork: the usage-limit resume on the next account in the order.
         "fork/limitResumeAccount.ts",
+        // Fork: a typed message that waits for its account's usage.
+        "fork/usageHold.ts",
         "orchestration-v2/UsageLimitRecoveryWorker.ts",
         "playtest/PlaytestLayer.ts",
         "scheduledTasks/ScheduledTaskService.ts",

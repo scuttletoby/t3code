@@ -208,6 +208,20 @@ class GuardOverrideTests(unittest.TestCase):
             guard_override.withdraw_requests('usage-guard', lambda inp: inp == {'prompt': 'work'}, self.env)
             self.assertEqual({n[:-5] for n in os.listdir(folder)}, kept)
 
+    def test_same_work_takes_back_only_what_the_passing_call_starts(self):
+        def ask(text):
+            return guard_override.check_or_request(
+                'model-guard', 'create_threads', {'threads': [{'prompt': t} for t in text]}, 'full',
+                {'cwd': self.tmp.name}, dict(self.env, T3CODE_THREAD_ID='thread-1'), machine_path=self.machine,
+                owner_uid=os.getuid())[2]
+
+        same, wider = ask(['do  it']), ask(['do it', 'and more'])
+        for passing in ({'message': ''}, 'not an object', {'task': 'do\nit'}):
+            guard_override.withdraw_same_work('model-guard', passing, env=self.env)
+        folder = os.path.join(self.approvals_dir, 'requests')
+        self.assertEqual({n[:-5] for n in os.listdir(folder)}, {wider})
+        self.assertNotEqual(same, wider)
+
     def test_agent_cannot_self_grant_via_disk_files_or_runtime_redirect(self):
         canonical = guard_override.canonical_payload('mcp__t3-code__delegate_task', self.tool_input)
         sha = guard_override.input_sha256(canonical)
