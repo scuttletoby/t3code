@@ -1,3 +1,7 @@
+/* oxlint-disable effecttsgo/node-builtin-import -- The test reads the catalogs of both apps. */
+import * as NodeFS from "node:fs";
+import * as NodeURL from "node:url";
+
 import {
   PROTECTED_REASONS,
   type ProtectedReason,
@@ -191,6 +195,26 @@ describe("the sentences for other languages", () => {
       expect(word(key satisfies string as ProtectedWord, mSource, blanksOf(text))).toBe(
         filled(text),
       );
+    }
+  });
+
+  it("keep every blank in every language", () => {
+    for (const app of ["web", "mobile"]) {
+      const folder = NodeURL.fileURLToPath(
+        new URL(`../../../apps/${app}/src/i18n/translations/`, import.meta.url),
+      );
+      const read = (file: string): Record<string, unknown> =>
+        JSON.parse(NodeFS.readFileSync(folder + file, "utf8"));
+      const blanks = (text: unknown) =>
+        typeof text === "string" ? (text.match(/\[[a-z]+\]/g) ?? []).toSorted() : [];
+      const english = Object.entries(read("en.json")).filter(([, text]) => blanks(text).length > 0);
+      expect(english.length).toBeGreaterThan(30);
+      for (const file of NodeFS.readdirSync(folder)) {
+        const catalog = read(file);
+        for (const [key, text] of english) {
+          expect([file, text, blanks(catalog[key])]).toEqual([file, text, blanks(text)]);
+        }
+      }
     }
   });
 
