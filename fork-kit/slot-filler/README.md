@@ -1827,9 +1827,9 @@ slot-filler make-room HOST [--floor-mb 8192]   # HOST: a "host" of the config; d
 slot-filler give-back HOST
 ```
 
-`make-room`, in this order:
+`make-room`, in this order, once a run under way has ended (it says so when it waits; that can take minutes):
 
-1. Drains every T3 on that host ([the machine drain](../../docs/fork/README.md#machine-drain-route-apiforkmachine-drain)),
+1. Writes down the machines, then drains every T3 on that host ([the machine drain](../../docs/fork/README.md#machine-drain-route-apiforkmachine-drain)),
    so nothing new starts there from anyone: not this filler, not a `delegate_task` or `t3_thread_launch` of an agent there
    or on a linked machine (refused `slots_full`), not a scheduled run. Messages to threads there wait, its people's own
    too; the app's **Undrain** opens that machine at once.
@@ -1844,23 +1844,29 @@ slot-filler give-back HOST
 
 Left running, and named: a thread that is no child of one of the filler's parents, a job whose turn is only starting, one
 that waits for an answer (a question, an approval, a secret), and one whose provider has no session to resume. With
-memory it cannot read it stops nothing.
+memory it cannot read it stops nothing. A stop that got no answer may have worked: it looks at the memory again and asks
+once more before it stops another job.
 
 `give-back` ends those drains (never one someone else set), puts the config's floor back and sends each stopped job a
 message to go on in its own thread; T3 records that as a new task of the same parent, and the item's `started/` record
-moves to it. Commands and servers a job had running are gone, and the message says so.
+moves to it. The parent needs no turn for that. When the parent is gone, or somebody settled it, the job does not go on:
+the config's parent is told once where its work is. Commands and servers a job had running are gone, and the message says so.
 
 With [`inUse`](../pc-in-use/README.md) set for the host, `give-back` starts nothing while its people use it. As long as
 the PC is `in use` its T3s stay drained, because the end of a drain starts at once what waited there. The drains end when
 it is `settling`, `unknown` or `free`; a stopped job goes on when the filler may start such a job there (`free`, or a
 state in `alsoStartWhen`; a light one with `lightAgents`). Every run looks again, so nobody has to repeat the command.
 
-**The state question.** `<stateDir>/room.json` names each held host and its stopped jobs, and is written before each stop.
+**The state question.** `<stateDir>/room.json` names each held host and its stopped jobs, and is written before each hold
+and each stop. Per machine it keeps the environment id, whether a hold was asked and whether T3 confirmed it. A machine a
+hold may have reached stays in it until its T3 says that it is open, so a link that is refused (401, 403, 404, a redirect)
+or a new name in the config loses no held machine. A file of an older kit is read, and an older kit can read this one.
 Run either command again at any time: a job is stopped, told and continued once. After a kill half-way the same command
 finishes the work, and `give-back` undoes a half-done `make-room`. What cannot be undone yet (a sleeping machine, no free
 slot, a job T3 still ends) stays in the file, shows in `status`, and each run tries it again. No file means nothing is
-held; one that cannot be read stops the runs, since a stopped job would otherwise start twice. A T3 without the route
-(older) is named as not held; there only this filler starts nothing. Both commands wait for a run under way, and no run
+held; one that cannot be read stops the runs, since a stopped job would otherwise start twice, and `make-room` then holds
+and stops nothing and says so: mend the file, or delete it when no job waits in it, and `give-back` opens the machines. A
+T3 without the route (older) is named as not held; there only this filler starts nothing. Both commands wait for a run under way, and no run
 starts while they work.
 
 ## Install
