@@ -276,7 +276,8 @@
           "config": ".github/fork-issue-state.json",
           "branch": "main"
         }
-      ]
+      ],
+      "visualRepos": ["example-owner/repo"]
     },
     "budgetedFiles": {
       "stateDir": "~/.local/state/budgeted-files",

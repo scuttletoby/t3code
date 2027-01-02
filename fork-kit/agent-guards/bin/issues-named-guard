@@ -17,6 +17,11 @@ passes. A blob-less clone lacks the check's files at <remote>/<branch> once main
 the clone from inside a hook (#2556 S3). Two GitHub queries at most per call (that one and the check's): only the
 first body of a call is checked. For a new pull request it also hands over the files the branch changes against its base
 in the clone, which decide whether the body needs its `## Machines` section (#3374).
+
+The same guard keeps a question about how something looks together with its pictures (#3435, agent_guards.visualq), in
+the repositories of issuesNamed.visualRepos: an issue that gets the label visualq.LABEL needs a picture in its body
+(PreToolUse: `gh issue create|new|edit`, a `create_issue` tool), and a reply that links an open one waiting for the
+owner is sent back once when it shows no picture (Stop, Claude Code only).
 Fail open (exit 1, said on stderr): it saves a CI round, it guards nothing else. Tests: tests/issues-named.test.py
 """
 import io, json, os, re, signal, subprocess, sys, tarfile, tempfile
@@ -35,10 +40,11 @@ LATER = 'CI still checks it.'
 def _settings():
     try:
         sys.path.insert(0, os.path.join(KIT, 'lib'))
-        from agent_guards import config
+        global issuedup, visualq
+        from agent_guards import config, issuedup, visualq
         return config.load('issuesNamed')
     except BaseException as e:   # noqa: BLE001 - off without its config: no repository is named
-        return {'repos': []}, f'cannot load the kit\'s config code ({type(e).__name__}: {e})'
+        return {'repos': [], 'visualRepos': []}, f'cannot load the kit\'s config code ({type(e).__name__}: {e})'
 
 
 SETTINGS, SETTINGS_PROBLEM = _settings()
@@ -65,16 +71,13 @@ def entry(repo):
     return next((r for r in SETTINGS['repos'] if isinstance(repo, str) and r['repo'].lower() == repo.lower()), None)
 
 
-def bodies_of_bash(command, cwd):
-    """[(repo, body or None, number, head, cwd, why the body is not known, base)] of the `gh pr create|new|edit` commands
-    with a body in a repository of issuesNamed.repos. `base`: only of a new pull request, the branch it goes to ('': the
-    default one)."""
-    if 'gh' not in command or not QUICK.search(command):
-        return []
+def gh_calls(command, cwd, group, skip):
+    """(verb, [(flag, value)], {flag: its last value}, body, repo or None, cmd, runs elsewhere) of each `gh GROUP
+    create|new|edit` in the command, without those that give a flag of `skip`."""
     rg = rule_guard()
     r = rg.Reader(cwd)
     r.read(command)
-    ctx, out = rg.Ctx(r.cmds, command, r.spills), []
+    ctx = rg.Ctx(r.cmds, command, r.spills)
     for cmd in r.cmds:
         ws, k = rg.command_at(cmd.words)
         if k >= len(ws) or rg.base(ws[k]) != 'gh' or cmd.script:
@@ -82,36 +85,48 @@ def bodies_of_bash(command, cwd):
         raws = cmd.raws if len(cmd.raws) == len(ws) else list(ws)
         order = rg.gh_canon(ws[k + 1:])
         ws, raws = ws[:k + 1] + [ws[k + 1 + j] for j in order], raws[:k + 1] + [raws[k + 1 + j] for j in order]
-        if ws[k + 1:k + 2] != ['pr'] or ws[k + 2:k + 3] not in (['create'], ['new'], ['edit']):
+        if ws[k + 1:k + 2] != [group] or ws[k + 2:k + 3] not in (['create'], ['new'], ['edit']):
             continue
         flags, given, body = rg.gh_text(ws, raws, k, cmd, ctx)
-        if any(f in ('--help', '-h', '--web', '-w') for f, _ in flags):
-            continue   # gh prints its help, or the body is written in the browser
+        if any(f in skip for f, _ in flags):
+            continue
         repo = given.get('--repo') or rg.gh_env_repo(ws, k, cmd.env)
         if repo is None and not cmd.unknown and not cmd.remote:
             repo = rg.gh_default(cmd.cwd)
-        repo = rg.repo_of(repo) if isinstance(repo, str) else None
-        if not entry(repo) or (body is rg.NO_BODY and ws[k + 2] == 'edit'):
+        yield (ws[k + 2], flags, given, body, rg.repo_of(repo) if isinstance(repo, str) else None, cmd,
+               bool(cmd.remote) or any(rg.base(w) == 'xargs' for w in ws[:k]))
+
+
+def bodies_of_bash(command, cwd):
+    """[(repo, body or None, number, head, cwd, why the body is not known, base)] of the `gh pr create|new|edit` commands
+    with a body in a repository of issuesNamed.repos. `base`: only of a new pull request, the branch it goes to ('': the
+    default one)."""
+    if 'gh' not in command or not QUICK.search(command):
+        return []
+    rg, out = rule_guard(), []
+    # skipped: gh prints its help, or the body is written in the browser
+    for verb, flags, given, body, repo, cmd, elsewhere in gh_calls(command, cwd, 'pr', ('--help', '-h', '--web', '-w')):
+        if not entry(repo) or (body is rg.NO_BODY and verb == 'edit'):
             continue   # not a checked repository, or the body stays as it is
         args = [v for f, v in flags if f is None]
         number = head = None
-        if ws[k + 2] == 'edit' and args:
+        if verb == 'edit' and args:
             m = re.fullmatch(r'#?(\d+)|https?://[^\s]+/pull/(\d+)\S*', args[0])
             number, head = (int(m.group(1) or m.group(2)), None) if m else (None, args[0])
-        elif ws[k + 2] != 'edit':
+        elif verb != 'edit':
             head = given.get('--head') or given.get('-H')
         if head is None and number is None and cmd.cwd and not cmd.remote:
             head = (rg.git_config(cmd.cwd) or {}).get(' head', [''])[0] or None
         head = head.rpartition(':')[2] if head else None   # `--head owner:branch`
         why = None
-        if cmd.remote or any(rg.base(w) == 'xargs' for w in ws[:k]):
+        if elsewhere:
             why = 'it runs elsewhere (ssh, xargs)'
         elif body is rg.NO_BODY:
             why = 'it gives no --body or --body-file (gh fills one in)'
         elif body is None or rg.HID in body:
             why = 'its body is not known whole here (a variable, a command\'s output or stdin)'
         out.append((repo, None if why else body, number, head, None if cmd.remote else cmd.cwd, why,
-                    None if ws[k + 2] == 'edit' else given.get('--base') or given.get('-B') or ''))
+                    None if verb == 'edit' else given.get('--base') or given.get('-B') or ''))
     return out
 
 
@@ -262,16 +277,93 @@ def run_check(repo, body, number, head, cwd, base=None):
     return None, f'the check could not run ({why[:300] or f"exit {p.returncode}"})'
 
 
-def answer(event, note):
+def visual_listed(repo):
+    """Whether visual questions are checked in `repo`; one that is not known here counts (the label says enough)."""
+    return repo is None or repo.lower() in (r.lower() for r in SETTINGS['visualRepos'])
+
+
+def visual_of_bash(command, cwd):
+    """[(repo or None, body or None, [issue numbers], why it cannot be checked)] of the `gh issue create|new|edit`
+    commands that give visualq.LABEL. `body` None and no why: the one the issues have now."""
+    if visualq.LABEL not in command.lower():
+        return []
+    rg, out = rule_guard(), []
+    for verb, flags, given, body, repo, _cmd, elsewhere in gh_calls(command, cwd, 'issue', rg.ISSUE_PASS):
+        names = ('--add-label',) if verb == 'edit' else ('--label', '-l')
+        numbers, why = [], None
+        for arg in (v for f, v in flags if f is None and verb == 'edit'):
+            m = re.fullmatch(r'#?(\d+)|(https?://\S+)/issues/(\d+)\S*', arg)
+            if m and m.group(2):
+                repo = rg.repo_of(m.group(2))
+            numbers.append(int(m.group(1) or m.group(3)) if m else None)
+        if not visualq.labelled(','.join(v or '' for f, v in flags if f in names).split(',')) or not visual_listed(repo):
+            continue
+        if body is rg.NO_BODY:
+            body = None if verb == 'edit' else ''
+            if verb == 'edit' and (elsewhere or repo is None or not numbers or None in numbers):
+                why = 'which issue gets the label is not known here'
+        elif body is None or rg.HID in body:
+            body, why = None, 'its body is not known whole here (a variable, a command\'s output or stdin)'
+        out.append((repo, body, numbers, why))
+    return out
+
+
+def visual_of_tool(tool_input, cwd):
+    """visual_of_bash() of a `create_issue` tool's call."""
+    labels = tool_input.get('labels')
+    if not isinstance(labels, list) or not visualq.labelled(labels):
+        return []
+    repo, body = rule_guard().created_in(tool_input, cwd), tool_input.get('body')
+    return [(repo, body if isinstance(body, str) else '', [], None)] if visual_listed(repo) else []
+
+
+def check_visual(found):
+    """(refusal or None, note or None) of the issues visual_of_bash() or visual_of_tool() found."""
+    notes = []
+    for repo, body, numbers, why in found:
+        lacking = [] if why or body is None or visualq.picture_in_issue(body) else ['its body']
+        if body is None and not why:
+            asked = visualq.pictures({(repo.lower(), n) for n in numbers})
+            lacking = [f'#{n}' for (_repo, n), has in sorted(asked.items()) if has is False]
+            if None in asked.values():
+                why = 'GitHub did not say what the issue holds'
+        if lacking:
+            return f'Refused by {NAME}: {visualq.LACKING % ", ".join(lacking)}', None
+        if why:
+            notes.append(why)
+        visualq.forget(repo)   # the kept answers were read before this label
+    return None, notes[0] if notes else None
+
+
+def stop(event):
+    """The Stop hook's answer: a reply that links a visual question and shows no picture is sent back once."""
+    why, note = visualq.at_stop(event, SETTINGS['visualRepos']) if SETTINGS['visualRepos'] else (None, None)
+    text = with_problem(f'{NAME}: not checked whether this reply shows the pictures of the questions it links: {note}.'
+                        if note else '')
+    out = dict({'decision': 'block', 'reason': f'{NAME} (#3435): {why}'} if why else {},
+               **({'systemMessage': text} if text else {}))
+    if out:
+        print(json.dumps(out))
+
+
+def with_problem(text):
+    """`text`, and what is wrong with the settings, when something is (on stderr too)."""
+    if not SETTINGS_PROBLEM:
+        return text
+    try:
+        from agent_guards import config
+        problem = config.problem_text(NAME, SETTINGS_PROBLEM)
+    except BaseException:   # noqa: BLE001 - no lib
+        problem = f'{NAME}: {SETTINGS_PROBLEM}; built-in defaults used. Tell the owner.'
+    sys.stderr.write(problem + '\n')
+    return f'{text} {problem}'.strip()
+
+
+def answer(event, note, visual_note=None):
     text = f'{NAME}: the pull request body is not checked here: {note}. {LATER}' if note else ''
-    if SETTINGS_PROBLEM:
-        try:
-            from agent_guards import config
-            problem = config.problem_text(NAME, SETTINGS_PROBLEM)
-        except BaseException:   # noqa: BLE001 - no lib
-            problem = f'{NAME}: {SETTINGS_PROBLEM}; built-in defaults used. Tell the owner.'
-        sys.stderr.write(problem + '\n')
-        text = f'{text} {problem}'.strip()
+    if visual_note:
+        text = f'{text} {NAME}: not checked whether this visual question has its picture: {visual_note}.'.strip()
+    text = with_problem(text)
     if text:
         print(json.dumps({'systemMessage': text, 'hookSpecificOutput': {
             'hookEventName': 'PreToolUse', 'additionalContext': text}}))
@@ -281,10 +373,13 @@ def main(argv=None):
     """Exit 2 with the reason on stderr refuses; 0 lets the call run; 1 (this hook failed) lets it run, loudly."""
     argv = sys.argv[1:] if argv is None else argv
     if argv:
-        sys.stderr.write(f'usage: {NAME} (hook: PreToolUse JSON on stdin; its settings entry: `agent-guards hooks`)\n')
+        sys.stderr.write(f'usage: {NAME} (hook: PreToolUse or Stop JSON on stdin; its settings entry: `agent-guards hooks`)\n')
         return 1
     try:
         event = json.loads(sys.stdin.read())
+        if event.get('hook_event_name') == 'Stop':
+            stop(event)
+            return 0
         name, tool_input = event.get('tool_name'), event.get('tool_input') or {}
         cwd = event.get('cwd') if isinstance(event.get('cwd'), str) else None
         found = []
@@ -299,14 +394,22 @@ def main(argv=None):
                 why, note = run_check(repo, body, number, head, where, base)
             if len(found) > 1 and not why:
                 note = '; '.join(filter(None, [note, 'only the first pull request body of a call is checked']))
+        visual, visual_note = [], None
+        if SETTINGS['visualRepos'] and name in TOOLS and isinstance(tool_input.get('command'), str):
+            visual = visual_of_bash(tool_input['command'], cwd)
+        elif SETTINGS['visualRepos'] and isinstance(name, str) and re.match(issuedup.TOOL_MATCHER, name):
+            visual = visual_of_tool(tool_input, cwd)
+        if visual and not why:
+            why, visual_note = check_visual(visual)
     except BaseException as e:   # noqa: BLE001 - fail open: it saves a CI round
-        sys.stderr.write(f'{NAME}: failed ({type(e).__name__}: {e}); the pull request body is NOT checked here and '
-                         f'the call runs. {LATER}\n')
+        sys.stderr.write(f'{NAME}: failed ({type(e).__name__}: {e}); nothing is checked here (a pull request body, the '
+                         'pictures of a visual question) and the call or the end of the turn goes on. CI still '
+                         'checks a pull request body.\n')
         return 1
     if why:
         sys.stderr.write(why + '\n')
         return 2
-    answer(event, note)
+    answer(event, note, visual_note)
     return 0
 
 
