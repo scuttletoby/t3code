@@ -75,13 +75,13 @@ sh("systemctl stop t3code-watch"); took, there, mine = arrives(400); r = program
 expect("control: without the watcher it stays open, and the check says both", took is None and not good(r), why(r))
 r = by_socket("check"); expect("the next test closes it, and tells that nobody watches", good(r) and "watcher-off" in str(r) and os.stat(there).st_ino != os.stat(mine).st_ino, why(r))
 program("test"); expect("the regular test starts the watcher again", sh("systemctl is-active t3code-watch")[1] == "active")
-most = open("/proc/sys/fs/inotify/max_user_watches").read().strip(); [os.makedirs(P2 + "/many/%d" % i) for i in range(600)]; folders = int(sh("find %s %s -type d | wc -l" % (lab.P, P2))[1])
+most = open("/proc/sys/fs/inotify/max_user_watches").read().strip(); [os.makedirs(P2 + "/crowd/%d" % i) for i in range(600)]; folders = int(sh("find %s %s -type d | wc -l" % (lab.P, P2))[1])
 MORE = "import ctypes, tempfile; c = ctypes.CDLL(None); f = c.inotify_init1(0); print(sum(c.inotify_add_watch(f, tempfile.mkdtemp().encode(), 256) >= 0 for _ in range(10)))"
 # The first limit would let it watch every folder, were it not for the half.
 for limit, title in ((2 * folders - 40, "it takes no more than half"), (200, "it gives back when others already have most")):
     sh("sysctl -q fs.inotify.max_user_watches=%d; systemctl restart t3code-watch; sleep 3" % limit); r = by_socket("check")
     taken = int(sh("cat /proc/$(systemctl show t3code-watch -p MainPID --value)/fdinfo/* | grep -c '^inotify wd'")[1]); free = sh("%s -c '%s'" % (sys.executable, MORE))[1]
     expect("too many folders to watch: said", good(r) and "watcher-off" in str(r), why(r)); expect("  " + title, 0 < taken <= limit // 2 and free == "10", "%d of %d taken, %s of 10 more possible" % (taken, limit, free))
-text = lambda: open("/run/t3code-protect/watching").read(); was = text(); os.makedirs(P2 + "/many/later"); t = until(lambda: text() != was, 10); expect("  a folder that arrives later is counted too", t is not None, [was, text()])
+text = lambda: open("/run/t3code-protect/watching").read(); was = text(); os.makedirs(P2 + "/crowd/later"); t = until(lambda: text() != was, 10); expect("  a folder that arrives later is counted too", t is not None, [was, text()])
 sh("sysctl -q fs.inotify.max_user_watches=" + most)  # with too few nobody can sign in any more
 r = lab.undo(); expect("undo", good(r), why(r)); lab.finish()
