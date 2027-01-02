@@ -1478,6 +1478,48 @@ class Stops(Case):
                 self.assertEqual((code, os.path.exists(path)), (0, why is not None), text)
                 self.assertIn(why or f'deleted {path}', text)
 
+    def test_a_borrower_that_only_the_last_look_finds_keeps_the_checkout(self):
+        """It comes after the scan of its parent folder and before the inventory is verified (#3446)."""
+        for when, how in ((when, how) for when in ('before the rename', 'after the rename')
+                          for how in ('alternates', 'copied worktree', 'added worktree', 'alternates to the moved one')):
+            if (when, how) != ('before the rename', 'alternates to the moved one'):
+                with self.subTest(when, how=how):
+                    self.last_look(when, how)
+
+    def last_look(self, when, how):
+        name = f'{when.split()[0]}-{how.replace(" ", "-")}'
+        self.root = self.at('home', name)
+        os.mkdir(self.root)
+        self.section.update(roots=[{'path': self.root}], stateDir=self.at('state-' + name))
+        path = self.worktree(name, name) if how == 'copied worktree' else self.clone(name)
+        half, other = os.path.join(self.root, tool.DELETING + name), os.path.join(self.root, 'late')
+        verify, looks = tool.Dependencies.verify, []
+
+        def late(inventory):
+            looks.append(1)
+            if len(looks) == (2 if when == 'before the rename' else 3):     # 1: the run's own inventory
+                here = path if when == 'before the rename' else half
+                self.assertTrue(os.path.isdir(here))
+                if how == 'copied worktree':
+                    shutil.copytree(here, other)                            # its .git names the same Git folder
+                elif how == 'added worktree':
+                    self.git(here, 'worktree', 'add', '-q', '--detach', other)
+                else:
+                    self.git(self.top, 'clone', '-q', '--shared', here, other)
+                    if how == 'alternates':
+                        self.write(os.path.join(other, '.git', 'objects', 'info', 'alternates'),
+                                   os.path.join(path, '.git', 'objects') + '\n')
+            verify(inventory)
+        with mock.patch.object(tool.Dependencies, 'verify', late), \
+                mock.patch.object(tool.os, 'rename', wraps=os.rename) as moves:
+            code, text = self.event(path=[path])
+        self.assertEqual(mock.call(path, half) in moves.mock_calls, when == 'after the rename', text)
+        # Who names the moved folder would lose it if it went back: that one waits there for a person.
+        waits = when == 'after the rename' and how in ('added worktree', 'alternates to the moved one')
+        self.assertEqual((os.path.isdir(path), os.path.isdir(half), code), (not waits, waits, int(waits)), text)
+        self.git(other, 'cat-file', '-e', 'HEAD^{commit}')
+        self.git(half if waits else path, 'status', '--porcelain')
+
     def test_two_runs_in_a_row_that_keep_most_checkouts_for_a_change_are_for_a_person(self):
         path, other = self.clone(), self.clone('mine')
         self.write(os.path.join(other, 'mine.txt'), 'mine')

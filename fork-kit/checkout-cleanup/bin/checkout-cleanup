@@ -462,7 +462,8 @@ class Dependencies:
 
     def verify(self):
         """Busy when an answer changed since it was read. Files saved beside the checkouts change none, a new folder is
-        looked at like the others, and something that is gone needs nothing (what it needed stays noted)."""
+        looked at like the others, and something that is gone needs nothing (what it needed stays noted). It can add users:
+        ask user() after it, never before."""
         for _ in range(20):
             for path, before in self.inputs.items():
                 st = optional(path)
@@ -1523,6 +1524,8 @@ class Run:
             exclude.update(self.finished_worktrees)
         if kind == 'clone':
             linked_worktrees(own, set() if self.really else self.finished_worktrees, restoring, borrowed)
+        if fresh:
+            borrowed.verify()       # may find new borrowers, so nobody is asked before it and nothing is read after it
         if gone and borrowed.user(gone, exclude):
             raise ValueError(f'{gone} has a borrower; inspect before moving it')
         if not restoring:
@@ -1531,8 +1534,6 @@ class Run:
                 user = user or borrowed.user(admin, exclude)
             if user:
                 raise Keep(f'another checkout borrows its objects or Git directory ({user})')
-        if fresh:
-            borrowed.verify()
 
     def intact(self, path, git_dir):
         if optional(os.path.join(path, 'KEEP')) is not None:

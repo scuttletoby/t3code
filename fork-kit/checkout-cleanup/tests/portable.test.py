@@ -130,6 +130,26 @@ class Portable(unittest.TestCase):
         self.assertEqual((code, os.path.isdir(path)), (0, True), text)
         self.assertIn('borrows its objects', text)
 
+    def test_a_borrower_that_only_the_last_look_finds_puts_its_lender_back(self):
+        """It comes after the rename and the scan, before the inventory is verified."""
+        path, verify, looks = self.ended(os.path.join(self.root, 'one')), tool.Dependencies.verify, []
+        self.git(self.top, 'clone', '-q', self.hub, path)
+        half, late = os.path.join(self.root, tool.DELETING + 'one'), os.path.join(self.root, 'late')
+
+        def borrow(inventory):
+            looks.append(1)
+            if len(looks) == 3:                 # the run's own, before the rename, after it
+                self.assertTrue(os.path.isdir(half))
+                self.git(self.top, 'clone', '-q', '--shared', half, late)
+                self.write(os.path.join(late, '.git', 'objects', 'info', 'alternates'),
+                           os.path.join(path, '.git', 'objects').replace('\\', '/') + '\n')
+            verify(inventory)
+        with mock.patch.object(tool.Dependencies, 'verify', borrow):
+            code, text = self.run_tool()
+        self.assertEqual((code, os.path.isdir(path), os.path.isdir(half)), (0, True, False), text)
+        self.assertIn('borrows its objects', text)
+        self.git(late, 'cat-file', '-e', 'HEAD^{commit}')
+
 
 if __name__ == '__main__':
     unittest.main()
