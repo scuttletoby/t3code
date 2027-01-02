@@ -49,6 +49,7 @@ for (let n = 1; n < 60; n++) {
   const step = /cut before step (\d+: .*)/.exec(cut.raw)?.[1];
   if (step === undefined) break;
   const truth = reads(...all);
+  const record = NodeFS.existsSync(RECORD);
   const check = act("check");
   const asPerson =
     bash(`test -e '${BASE}'`).status === 0 ? press("check") : { ok: false, why: "nothing there" };
@@ -67,10 +68,7 @@ for (let n = 1; n < 60; n++) {
     !(truth && (check.ok || asPerson.ok)),
   );
   if (verb === "setup")
-    expect(
-      `setup cut before ${step}: no record while readable`,
-      !(truth && NodeFS.existsSync(RECORD)),
-    );
+    expect(`setup cut before ${step}: no record while readable`, !(truth && record));
   // A cut after the last change may already be finished; before that the check has to say so.
   if (verb !== "repair" && check.ok) say("already finished", step);
   expect(

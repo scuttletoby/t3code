@@ -250,6 +250,16 @@ enum FreeTime {
     return Array(found)
   }
 
+  /// Does it run anything but the helpers macOS starts by itself for every account?
+  static func works(_ free: FreeAccount) -> Bool {
+    running(free).contains { id in
+      var path = [CChar](repeating: 0, count: Int(4 * MAXPATHLEN))
+      guard proc_pidpath(id, &path, UInt32(path.count)) > 0 else { return kill(id, 0) == 0 }
+      let file = String(cString: path)
+      return !["/usr/sbin/", "/usr/libexec/", "/System/"].contains { file.hasPrefix($0) }
+    }
+  }
+
   /// A start that is still testing when this happens does not start afterwards: it compares `stops`.
   static func stop(_ state: State) throws {
     guard let free = state.free else { return }

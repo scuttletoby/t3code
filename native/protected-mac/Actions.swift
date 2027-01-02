@@ -342,7 +342,7 @@ private func test(_ state: inout State, recordToo: Bool) throws -> Report {
   }
   for path in got { say(.fileOpen(file: path), "the account opened it") }
   report.staysClosed = closed && got.isEmpty && !state.folders.isEmpty
-  report.running = !FreeTime.running(free).isEmpty
+  report.running = FreeTime.works(free)
   return report
 }
 
