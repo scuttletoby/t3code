@@ -170,6 +170,7 @@
       "issueCheckedRepos": [{ "repo": "example-owner/repo", "use": "example issue new" }],
       "wideSearchRoots": ["/", "/home", "/Users"],
       "sharedImages": ["postgres:16"],
+      "liveDatabases": [{ "file": "~/.app/live.sqlite", "use": "app copy-database NEW_FILE" }],
       "sharedUnits": [
         "ci.slice",
         "heavy.slice",

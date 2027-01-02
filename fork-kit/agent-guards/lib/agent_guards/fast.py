@@ -204,6 +204,9 @@ def rule(data, env):
         words |= {r['words'][0] for r in settings['typecheckCommands']}
     if settings['renderJobs']:   # #3131: renders too
         words |= {r['words'][0] for r in settings['renderCommands']}
+    databases = [os.path.basename(r['file']) for r in settings['liveDatabases']]
+    if databases:   # #3459: what copies a file; `cat`, used all the time, only with such a file's name (or a glob, below)
+        words |= {'cp', 'install', 'rsync', 'dd', 'xfs_io'} | ({'cat'} if any(d in cmd for d in databases) else set())
     plain = cmd.replace('\\\n', '').replace('\\', '').replace("'", '').replace('"', '')
     # wideSearch (#2783): include the search programs in the same scan only for a possible wide start.
     # A custom root could be a relative child of the working directory.

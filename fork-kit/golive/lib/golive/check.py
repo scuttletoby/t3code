@@ -560,6 +560,11 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     p.add_argument('--lose-work-since', metavar='TIME', help="W1 by hand: the copy's time, as `back` prints it")
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-switch unit')
+    p = sub.add_parser('copy-database', help='a copy of the live database to look at, made while T3 runs',
+                       description='Copies the live T3 database to a new file while T3 runs, as one moment of it, '
+                                   'without holding up its reads and writes as cp does (#3459). Refused when the disk '
+                                   'has too little room or the file exists. Changes nothing in the T3 home.')
+    p.add_argument('file', help='the new file, outside the T3 home')
     sub.add_parser('quiet', help='read only: is the live T3 busy? (bin/t3-golive-quiet is the no-argument form)',
                    description='Read only: asks the live server which threads are working (its activity probe, '
                                'fork setting server.activityProbe); alwaysOnThreads do not hold the window with '
@@ -712,6 +717,9 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     except osadapter.Unsupported as e:
         print(f't3-golive: {e}', file=err)
         return 2
+    if args.command == 'copy-database':
+        from golive import dbcopy
+        return dbcopy.main(cfg, args.file, out, err)
     if args.command == 'quiet':
         from golive import quiet
         return quiet.main(cfg, adapter, out)
