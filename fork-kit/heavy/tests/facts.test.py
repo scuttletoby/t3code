@@ -359,6 +359,24 @@ class Ledger(Case):
             json.dump({'v': 1, 'scope': 'run-j1.scope', 'pid': os.getpid(), 'cgroups': [container]}, f)
         self.assertEqual(self.facts('--kind', build, '--fresh')[1]['memory']['owedMb'], self.cost(build) - 1011)
 
+    def test_a_hold_without_named_containers_says_so_and_named_ones_come_off_it(self):
+        """#2467: 9100 MB held for a server start whose servers already used 4600 MB of it."""
+        ticket = {'v': 1, 'kind': 'server.wake', 'mb': 9100, 'pid': os.getpid(), 'seq': 1, 'state': 'admitted',
+                  'scope': 'run-j1.scope', 'hold': True}
+        build = 'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job']
+        self.m.job('server.wake', 9100, demand_mb=0, raw=json.dumps(ticket))
+        before = self.facts('--kind', build)[1]
+        self.assertEqual(len([n for n in before['notes'] if 'server.wake' in n and '--containers' in n]), 1)
+        with open(os.path.join(self.m.queue, 'heavy.slice', f't-1-{os.getpid()}.json'), 'w') as f:
+            json.dump(dict(ticket, containers='net=a'), f)
+        container = '/docker/' + 'c' * 64
+        self.m.write('/sys/fs/cgroup' + container + '/memory.stat', f'anon {4600 * MB}\nshmem 0\n')
+        with open(os.path.join(self.m.queue, 'heavy.slice', 'c-run-j1.scope.json'), 'w') as f:
+            json.dump({'v': 1, 'scope': 'run-j1.scope', 'pid': os.getpid(), 'cgroups': [container], 'hold': True}, f)
+        after = self.facts('--kind', build, '--fresh')[1]
+        self.assertEqual(before['memory']['owedMb'] - after['memory']['owedMb'], 4600)
+        self.assertFalse([n for n in after['notes'] if '--containers' in n])
+
     def test_a_heavy_scope_whose_heavy_is_gone_is_no_job_and_the_first_job_still_starts(self):
         """#2624: a cancelled CI job left a plain heavy scope whose heavy (and guard) were gone: counted as a running
         job owing unknownKinds.job's whole cost, it took the first-job floor and ~3 GB from every job of its slice for
