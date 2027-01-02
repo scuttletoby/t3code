@@ -4,9 +4,11 @@
 
   checkout-cleanup event [--thread ID] [--path FOLDER] [--branch NAME] [--dry-run] [--config FILE]
   checkout-cleanup run [--dry-run] [--config FILE]
+  checkout-cleanup check [--config FILE]
 
 `event` judges only the checkouts an event names (a T3 thread ended, a pull request closed, a folder T3 is done
-with); `run` judges every checkout in the roots. Both read everything live, wait for a run that is on, and first
+with); `run` judges every checkout in the roots; `check` only reads the settings and T3's databases (the installer asks
+it of a new copy) and looks at no checkout. `event` and `run` read everything live, wait for a run that is on, and first
 finish a delete that an earlier run stopped half-way. There is no wait and no age rule: a checkout is over when every
 T3 thread that works in it has ended, or, when no thread knows it, when GitHub says a pull request of its branch has
 ended with its HEAD; it goes when, besides, nothing in it is only there and nothing uses it.
@@ -17,7 +19,7 @@ Anything it cannot read or tell is kept. A delete is written to a journal in sta
 read as a checkout again, and the next run finishes it (or puts it back) from the journal.
 
 Exit 0 done; 1 something needs a person (a delete that failed, a half-deleted folder with no journal, an answer that
-could not be read); 2 refused, nothing deleted (bad settings, run as root).
+could not be read); 2 refused, nothing deleted (bad settings, run as root; `check`: also a T3 database it cannot read).
 """
 import argparse, collections, datetime, errno, fnmatch, glob, hashlib, json, os, re, shutil, socket, sqlite3, stat
 import subprocess, sys, time  # noqa: E401
@@ -1431,7 +1433,7 @@ def lock(path):
 
 def main(argv):
     parser = argparse.ArgumentParser(prog=NAME)
-    parser.add_argument('command', choices=['run', 'event'])
+    parser.add_argument('command', choices=['run', 'event', 'check'])
     parser.add_argument('--dry-run', action='store_true', help='print what a run would delete; change nothing')
     parser.add_argument('--config', metavar='FILE', help='a file in the shape of the machine file (needed on Windows)')
     parser.add_argument('--thread', action='append', default=[], metavar='ID',
@@ -1444,13 +1446,22 @@ def main(argv):
     named = args.thread or args.path or args.branch
     if args.command == 'event' and not named:
         parser.error('event needs --thread, --path or --branch')
-    if args.command == 'run' and named:
+    if args.command != 'event' and named:
         parser.error('--thread, --path and --branch are for event')
     pick = picker(set(args.thread), args.path, set(args.branch)) if args.command == 'event' else None
     try:
         if not WINDOWS and os.geteuid() == 0:
             raise Refused('run it as the user whose checkouts these are, not as root')
         settings = Settings(args.config)
+        if args.command == 'check':
+            try:
+                threads = Threads(settings.databases)
+            except Unreadable as ex:
+                raise Refused(str(ex)) from None
+            for root in settings.missing:
+                print(f'root not there, skipped: {root}')
+            print(f'settings read: {len(settings.roots)} roots, {len(threads.folders)} folders of T3 threads')
+            return 0
         if args.dry_run:
             return Run(settings, False, print).whole(pick)
         os.makedirs(settings.state, mode=0o700, exist_ok=True)
