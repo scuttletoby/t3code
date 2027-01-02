@@ -2577,8 +2577,8 @@ def issue_filing_reason(ws, k, cmd):
     return filing_text(hit) if hit else None
 
 
-def create_filing_reason(tool_input, cwd):
-    """issueFiling for an MCP `create_issue` call: T3's own tool files into `scope`, else into the thread's project
+def created_in(tool_input, cwd):
+    """The repo an MCP `create_issue` call files into, or None (also issues-named-guard's reader, #3435): T3's own tool files into `scope`, else into the thread's project
     (the clone's repo; a `projectId` alone names a project only T3 knows); a GitHub server's takes `owner` + `repo`."""
     owner, name = tool_input.get('owner'), tool_input.get('repo')
     if isinstance(owner, str) and isinstance(name, str):
@@ -2587,7 +2587,12 @@ def create_filing_reason(tool_input, cwd):
         repo = tool_input.get('scope')
         if repo is None and tool_input.get('projectId') is None:
             repo = gh_default(cwd)
-    hit = checked_use(repo)
+    return repo_of(repo) if isinstance(repo, str) else None
+
+
+def create_filing_reason(tool_input, cwd):
+    """issueFiling for an MCP `create_issue` call."""
+    hit = checked_use(created_in(tool_input, cwd))
     return filing_text(hit) if hit else None
 
 
