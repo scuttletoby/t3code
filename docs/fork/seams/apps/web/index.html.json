@@ -1,0 +1,10 @@
+{
+  "why": "#3373: the default look is dark without the header artwork. The boot script mirrors hooks/forkDefaultLook.ts: nothing stored, or storage that cannot be read, paints dark.",
+  "added": [
+    "// Fork: nothing stored means nobody picked a look (hooks/forkDefaultLook.ts); the catch paints the default.",
+    "const forkPick = storedTheme ?? storedAppearanceMode ?? storedFollowSystem;",
+    "const forkMix = window.localStorage.getItem(THEME_HALVES_STORAGE_KEY);",
+    "if ((forkPick ?? forkMix) === null) throw new Error(\"no look picked\");",
+    "prefersDark = true; // Fork: no pick, or storage that cannot be read"
+  ]
+}

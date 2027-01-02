@@ -1,0 +1,6 @@
+{
+  "why": "#3373: the default look is dark without the header artwork. One line: which look pictures of the app show.",
+  "added": [
+    "- Pictures of the app (pull requests, reviews, questions) show its default look: a fresh profile, dark, no header artwork. Take light ones only when the change touches the light look."
+  ]
+}

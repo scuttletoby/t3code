@@ -1,5 +1,6 @@
 import { beforeEach } from "vite-plus/test";
 import { commands } from "vite-plus/test/browser";
+import { DEFAULT_APPEARANCE } from "@t3tools/contracts/settings";
 import "./forkWaitForDefault";
 
 declare module "vite-plus/test/browser" {
@@ -18,6 +19,8 @@ declare module "vite-plus/test/browser" {
 // Setup runs before those imports.
 localStorage.clear();
 sessionStorage.clear();
+// Fork: index.html, which sets a fresh browser's look, is not loaded here.
+document.documentElement.classList.toggle("dark", DEFAULT_APPEARANCE === "dark");
 await Promise.all(
   (await indexedDB.databases()).map(
     ({ name }) =>

@@ -226,6 +226,24 @@ NodeTest.test("a target missing from the page is missing, not 0% visible", async
   NodeAssert.equal(summaryLines(report)[0], "FLAG help: missing in 2 of 2 states");
 });
 
+NodeTest.test("captures show the default look; a light plan never reuses them", async () => {
+  const targets = [{ name: "reply", selector: "#reply" }];
+  const out = outDir();
+  const looks = [];
+  for (const look of [{}, { appearance: "light" }]) {
+    const plan = planOf({ targets, ...look });
+    const report = await run({ plan, out, openBrowser: fakeBrowser(page(), counter()) });
+    const sidecar = NodePath.join(out, "views", "short@z100.json");
+    const { appearance } = JSON.parse(NodeFS.readFileSync(sidecar, "utf8"));
+    looks.push([appearance, report.stats.captured]);
+  }
+  NodeAssert.deepEqual(looks, [
+    ["dark", 2],
+    ["light", 2],
+  ]);
+  NodeAssert.throws(() => planOf({ targets, appearance: "blue" }), /appearance must be/);
+});
+
 NodeTest.test(
   "an unchanged rerun reuses its captures; a changed page is captured again",
   async () => {

@@ -1,6 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- English subjects only, gated by useSubject. */
 import { Link, useLocation } from "@tanstack/react-router";
 import { lazy, Suspense, type ReactNode } from "react";
+import { DEFAULT_APPEARANCE } from "../../../../hooks/forkDefaultLook";
 import { useTheme } from "../../../../hooks/useTheme";
 import { Button } from "../../../ui/button";
 import { toastManager } from "../../../ui/toast";
@@ -77,10 +78,10 @@ function LookRow() {
       title="Light or dark"
       description="System follows this device."
       resetAction={
-        appearanceMode !== "system" ? (
+        appearanceMode !== DEFAULT_APPEARANCE ? (
           <SettingResetButton
-            ariaLabel="Reset appearance to system"
-            onClick={() => choose("system")}
+            ariaLabel="Reset appearance to default"
+            onClick={() => choose(DEFAULT_APPEARANCE)}
           />
         ) : null
       }

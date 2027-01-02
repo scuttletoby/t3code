@@ -1,0 +1,4 @@
+{
+  "why": "#3373: the default look is dark without the header artwork. The launch screen is drawn before any app code and cannot know a pick, so forkSplash.ts gives it the default look.",
+  "added": ["import { forkSplash } from \"./forkSplash.ts\";", "...forkSplash,"]
+}

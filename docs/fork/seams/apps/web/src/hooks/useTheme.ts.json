@@ -1,0 +1,9 @@
+{
+  "why": "#3373: the default look is dark without the header artwork. Nothing stored means the default look (hooks/forkDefaultLook.ts); a first theme mix keeps the mode shown.",
+  "added": [
+    "import { DEFAULT_APPEARANCE, neverPickedLook } from \"./forkDefaultLook\";",
+    "if (theme === \"system\" && neverPickedLook()) return DEFAULT_APPEARANCE; // Fork",
+    "// Fork: a mix is a pick too, so keep the mode this device has now.",
+    "writeAppearanceModePreference(readAppearanceModePreference(getStored()));"
+  ]
+}

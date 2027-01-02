@@ -1,0 +1,7 @@
+{
+  "why": "#3373: the default look is dark without the header artwork. A theme pick saves the mode the phone has with it.",
+  "added": [
+    "// Fork: a color theme is a pick too, so save the mode this phone has now with it.",
+    "patch = { themeMode: currentRuntimeState().themeMode, ...patch };"
+  ]
+}

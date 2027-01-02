@@ -2,6 +2,7 @@ import { createRuntimeCommand } from "@t3tools/client-runtime/state/runtime";
 import * as Effect from "effect/Effect";
 import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
+import { withDefaultLook } from "../fork/defaultLook/storedThemeMode";
 import * as MobilePreferences from "../persistence/mobile-preferences";
 import * as Runtime from "../lib/runtime";
 import { appAtomRegistry } from "./atom-registry";
@@ -27,6 +28,7 @@ export function createMobilePreferencesState(
     .atom(
       MobilePreferences.MobilePreferencesStore.pipe(
         Effect.flatMap((store) => store.load),
+        Effect.map(withDefaultLook), // Fork
         Effect.catch((error) =>
           Effect.logWarning("Could not load mobile preferences.", error).pipe(
             Effect.as<MobilePreferences.Preferences>({}),

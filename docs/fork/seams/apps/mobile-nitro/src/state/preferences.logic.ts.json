@@ -1,0 +1,4 @@
+{
+  "why": "#3373: the default look is dark without the header artwork. The default theme comes from fork/defaultLook.ts, spread last.",
+  "added": ["import { forkDefaultLook } from \"../fork/defaultLook.ts\";", "...forkDefaultLook,"]
+}

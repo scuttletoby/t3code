@@ -76,6 +76,7 @@ import {
 import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
 import { localSidebarRowLayoutSetAt } from "../../hooks/useDefaultTheme";
+import { DEFAULT_APPEARANCE, nameAppearanceChange } from "../../hooks/forkDefaultLook";
 import { scopedIdleCompaction } from "./scopedSettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { ThreadTitleInstructionsSettings } from "./ThreadTitleInstructionsSettings";
@@ -482,6 +483,8 @@ export function useSettingsRestore(onRestored?: () => void) {
     setTheme,
     followSystem,
     setFollowSystem,
+    setAppearanceMode,
+    appearanceMode,
     setThemeHalf,
     clearThemeHalves,
     themeHalves,
@@ -675,6 +678,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       ? [gt`Agent browser access`]
       : []),
   ];
+  nameAppearanceChange(changedSettingLabels, gt`Follow system`, gt`Appearance`, appearanceMode);
 
   const restoreDefaults = async () => {
     if (changedSettingLabels.length === 0) return;
@@ -728,6 +732,8 @@ export function useSettingsRestore(onRestored?: () => void) {
       notifyThemeRestoreFailure();
       return;
     }
+    // Fork: the steps above end at "follow system", which is not the default.
+    if (!setAppearanceMode(DEFAULT_APPEARANCE)) return notifyThemeRestoreFailure();
     updateSettings({
       ...deviceExtraDefaults,
       appearanceContrast: DEFAULT_UNIFIED_SETTINGS.appearanceContrast,

@@ -9,6 +9,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
+export * from "./forkDefaultLook.ts";
+
 import { NonNegativeInt, TrimmedString } from "./baseSchemas.ts";
 import {
   DEFAULT_HANDOFF_SETTINGS,
