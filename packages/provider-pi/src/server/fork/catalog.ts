@@ -6,20 +6,32 @@ export interface Asset {
   sha256: string;
 }
 
+// Where a setting's memory numbers come from: measured with this model and these
+// arguments, calculated by llama.cpp without a run, or an estimate.
+export type Evidence = "measured" | "calculated" | "estimate";
+
+// Memory is in GiB. Free limits already include what stays free for the person.
+export interface Setting {
+  evidence: Evidence;
+  ramGiB: number;
+  freeRamGiB: number;
+  freeVramGiB: number;
+  /** Smallest card, when that is more than the free graphics memory needed. */
+  cardGiB?: number;
+  /** Let llama.cpp choose the split and keep this much of the card free. Without it, args fix the split. */
+  fitMarginGiB?: number;
+  args: readonly string[];
+}
+
 export interface LocalModel {
   id: string;
   abilities: readonly LocalModelWish[];
   license: "Apache-2.0";
-  room?: { freeRamGiB: number; freeVramMiB: number; marginMiB: number };
-  freeRamGiB: number;
-  freeVramMiB: number;
-  marginMiB: number;
   name: string;
   note?: string;
-  ramGiB: number;
-  vramMiB: number;
   context: number;
-  args: string[];
+  /** Per mode, the setting with the most on the graphics card first. The first that fits starts. */
+  settings: Record<Mode, readonly Setting[]>;
   files: Asset[];
 }
 
@@ -37,58 +49,71 @@ function weights(
   };
 }
 
-export function profile(model: LocalModel, mode: Mode): LocalModel {
-  return mode === "room" && model.room ? { ...model, ...model.room } : model;
+// The default maps the file, and Windows then pulls all of it into memory at start.
+const unmapped = ["--load-mode", "none"] as const;
+
+const sameInBothModes = (setting: Setting) => ({ room: [setting], full: [setting] });
+
+/** A fixed split: the graphics memory it used plus the part of the card that stays free. */
+function split(
+  setting: Omit<Setting, "freeVramGiB" | "fitMarginGiB" | "cardGiB">,
+  usedVramGiB: number,
+  reserveGiB: number,
+): Setting {
+  return { ...setting, freeVramGiB: Math.round((usedVramGiB + reserveGiB) * 10) / 10 };
 }
+
+const moe = (layers: number) => [...unmapped, "--n-cpu-moe", String(layers)];
+
+// The 17 and 24 layer runs were short, so their free RAM also counts the growth
+// seen while the 10 layer run worked (1 GiB for Qwen3.6, 2 GiB for Qwen4).
+const qwen4Splits = (reserve: number): Setting[] => [
+  // 11.7 GiB graphics, 3.6 to 5.6 GiB RAM.
+  split({ evidence: "measured", ramGiB: 15, freeRamGiB: 9.6, args: moe(10) }, 11.7, reserve),
+  // 9.7 GiB graphics, 6.1 GiB RAM.
+  split({ evidence: "measured", ramGiB: 15, freeRamGiB: 12.1, args: moe(17) }, 9.7, reserve),
+  // 4.4 GiB graphics, 10 to 11.6 GiB RAM. Not run.
+  split({ evidence: "calculated", ramGiB: 23, freeRamGiB: 15.5, args: moe(36) }, 4.4, reserve),
+];
+
+const qwen36Splits = (reserve: number, smallCardReserve: number): Setting[] => [
+  // 11.0 GiB graphics, 3.7 to 4.7 GiB RAM.
+  split({ evidence: "measured", ramGiB: 15, freeRamGiB: 8.7, args: moe(10) }, 11, reserve),
+  // 9.1 GiB graphics, 6.0 GiB RAM.
+  split({ evidence: "measured", ramGiB: 15, freeRamGiB: 11, args: moe(17) }, 9.1, reserve),
+  // 7.0 GiB graphics, 7.2 GiB RAM, from the November trial. The split for an 8 GB card.
+  split({ evidence: "measured", ramGiB: 15, freeRamGiB: 12.2, args: moe(24) }, 7, smallCardReserve),
+  // 4.0 GiB graphics, 9.9 to 11.5 GiB RAM. Not run.
+  split({ evidence: "calculated", ramGiB: 23, freeRamGiB: 15.5, args: moe(36) }, 4, reserve),
+];
+
+// 6.6 GiB graphics, 1.5 GiB RAM, from the November trial.
+const qwen35WholeCard = (reserve: number) =>
+  split({ evidence: "measured", ramGiB: 15, freeRamGiB: 6, args: [] }, 6.6, reserve);
+// 3.9 GiB graphics with a peak of 4.2, 4.5 GiB RAM. The peak is the limit.
+const qwen35BesideEditor = split(
+  {
+    evidence: "measured",
+    ramGiB: 15,
+    freeRamGiB: 8.5,
+    args: [...unmapped, "--n-cpu-ffn", "99"],
+  },
+  4.2,
+  0,
+);
 
 const qwen38 = "4af51b3542f775b0a8e4b310bfb3f17e01c306c9";
 const qwen4 = "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda";
 // First fitting model for the requested ability wins. Sources and trial limits in docs/fork/local-model.md.
-// Conservative admission limits pending hardware measurements. --fit may
-// move more layers into RAM, so leave a host reserve as well as a GPU margin.
+// Free RAM = the most the model used + 4 GiB that stays free for the person.
 export const models: LocalModel[] = [
-  {
-    name: "Qwen4 35B A3B · UD-IQ4_XS",
-    id: "qwen4-full",
-    abilities: ["Coding"],
-    license: "Apache-2.0",
-    room: { freeRamGiB: 21, freeVramMiB: 9216, marginMiB: 2048 },
-    freeRamGiB: 19,
-    freeVramMiB: 7168,
-    marginMiB: 1024,
-    ramGiB: 31,
-    vramMiB: 8000,
-    context: 65536,
-    args: [],
-    files: [
-      weights(
-        "Qwen4-35B-A3B-GGUF",
-        qwen4,
-        "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
-        20516282464,
-        "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832",
-      ),
-      weights(
-        "Qwen4-35B-A3B-GGUF",
-        qwen4,
-        "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
-        11520258240,
-        "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
-      ),
-    ],
-  },
   {
     name: "Qwen4 35B A3B · UD-IQ2_S",
     id: "qwen4-room",
     abilities: ["Coding"],
     license: "Apache-2.0",
-    ramGiB: 31,
-    vramMiB: 8000,
-    freeRamGiB: 17,
-    freeVramMiB: 6144,
-    marginMiB: 2048,
     context: 65536,
-    args: [],
+    settings: { room: qwen4Splits(2), full: qwen4Splits(1) },
     files: [
       weights(
         "Qwen4-35B-A3B-GGUF",
@@ -112,13 +137,8 @@ export const models: LocalModel[] = [
     abilities: ["Coding"],
     license: "Apache-2.0",
     note: "For first drafts of tests. Check the result.",
-    ramGiB: 15,
-    vramMiB: 8000,
-    freeRamGiB: 12,
-    freeVramMiB: 7168,
-    marginMiB: 1536,
     context: 65536,
-    args: [],
+    settings: { room: qwen36Splits(1.5, 1.5), full: qwen36Splits(1, 0.5) },
     files: [
       weights(
         "Qwen3.6-35B-A3B-GGUF",
@@ -130,18 +150,69 @@ export const models: LocalModel[] = [
     ],
   },
   {
+    name: "Qwen4 35B A3B · UD-IQ4_XS",
+    id: "qwen4-full",
+    abilities: ["Coding"],
+    license: "Apache-2.0",
+    context: 65536,
+    // Never loaded, so every number here is an estimate. It stays below the measured
+    // 35B models, which are suggested first. Once it is measured it can move up.
+    settings: {
+      room: [
+        {
+          evidence: "estimate",
+          ramGiB: 31,
+          freeRamGiB: 21,
+          freeVramGiB: 9,
+          fitMarginGiB: 2,
+          args: unmapped,
+        },
+      ],
+      full: [
+        {
+          evidence: "estimate",
+          ramGiB: 31,
+          freeRamGiB: 19,
+          freeVramGiB: 7,
+          cardGiB: 7.8,
+          fitMarginGiB: 1,
+          args: unmapped,
+        },
+      ],
+    },
+    files: [
+      weights(
+        "Qwen4-35B-A3B-GGUF",
+        qwen4,
+        "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        20516282464,
+        "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832",
+      ),
+      weights(
+        "Qwen4-35B-A3B-GGUF",
+        qwen4,
+        "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+        11520258240,
+        "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+      ),
+    ],
+  },
+  {
     name: "Qwen3.8 27B · UD-Q5_K_XL",
     id: "qwen38-large",
     abilities: ["Writing and questions", "Coding"],
     license: "Apache-2.0",
     note: "For longer documents on a large graphics card.",
-    ramGiB: 31,
-    vramMiB: 24000,
-    freeRamGiB: 14,
-    freeVramMiB: 20480,
-    marginMiB: 2048,
     context: 65536,
-    args: [],
+    settings: sameInBothModes({
+      evidence: "estimate",
+      ramGiB: 31,
+      freeRamGiB: 14,
+      freeVramGiB: 20,
+      cardGiB: 23.4,
+      fitMarginGiB: 2,
+      args: unmapped,
+    }),
     files: [
       weights(
         "Qwen3.8-27B-GGUF",
@@ -157,13 +228,16 @@ export const models: LocalModel[] = [
     id: "qwen38-compact",
     abilities: ["Writing and questions", "Coding"],
     license: "Apache-2.0",
-    ramGiB: 15,
-    vramMiB: 12000,
-    freeRamGiB: 10,
-    freeVramMiB: 10240,
-    marginMiB: 2048,
     context: 32768,
-    args: [],
+    settings: sameInBothModes({
+      evidence: "estimate",
+      ramGiB: 15,
+      freeRamGiB: 10,
+      freeVramGiB: 10,
+      cardGiB: 11.7,
+      fitMarginGiB: 2,
+      args: unmapped,
+    }),
     files: [
       weights(
         "Qwen3.8-27B-GGUF",
@@ -180,13 +254,11 @@ export const models: LocalModel[] = [
     note: "Small edits only. Models this size failed our coding trial. Check every change.",
     abilities: ["Writing and questions", "Coding"],
     license: "Apache-2.0",
-    freeRamGiB: 9,
-    freeVramMiB: 3584,
-    marginMiB: 1536,
-    ramGiB: 15,
-    vramMiB: 4000,
-    context: 32768,
-    args: [],
+    context: 65536,
+    settings: {
+      room: [qwen35WholeCard(1.5), qwen35BesideEditor],
+      full: [qwen35WholeCard(0.5), qwen35BesideEditor],
+    },
     files: [
       weights(
         "Qwen3.5-9B-GGUF",
@@ -203,13 +275,16 @@ export const models: LocalModel[] = [
     abilities: ["Writing and questions"],
     license: "Apache-2.0",
     note: "For short questions and drafts.",
-    ramGiB: 15,
-    vramMiB: 4000,
-    freeRamGiB: 6,
-    freeVramMiB: 3072,
-    marginMiB: 1536,
     context: 32768,
-    args: [],
+    settings: sameInBothModes({
+      evidence: "estimate",
+      ramGiB: 15,
+      freeRamGiB: 6,
+      freeVramGiB: 3,
+      cardGiB: 3.9,
+      fitMarginGiB: 1.5,
+      args: [],
+    }),
     files: [
       weights(
         "Qwen3.5-4B-GGUF",
