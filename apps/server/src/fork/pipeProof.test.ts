@@ -76,7 +76,6 @@ const openApp = (baseDir: string) =>
         ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
       ),
     ),
-    Effect.exit,
   );
 
 const opened = (line: string) =>
@@ -120,7 +119,8 @@ describe("t3 app", () => {
       const { baseDir, target, makeKey } = yield* withApp;
       yield* makeKey;
       const { received } = yield* listener(target.address, opened);
-      assert.strictEqual((yield* openApp(baseDir))._tag, "Failure");
+      const refused = yield* Effect.flip(openApp(baseDir));
+      assert.match(String((refused as { cause?: unknown }).cause), /is not this T3 Code/);
       assert.strictEqual(received.length, 1);
       assert.match(received[0]!, /^t3-prove [a-f0-9]{64}\n$/);
     }).pipe(Effect.scoped),
@@ -133,9 +133,9 @@ describe("t3 app", () => {
       const { received } = yield* listener(target.address, opened, (socket) => {
         if (key !== undefined) answerPipeProof(socket, key);
       });
-      assert.strictEqual((yield* openApp(baseDir))._tag, "Success");
+      yield* openApp(baseDir);
       key = yield* makeKey;
-      assert.strictEqual((yield* openApp(baseDir))._tag, "Success");
+      yield* openApp(baseDir);
       assert.strictEqual(received.length, 2);
       for (const line of received) assert.include(line, SECRET);
     }).pipe(Effect.scoped),
@@ -153,11 +153,11 @@ describe("t3 app", () => {
       const { received } = yield* listener(target.address, opened);
       if (userId !== undefined) {
         yield* Effect.promise(() => NodeFSP.chmod(file, 0o644));
-        assert.strictEqual((yield* openApp(baseDir))._tag, "Failure");
+        yield* Effect.flip(openApp(baseDir));
         yield* Effect.promise(() => NodeFSP.chmod(file, 0o600));
       }
       yield* Effect.promise(() => NodeFSP.writeFile(file, ""));
-      assert.strictEqual((yield* openApp(baseDir))._tag, "Failure");
+      yield* Effect.flip(openApp(baseDir));
       assert.deepStrictEqual(received, []);
     }).pipe(Effect.scoped),
   );

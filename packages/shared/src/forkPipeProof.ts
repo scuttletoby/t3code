@@ -77,9 +77,11 @@ export const requirePipeProof = (socket: NodeNet.Socket, key: string): void => {
     proven = true;
     return emit("connect");
   };
+  // Node starts to read on `connect` when asked before it, so reading begins only after that.
+  socket.pause();
   socket.emit = (event: string | symbol, ...args: unknown[]) => {
     if (proven || socket.destroyed) return emit(event, ...args);
-    if (event === "connect") return socket.write(`${HELLO}${nonce}\n`);
+    if (event === "connect") return socket.resume().write(`${HELLO}${nonce}\n`);
     return event === "data" ? check(args[0]) : emit(event, ...args);
   };
 };
