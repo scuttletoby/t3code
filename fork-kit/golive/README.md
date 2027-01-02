@@ -1098,9 +1098,9 @@ runtimes and the migration:
 W1 itself (`space.way_back`), by hand or after a failed switch, asks only for those same bytes and never for the floor: a
 failed switch often leaves a T3 that runs but never got ready. Without that room it refuses before the stop. The 1 GiB
 goes down in two equal steps once a switch has begun: W1 asks for 768 MB of it while T3 runs, and with T3 down for
-512 MB and what the restore will really write (reflinks' overhead where it can). So the kit's own small writes since the look
-before (the file ends of a runtime, records, logs) never make a way back refuse. What T3 itself writes meanwhile has no
-bound. Where that took the room, the refusal says how much less the same way back needs once T3 is stopped, and gives
+512 MB and what the restore will really write (reflinks' overhead where it can). So the kit's own small writes since the
+look before (the file ends of a runtime, records, logs) never make a way back refuse. What T3 itself writes meanwhile has
+no bound. Where that took the room, the refusal says how much less the same way back needs once T3 is stopped, and gives
 that step when so much is free. A missing old runtime is counted before it is put back, less what a
 put-back stopped half-way left (that goes first). W1's own checks delete nothing: in that count the temp files of a
 stopped restore still hold their room. `restore()` removes them, under its lock and once the copy and the record are
