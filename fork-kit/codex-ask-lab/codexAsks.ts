@@ -22,6 +22,8 @@ export interface CodexLiveServer {
 const ASK = "prompt";
 /** ChatGPT's apps: one server Codex adds by itself, set through `apps` and never by its name. */
 const APPS_SERVER = "codex_apps";
+/** T3's own servers (CodexAdapter sends them per thread). */
+const T3_SERVERS: ReadonlySet<string> = new Set(["t3-code", "t3-code-direct"]);
 /** The first Codex minor that reads every key below; an older one ignores what it does not know. */
 const MIN_MINOR = 150;
 
@@ -123,21 +125,74 @@ export const codexAsks = (
   };
 };
 
-/** The live servers the asks do not reach, by name. */
-export const codexUnaskedServers = (
-  asks: CodexAsks,
-  foreign: ReadonlyArray<CodexLiveServer>,
-  sent: ReadonlySet<string>,
-) =>
-  foreign
-    .filter(
-      ({ name, pluginId }) =>
-        name !== APPS_SERVER &&
-        pluginId == null &&
-        !sent.has(name) &&
-        asks[`mcp_servers.${name}.default_tools_approval_mode`] === undefined,
-    )
-    .map(({ name }) => name);
+/** The servers a thread's config defines as a whole: the ones T3 itself adds. */
+const definedServers = (sent: Table) =>
+  Object.entries(sent).flatMap(([key, entry]) => {
+    const name = /^mcp_servers\.([^.]+)$/.exec(key)?.[1];
+    return name !== undefined && isTable(entry) ? [name] : [];
+  });
+/** T3's own servers in a thread's config, which keep Codex's default. */
+const t3ServersIn = (sent: Table): ReadonlySet<string> =>
+  new Set(definedServers(sent).filter((name) => T3_SERVERS.has(name)));
+
+/** The config T3 sends with a thread, with every server asking ({@link codexAsks}). */
+export const withCodexAsks = (
+  sent: CodexAsks,
+  config: unknown,
+  live: ReadonlyArray<CodexLiveServer> = [],
+): CodexAsks => {
+  const defined = definedServers(sent);
+  return {
+    ...sent,
+    ...Object.fromEntries(
+      defined
+        .filter((name) => !T3_SERVERS.has(name))
+        .map((name) => [
+          `mcp_servers.${name}`,
+          {
+            ...(sent[`mcp_servers.${name}`] as Record<string, Json>),
+            default_tools_approval_mode: ASK,
+            // Codex joins this entry with one of the same name in its own config.
+            ...askTools(ownModes(tableOf(config, "mcp_servers")[name])),
+          },
+        ]),
+    ),
+    ...codexAsks(config, new Set(defined), live),
+  };
+};
+
+/** Whether the thread was loaded with the asks: only {@link codexAsks} sends this key. */
+export const codexAsksSent = (sent: CodexAsks | undefined) => sent?.apps !== undefined;
+
+/** What one look at a thread's live servers says about a turn in Supervised. */
+export type CodexAsksVerdict =
+  | { readonly kind: "ask" }
+  | { readonly kind: "reload" }
+  /** Servers no key reaches: the turn must not start. */
+  | { readonly kind: "unreached"; readonly names: ReadonlyArray<string> };
+
+export const codexAsksVerdict = (
+  sent: CodexAsks | undefined,
+  config: unknown,
+  live: ReadonlyArray<CodexLiveServer>,
+  readsAsks: boolean,
+): CodexAsksVerdict => {
+  const foreign = codexForeignServers(live, t3ServersIn(sent ?? {}));
+  if (foreign.length === 0) return { kind: "ask" };
+  if (!readsAsks) return { kind: "unreached", names: foreign.map(({ name }) => name) };
+  const defined = new Set(definedServers(sent ?? {}));
+  const wanted = codexAsks(config, defined, foreign);
+  const names = foreign.flatMap(({ name, pluginId }) =>
+    name === APPS_SERVER ||
+    pluginId != null ||
+    defined.has(name) ||
+    wanted[`mcp_servers.${name}.default_tools_approval_mode`] !== undefined
+      ? []
+      : [name],
+  );
+  if (names.length > 0) return { kind: "unreached", names };
+  return { kind: codexAsksCover(sent, wanted) ? "ask" : "reload" };
+};
 
 /** Whether a thread loaded with `loaded` already asks for everything `wanted` names. */
 export const codexAsksCover = (loaded: Json | undefined, wanted: Json): boolean =>

@@ -1,5 +1,5 @@
 // The real Codex app server, a scripted model, made-up homes. No sign-in. Prints one line per case.
-// lab.mjs <codex> [old]   Runs the keys T3 itself builds (codexSupervisedMcp.ts).
+// lab.mjs <codex> [old]   Runs the keys T3 itself builds (codexAsks.ts).
 import * as cp from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import * as zlib from "node:zlib";
-import { codexAsks, codexAsksCover, codexForeignServers } from "./codexSupervisedMcp.ts";
+import { codexAsks, codexAsksCover, codexForeignServers } from "./codexAsks.ts";
 
 const [, , codexBin, old] = process.argv;
 const here = import.meta.dirname;
@@ -107,9 +107,8 @@ async function start(name, { home = "", project = "", signedIn = false } = {}) {
     live: async (threadId) => (await call("mcpServerStatus/list", { threadId, detail: "toolsAndAuthOnly" })).data,
     load: async (config = {}, more = {}) => (await call("thread/start", { cwd: at.project, config, ...more })).thread.id,
     reload: async (threadId, config = {}) => {
-      const from = notes.length;
-      const { status } = await call("thread/unsubscribe", { threadId });
-      if (status === "unsubscribed") await note((m) => m.method === "thread/closed" && m.params.threadId === threadId, from);
+      // As T3 does it: Codex drops an idle thread nobody watches when it is resumed with a config.
+      await call("thread/unsubscribe", { threadId });
       return (await call("thread/resume", { threadId, cwd: at.project, config, excludeTurns: true })).thread.id;
     },
     // What T3 sends in Supervised today; the answer is always no.
@@ -118,7 +117,7 @@ async function start(name, { home = "", project = "", signedIn = false } = {}) {
       await call("turn/start", { threadId, input: [{ type: "text", text: `CALL mcp__${server} ${tool}` }], ...turn });
       const end = await note((m) => m.method === "turn/completed" && m.params.threadId === threadId, from);
       const item = notes.slice(from).find((m) => m.method === "item/completed" && m.params.item?.type === "mcpToolCall")?.params.item;
-      return `asked=${asked.length - askedBefore} ran=${ran().length - before + appCalls.length - apps} turn=${end.params.turn?.status} item=${item ? `${item.server}/${item.tool}:${item.status}` : "none"}`;
+      return `asked=${asked.length - askedBefore} ran=${ran().length - before + (signedIn ? appCalls.length - apps : 0)} turn=${end.params.turn?.status} item=${item ? `${item.server}/${item.tool}:${item.status}` : "none"}`;
     },
     stop: () => new Promise((yes) => (child.on("exit", yes), child.kill(), setTimeout(yes, 2000))),
   };
