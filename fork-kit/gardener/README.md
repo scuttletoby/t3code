@@ -728,7 +728,10 @@ or the release changed.
   `fork-kit/<dir>/bin/<dir>-user-install`, from a tree of the exact protected `ci-release` tip in the private
   `stateDir` (the branch is read with the user's `gh` login, once per release). Those installers refuse root, and root
   never runs code from that tree. Each one tries the new copy with the kit's settings beside the installed one and
-  switches only when that works, so a failed install keeps the old version running. A failure is reported once: that
+  switches only when that works, so a failed install keeps the old version running. A release that changes nothing in
+  the kit's folder or `common/` (tests and docs aside) runs no installer: the kit only counts as on that release. It
+  does run when the last install failed or stopped, when `args` or the Python changed, or when the installed copy is
+  not as the last install left it. A failure is reported once: that
   tick exits 2, and the `align` check has one finding for the kit (`align.user-kit-failed`) until it is fixed. It is
   not tried again until there is a newer release or the entry's `args` change. An update leaves the kit's own timer on
   or off, as it was.

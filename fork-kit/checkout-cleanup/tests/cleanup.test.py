@@ -152,9 +152,12 @@ class Case(unittest.TestCase):
         return key
 
     def settings(self, **other):
+        return tool.Settings(self.settings_file(**other))
+
+    def settings_file(self, **other):
         path = self.write(self.at('machine.json'), json.dumps({'version': 1, 'checkout-cleanup': self.section, **other}))
         os.chmod(path, 0o600)
-        return tool.Settings(path)
+        return path
 
     def run_tool(self, really=True, now=None, **other):
         """The run's exit code and its lines as one text."""
@@ -995,6 +998,23 @@ class Keeps(Case):
             answers.append('')
             with self.assertRaisesRegex(tool.Unreadable, 'lsof named no process'):
                 tool.in_use()
+
+    def test_check_reads_the_settings_and_the_threads_and_looks_at_no_checkout(self):
+        self.clone()
+        self.settings()
+        err = io.StringIO()
+        with mock.patch.object(tool.Run, 'checkouts', side_effect=AssertionError('a scan')), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(err):
+            check = ['check', '--config', self.at('machine.json')]
+            self.assertEqual(tool.main(check), 0)
+            self.assertIn('1 roots, 1 folders', out.getvalue())
+            self.write(self.database, 'no database')
+            self.assertEqual(tool.main(check), 2)
+            self.section['roots'] = []
+            self.settings_file()
+            self.assertEqual(tool.main(check), 2)
+        self.assertRegex(err.getvalue(), r'T3 database .*\n.*must name at least one folder')
+        self.assertFalse(os.path.exists(self.at('home', '.local')))
 
     def test_everything_when_the_threads_cannot_be_read(self):
         path = self.clone()
