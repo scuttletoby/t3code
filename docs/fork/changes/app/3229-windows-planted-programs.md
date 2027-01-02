@@ -1,0 +1,5 @@
+- Change: on Windows, a program planted in a project folder no longer runs when T3 starts an agent. An npm launcher of a script starts as node itself, without cmd.exe; agents get Windows' switch that takes the current folder out of the program search (`NoDefaultCurrentDirectoryInExePath`); and T3 looks up the full path of every program it starts by bare name.
+- Why: cmd.exe and Windows look for a bare name such as `node` or `rg` in the current folder before PATH, so a `node.cmd` an agent wrote into a project ran at the next start, without a question. Terminals and editors stay as they were, since there `build` must still run the project's own `build.bat`; an agent writes `.\build`.
+- Setting: none; a provider instance whose agent needs the old search can unset the variable in its environment.
+- Default: always on Windows; macOS and Linux are unchanged.
+- PR: [#0000](https://github.com/scuttletoby/t3code/pull/0000)

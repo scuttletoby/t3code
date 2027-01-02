@@ -6,12 +6,19 @@ name: Fork kit Windows
 # - set-w32time.ps1: fork-kit/clock/tests/check-set-w32time.ps1 runs it from every state a host can be in when it
 #   runs again (first run, no trigger left, stopped, running, stopped half-way, settings in but stopped) and checks
 #   each run exits 0 and leaves w32time running with the kit's settings.
+# - Planted programs: windowsPlantedPrograms.test.ts puts a node.cmd, node.bat, rg.exe and fd.exe in a project and sees
+#   none run when T3 starts an agent there (#3229). Only Windows itself can show it.
 on:
   pull_request:
     paths:
       - .github/workflows/fork-kit-windows.yml
       - fork-kit/clock/windows/**
       - fork-kit/clock/tests/check-set-w32time.ps1
+      - apps/server/src/fork/windowsPlantedPrograms.test.ts
+      - apps/server/src/process/SpawnWorker.ts
+      - packages/provider-core/src/server/instanceEnvironment.ts
+      - packages/shared/src/fork/windowsPrograms.ts
+      - packages/shared/src/shell.ts
   workflow_dispatch:
 
 # No token: the checkout is the public repository over plain git.
@@ -53,3 +60,33 @@ jobs:
       - name: Run set-w32time.ps1 from each start state
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File fork-kit\clock\tests\check-set-w32time.ps1
+
+  planted:
+    name: Planted programs on Windows
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: package.json
+          cache: false
+          run-install: false
+
+      - name: Install the server's packages
+        shell: bash
+        run: vp install --ignore-scripts --filter "t3..."
+
+      - name: Start agents beside planted programs
+        shell: bash
+        run: cd apps/server && vp test run src/fork/windowsPlantedPrograms.test.ts
