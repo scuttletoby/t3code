@@ -26,8 +26,9 @@ What a maintainer would get wrong:
 - **Root never follows a path of the account or the person.** Work inside folders goes through open folders and names;
   what lies in the account's own home is done as that account.
 - **`find`, `chmod` and `ls` are not used for the files.** They took up to 48 s for 100,000 files.
-- **`localhost` stays open**, and so do the command lines of running programs. The packet filter cannot do it: macOS
-  does not carry a tag from the sender to the receiver, so a rule can only name ports, Free time's own included.
+- **`localhost` stays open**, and so do the command lines of running programs. A packet filter rule was measured and left
+  out: it can only name known ports or every port, Free time's own servers included; any program that flushes the
+  filter ends it; and switching the filter on wakes rules the person had written and left off.
 
 `lab/` is the proof. It makes accounts and changes rights, so it runs on GitHub's hosted Macs only
 (`.github/workflows/fork-protected-mac.yml`) and refuses any other machine.
