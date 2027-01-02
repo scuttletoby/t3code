@@ -588,6 +588,7 @@ Containers started any other way (a script, a test, a compose file: `docker comp
 | a container without the label, or with another scope's               | not the job's: counted as before (its memory in the machine's reading, the job owes all)                        |
 | a job without containers                                             | no note, no Docker call (one stopped to start again: a check before the new start)                              |
 | a container that outlives its job (`HEAVY_KEEP=1`, a failed removal) | the job's note goes when it ends: the container's memory is in the machine's reading only, counted once         |
+| a `--hold` job's containers named with `--containers` (below)        | what those started since use comes off the hold; they run on when it ends, heavy never removes them             |
 | `heavy docker run --rm`, its docker CLI killed (container runs on)   | labelled by heavy: removed when the job ends, or by heavy's guard after a `kill -9` of heavy                    |
 | `HEAVY_KEEP=1 heavy docker run --rm ...`; Docker missing for heavy   | not labelled by heavy (a kept scope's containers are not the job's; no Docker: nothing to count)                |
 | Docker missing, stopped or slow (5 s per call)                       | only previously seen scope labels keep their credit until the next successful lookup                            |
@@ -1572,6 +1573,17 @@ slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
   20 minutes and even with past successful runs. The holder's own size never trains the history. This needs
   an outer, non-kept scope without `--step`, `--measure` or `--restartable`. Older readers ignore the ticket
   flag, so use a dedicated kind with no successful measurements while updating the kit.
+  **Name the containers a hold is for** (#2467), for example servers that start and stay up:
+  `heavy --hold --containers com.docker.compose.project=NAME --kind server.wake --mb 9100 -- command` (any
+  `LABEL=VALUE` the containers carry). Without it heavy cannot know what runs for the hold, so the memory the servers
+  already use is counted a second time until the command ends: heavy says so when the job starts, and `heavy queue`
+  and the notes of `heavy facts` and `t3-capacity --long` while it runs. With it, every 10 s, what those containers
+  use comes off the hold. Only containers started after the hold began count: `--mb` is for what still has to start.
+  A start that is half up keeps the rest, a container that stops gives its part back to the hold, and the end of
+  the command (a crash too) frees it. Two holds with the same label never both count one container. Docker out of
+  reach, or no such container: the whole amount stays held. The label must not be heavy's own (`heavy docker-label`):
+  heavy removes those containers when the command ends. Ask `heavy --help` for `--containers` first where an older
+  kit may be installed: it refuses the option.
   At age A the job can still reach the highest peak (`needMb`) of the runs whose peak came after A (`peakAtS` where a
   row has it, else the run's whole length, since a peak never comes after the end), x 1.15 rounded up to 128 MB as
   every learned charge, less what it uses now. With 1 to 4 successful runs, the job holds its whole charge for

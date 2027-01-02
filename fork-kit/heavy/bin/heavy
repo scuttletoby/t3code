@@ -15,7 +15,7 @@
                                   than AGE (seconds, 30m, 2h, 1d), each with its owner and age; needs no settings
   heavy docker-label [--value]    the owner label for a container a test starts, so heavy (when its command ends)
                                   and the sweep can remove it (--owner-pid PID: the long-lived test process; README)
-  heavy [--first | --next | --restartable] [--hold] --kind <name> [--mb N] [--wait S] [--stall S] [--step KEY] [--] <command> [args...]
+  heavy [--first | --next | --restartable] [--hold [--containers LABEL=VALUE]] --kind <name> [--mb N] [--wait S] [--stall S] [--step KEY] [--] <command> [args...]
                                   wait in the memory queue until the job's memory fits and
                                   the capacity rule admits it (lib/heavy_queue.py; exit 76 after --wait seconds
                                   when given, or after --stall seconds without progress in position or room, with the
@@ -30,6 +30,9 @@
                                   of CI. It counts for exact kinds in heavy.queue.nextKinds (default none); any other
                                   kind waits as an ordinary job, and heavy says so.
                                   --hold reserves --mb for work elsewhere until the command exits, without learning
+                                  --containers LABEL=VALUE (only with --hold) names the containers that work runs in
+                                  (Compose: com.docker.compose.project=NAME): what those started since use comes off
+                                  the hold, so it is not counted twice. heavy never removes them (#2467)
                                   --restartable lets a listed disposable job give way to --first and run again
                                   from the beginning (heavy.queue.restartableKinds, default none).
   heavy --measure <kind> [--] <command> [args...]
@@ -125,6 +128,7 @@ RUNTIME_ROOT = '/run/user'      # <root>/<uid>/heavy/labelled: the scopes `heavy
 STATE_ROOT = ''                 # <root>/heavy/labelled: the same, where /run/user is out of reach ('' = ~/.local/state)
 DOCKER_TIMEOUT = 20
 CONTAINER_SECONDS = 10          # how often a running job that labelled a container looks its containers up (#2698)
+CONTAINERS_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,127}=[A-Za-z0-9._:/@+-]{1,200}\Z')   # --containers (#2467)
 CONTAINER_TIMEOUT = 5           # each docker call of that look: a slow daemon delays heavy's next look, not the job
 PROC = '/proc'
 MAX_NAMES = 5
@@ -941,12 +945,8 @@ def pid_owner_in(value, scope_cg):
         return False
 
 
-def container_cgroups(docker, unit, slice_cg):
-    """#2698: cgroup to owner label for this scope, or None without a Docker answer. Only the sampler accepts a
-    process owner. Cleanup still requires the exact scope label."""
-    value = owner_value(unit)
-    scope_cg = slice_cg + '/' + unit if slice_cg else ''
-    label = LABEL if scope_cg else f'{LABEL}={value}'
+def running_containers(docker, label):
+    """`docker inspect` of the running containers with this label (KEY or KEY=VALUE), or None without an answer."""
     try:
         r = subprocess.run([docker, 'ps', '-q', '--no-trunc', '--filter', f'label={label}'],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=CONTAINER_TIMEOUT)
@@ -954,17 +954,57 @@ def container_cgroups(docker, unit, slice_cg):
             return None
         ids = [i for i in r.stdout.split() if re.fullmatch(r'[0-9a-f]{64}', i)]
         if not ids:
-            return {}
+            return []
         r = subprocess.run([docker, 'inspect', '--type', 'container', *ids], stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, timeout=CONTAINER_TIMEOUT)
         found = json.loads(r.stdout or '[]')      # one gone since `ps` is left out (exit 1, the rest printed)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
+    return [c for c in found if isinstance(c, dict) and c.get('Id') in ids] if isinstance(found, list) else []
+
+
+def boot_ticks():
+    """Now, on the clock of /proc/<pid>/stat's start time (a changed wall clock does not move it)."""
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK'))
+
+
+def named_cgroups(docker, label, since):
+    """#2467: the cgroups of the running containers with LABEL=VALUE whose first process started after `since`
+    (boot_ticks), or None without a Docker answer. One that ran before the hold is not what the hold is for: its memory
+    was gone already when the amount was asked, so crediting it would promise room the rest still needs."""
+    found = running_containers(docker, label)
+    if found is None:
+        return None
+    key, _, value = label.partition('=')
+    out = set()
+    for c in found:
+        try:
+            pid = (c.get('State') or {}).get('Pid')
+            if ((c.get('Config') or {}).get('Labels') or {}).get(key) != value or type(pid) is not int or pid <= 0:
+                continue
+            with open(f'{PROC}/{pid}/stat', 'rb') as f:
+                started = int(f.read().rsplit(b')', 1)[1].split()[19])
+            path = container_cgroup(pid, c['Id']) if started > since else None
+        except (AttributeError, KeyError, TypeError, OSError, ValueError, IndexError):
+            continue
+        if path:
+            out.add(path)
+    return out
+
+
+def container_cgroups(docker, unit, slice_cg):
+    """#2698: cgroup to owner label for this scope, or None without a Docker answer. Only the sampler accepts a
+    process owner. Cleanup still requires the exact scope label."""
+    value = owner_value(unit)
+    scope_cg = slice_cg + '/' + unit if slice_cg else ''
+    found = running_containers(docker, LABEL if scope_cg else f'{LABEL}={value}')
+    if found is None:
+        return None
     out = {}
-    for c in found if isinstance(found, list) else []:
+    for c in found:
         try:
             owner = ((c.get('Config') or {}).get('Labels') or {}).get(LABEL)
-            if c['Id'] not in ids or (owner != value and not pid_owner_in(owner, scope_cg)):
+            if (owner != value and not pid_owner_in(owner, scope_cg)):
                 continue
             pid = (c.get('State') or {}).get('Pid')
             path = container_cgroup(pid, c['Id']) if type(pid) is int and pid > 0 else None
@@ -1002,10 +1042,13 @@ class ContainerWatch:
     scope's and notes them beside the queue's tickets (lib/heavy_queue.py note_containers); the queue, the capacity
     rule and the job's peak count their memory as the job's use. Without a Docker answer only scope labels keep
     their credit. A process could have ended or left. The note goes when the job ends (done).
+    A hold's containers are found by the label its caller named instead (named, #2467); no owner note is needed.
     It calls the inner sampler (the queue's, the Measurer) after its own look, so a peak includes a new container.
     It never raises: a look that fails is no reason to fail the job."""
 
-    def __init__(self, hq, box, docker, unit, marks, inner=None, monotonic=time.monotonic, own=False):
+    def __init__(self, hq, box, docker, unit, marks, inner=None, monotonic=time.monotonic, own=False,
+                 named=None):
+        self.named, self.since = named, boot_ticks() if named else None     # made before the command starts
         self.hq, self.box, self.docker, self.unit, self.marks = hq, box, docker, unit, marks
         self.own = own  # heavy labelled the command itself: look even without a note or a folder for one
         self.inner, self.monotonic = inner, monotonic
@@ -1042,6 +1085,11 @@ class ContainerWatch:
 
     def look(self):
         try:
+            if self.named:      # no answer: the last note stands (a container's cgroup ends with it, its id is unique)
+                found = named_cgroups(self.docker, self.named, self.since)
+                if found is not None:       # written each time: that also drops the note of another hold that is gone
+                    self.hq.note_containers(self.box, self.unit, found, hold=True)
+                return
             if not self.marks and not self.own:
                 return
             by_pid = bool(self.marks) and labelled(self.marks, self.unit + '.pid')
@@ -1820,8 +1868,13 @@ def run_once(argv, cfg, job, attempt=0, call=None):
             # the admission is no traceback; one that came already stops heavy here, before the command starts
             ticket = queue.enter(job['kind'], mb, unit, os.path.basename(argv[0]), job['wait'], keep_blocked=True,
                                  step=step, stall_s=job.get('stall'), origin=origin,
-                                 restart=restart, hold=hold)
+                                 restart=restart, hold=hold, containers=job.get('containers'))
             hq.stopped_already()
+            note = hq.hold_note(ticket.data)
+            if note:
+                say(note)
+            elif hold and not docker_tool():
+                say(f'--containers {job["containers"]}: this user cannot reach Docker, so nothing comes off the hold')
         except OSError as e:
             say(f'memory queue: {e}; not running {argv[0]}')
             return 1
@@ -1881,7 +1934,7 @@ def run_once(argv, cfg, job, attempt=0, call=None):
                 admission.drop()
     try:
         return run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler, child_mask, started,
-                         properties=properties, watch_box=watch_box, hq=hq if watch_box is not None else None,
+                         properties=properties, named=(job or {}).get('containers'), watch_box=watch_box, hq=hq if watch_box is not None else None,
                          queued=(queue, ticket) if ticket and not keep and settings.get('restartableKinds') else None)
     finally:
         if admission is not None:
@@ -1891,7 +1944,7 @@ def run_once(argv, cfg, job, attempt=0, call=None):
 
 
 def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler, child_mask=None, started=None,
-              watch_box=None, hq=None, queued=None, properties=()):
+              watch_box=None, hq=None, queued=None, properties=(), named=None):
     signal_waits()      # a kit that cannot load it fails here, before any signal is blocked or a guard exists
     ignored = [s for s in WATCH + FORWARD if signal.getsignal(s) == signal.SIG_IGN]
     watch = [s for s in WATCH if s not in ignored]
@@ -1914,7 +1967,8 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
         '-p', f'TimeoutStopSec={grace:g}s', *properties, '--', *argv]
     containers = None
     if docker and watch_box is not None:
-        containers = sampler = ContainerWatch(hq, watch_box, docker, unit, marks, inner=sampler, own=bool(must_label))
+        containers = sampler = ContainerWatch(hq, watch_box, docker, unit, marks, inner=sampler, own=bool(must_label),
+                                              named=named)
     # a kept scope outlives heavy on purpose: no guard for it (the command still dies with heavy)
     guard = None if keep else ScopeGuard(systemctl, docker, unit, grace, marks, systemd_run, env)
     probe = GroupProbe(list(WATCH + FORWARD))
@@ -2187,7 +2241,7 @@ def job_options(argv):
     --wait alone is how long a job without --kind waits for capacity."""
     opts, rest = {}, list(argv)
     flags = ('--first', '--next', '--restartable', '--hold')
-    options = flags + ('--kind', '--mb', '--wait', '--stall', '--measure', '--step')
+    options = flags + ('--kind', '--mb', '--wait', '--stall', '--measure', '--step', '--containers')
     while rest and rest[0].split('=', 1)[0] in options:
         key, eq, value = rest.pop(0).partition('=')
         if key in flags:
@@ -2218,9 +2272,13 @@ def job_options(argv):
         return 'usage', argv
     if '--hold' in opts and (mb is None or {'--restartable', '--measure', '--step'} & opts.keys()):
         return 'usage', argv
+    if '--containers' in opts and ('--hold' not in opts or not CONTAINERS_RE.match(opts['--containers'])):
+        return 'usage', argv
     for flag in flags:
         if flag in opts:
             job[flag[2:]] = True
+    if '--containers' in opts:
+        job['containers'] = opts['--containers']
     if stall is not None:
         job['stall'] = stall
     if '--measure' in opts:
@@ -2360,7 +2418,7 @@ def main(argv):
         return hm.capacity_main(argv[1:])
     job, argv = job_options(argv)
     if job == 'usage':
-        print('usage: heavy --kind <name> [--first | --next | --restartable] [--hold] [--mb N] [--wait SECONDS] [--stall SECONDS] '
+        print('usage: heavy --kind <name> [--first | --next | --restartable] [--hold [--containers LABEL=VALUE]] [--mb N] [--wait SECONDS] [--stall SECONDS] '
               '[--measure <kind>] [--step KEY] [--] <command> [args...]\n'
               '       heavy --measure <kind> [--] <command> [args...]', file=sys.stderr)
         return 2

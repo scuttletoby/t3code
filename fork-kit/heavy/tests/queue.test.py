@@ -874,6 +874,43 @@ class QueueTests(unittest.TestCase):
         for age in (10, 1200):
             self.clock.t = held.data['admittedAt'] + age
             self.assertEqual(real.owed(self.live()), 3071 * MB)
+        self.assertIn('names no containers', hq.status(real)['jobs'][0]['note'])
+
+    def test_a_holds_named_containers_come_off_it_and_are_not_expected_back(self):
+        # #2467: a server start held 9100 MB in full while its servers already used 4600 MB of it. The rest stays held
+        # while it is half up; a server that stops gives the hold its room back; the hold's end gives back only the
+        # rest, as the servers run on.
+        hq = self.hq()
+        for real in (self.queue(), self.queue(modeReal=True)):
+            held = real.enter('server.wake', 9100, 'heavy-wake.scope', 'sh', 0, hold=True, containers='net=a')
+            self.host.set_scope(held.scope, 0)
+            self.assertIsNone(hq.status(real)['jobs'][0]['note'])
+            self.assertEqual(real.owed(self.live()), 9100 * MB, 'nothing started yet')
+            self.host._cg(self.host.cg_root + '/docker/a', 4600)
+            hq.note_containers(self.host.box, held.scope, ['/docker/a'], hold=True)
+            self.assertEqual(real.owed(self.live()), 4500 * MB)
+            self.assertEqual(real.release_of(self.live()), 4500 * MB)
+            self.assertEqual(real.use_of(self.live())[2], 0)
+            self.host._cg(self.host.cg_root + '/docker/a', 9500)
+            self.assertEqual(real.owed(self.live()), 0)
+            shutil.rmtree(self.host.cg_root + '/docker/a')
+            self.assertEqual(real.owed(self.live()), 9100 * MB, 'it crashed: the start still needs its room')
+            hq.release(real, held)
+            self.assertEqual(real.owed(self.live()), 0)
+
+    def test_a_container_counts_for_one_job_only(self):
+        # #2467: two holds can name the same label, and a job's own labelled container can carry it too
+        hq = self.hq()
+        os.makedirs(os.path.dirname(self.host.queue_root), exist_ok=True)
+        read = lambda scope: hq.container_cgroups(self.host.box.queue_dir, scope)
+        hq.note_containers(self.host.box, 'heavy-b.scope', ['/docker/x', '/docker/y'], hold=True)
+        hq.note_containers(self.host.box, 'heavy-a.scope', ['/docker/x'], hold=True)
+        self.assertEqual((read('heavy-a.scope'), read('heavy-b.scope')), (['/docker/x'], ['/docker/y']))
+        hq.note_containers(self.host.box, 'heavy-z.scope', ['/docker/x'])
+        self.assertEqual((read('heavy-a.scope'), read('heavy-z.scope')), ([], ['/docker/x']))
+        for scope in ('heavy-z.scope', 'heavy-a.scope'):
+            hq.forget_containers(self.host.box, scope)
+        self.assertEqual(read('heavy-b.scope'), ['/docker/x', '/docker/y'])
 
     def test_mode_real_only_successful_runs_count_toward_five(self):
         self.measured('test', [(300, 100)] * 4, step='unit')
@@ -3107,6 +3144,11 @@ class CommandLine(unittest.TestCase):
         self.assertTrue(jo([*hold, '--mb=3072', 'cmd'])[0]['hold'])
         for args in ([], ['--mb=3072', '--step=one'], ['--mb=3072', '--measure=test'], ['--mb=3072', '--restartable']):
             self.assertEqual(jo([*hold, *args, 'cmd'])[0], 'usage')
+        named = '--containers=com.docker.compose.project=dev'
+        self.assertEqual(jo([*hold, '--mb=64', named, 'cmd'])[0]['containers'], 'com.docker.compose.project=dev')
+        for args in ([*hold, '--mb=64', '--containers=project'], [*hold, '--mb=64', '--containers=project='],
+                     ['--kind=build', named]):
+            self.assertEqual(jo([*args, 'cmd'])[0], 'usage')
         self.assertEqual(jo(['--kind', 'gradle', '--mb', '2048', '--', 'gw']),
                          ({'kind': 'gradle', 'mb': 2048, 'wait': math.inf}, ['--', 'gw']))
         self.assertEqual(jo(['--kind=tsc', '--wait=60', 'tsc'])[0], {'kind': 'tsc', 'mb': None, 'wait': 60.0})
@@ -3315,7 +3357,7 @@ class CommandLine(unittest.TestCase):
                 return 384, 'learned for this step'
 
             def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None, origin=None,
-                      restart=False, hold=False):
+                      restart=False, hold=False, containers=None):
                 got.append(('hold' if hold else 'enter', kind, mb, step))
                 raise Stop()
         self.heavy.queue_for = lambda *a, capacity=None, settings=None: FakeQueue()
