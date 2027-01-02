@@ -129,7 +129,9 @@ is set.
   rebase, not a fork pull request: the refusal tells the operator to rebase by hand and raise it
   in the rebased series, or to push it and raise it with a list-only pull request to main
   (fork-follow lowers a count after a rebase, but never raises one). A pull request may drop a seam
-  file's listed seam lines (no more copies than listed) but lose no other line, and may not move a
+  file's listed seam lines (no more copies than listed) but lose no other line (except in the one exact edit of a
+  migration that [`fork-schema-approvals.json`](../../.github/fork-schema-approvals.json) on main approves; the
+  edit's own pull request then adds the file's entry and its `lost` counts), and may not move a
   seam line: a moved copy of `}` looks the same as upstream's (move one with two pull requests).
   A seam file with a `lost` entry may get upstream's lines back (#968): a pull request that lowers
   that entry in its own list (neither count raised) may add one line per `gone` it lowers, and lose

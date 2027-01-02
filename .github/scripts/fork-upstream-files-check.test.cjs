@@ -194,7 +194,10 @@ test("a workflow that drops, skips or mis-feeds the check fails the contract", (
       ),
       daily,
     ],
-    "no approvals ref": [workflow.replace('--config-ref "$DEFAULT_SHA" ', ""), daily],
+    "no approvals ref": [
+      workflow.replace('files-check.cjs --config-ref "$DEFAULT_SHA" ', "files-check.cjs "),
+      daily,
+    ],
     "base for head": [
       workflow.replace(
         /"\$BASE_SHA" "\$HEAD_SHA" "\$UPSTREAM_FILES"/,

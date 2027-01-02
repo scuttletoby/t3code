@@ -1,7 +1,7 @@
-// Refuses fork changes to the database schema: T3 has no down-migrations, so a fork migration
-// strands installs that return to upstream. Refused: schema code, anything that changes what its
-// imports resolve to, and branches holding commits already on the base. Guard file edits (CHECK_FILES,
-// .gitattributes) pass, listed for the merge gate's review. Usage: fork-schema-check.cjs <base> <head>.
+// Refuses fork changes to the database schema: T3 has no down-migrations, so a fork migration strands installs
+// that return to upstream. Refused: schema code, what changes its imports, commits already on the base. Free, but
+// listed for the merge gate: guard files (CHECK_FILES, .gitattributes). One exact migration edit: APPROVALS.
+// Usage: fork-schema-check.cjs [--config-ref <rev>] <base> <head>.
 
 const { execFileSync } = require("node:child_process");
 const path = require("node:path");
@@ -25,7 +25,12 @@ const CHECK_FILES = [
   ".github/scripts/fork-upstream-files-check.cjs",
   ".github/scripts/fork-upstream-files-check.test.cjs",
   ".github/fork-upstream-files-approvals.json",
+  ".github/fork-schema-approvals.json",
 ];
+// Approved edits of a migration's text, each one file, one old blob, one new blob. Read at --config-ref only,
+// which every caller sets to a merged commit: an entry counts once it is on main, never in its own pull request.
+const APPROVALS = ".github/fork-schema-approvals.json";
+const MIGRATION_FILE = /^apps\/server\/src\/persistence\/Migrations\/[^/]+\.ts$/;
 const GITATTRIBUTES = /(^|\/)\.gitattributes$/;
 
 // Schema statements in shipped source (tests may build their own tables). Between the keywords
@@ -949,13 +954,64 @@ function prefetchBlobs(entries) {
   throw new Error(`could not fetch the changed files' blobs from ${remote}`);
 }
 
-/** The files of a commit (any import may name any file); texts are read only when the walk asks. */
-function readTree(rev) {
+/** The approvals file's entries, checked. No file is no approvals; anything malformed throws (fails closed). */
+function parseApprovals(text) {
+  if (text === undefined) return [];
+  const data = JSON.parse(text);
+  if (!Array.isArray(data?.approvals)) throw new Error("no approvals list");
+  const isBlob = (id) => typeof id === "string" && /^[0-9a-f]{40}$/.test(id);
+  for (const [index, entry] of data.approvals.entries()) {
+    const ok =
+      typeof entry?.file === "string" &&
+      MIGRATION_FILE.test(entry.file) &&
+      isBlob(entry.old) &&
+      isBlob(entry.new) &&
+      entry.old !== entry.new &&
+      typeof entry.why === "string" &&
+      /^\S.*$/.test(entry.why);
+    if (!ok) {
+      throw new Error(
+        `entry ${index} needs file (a migration's path), old and new (two different full 40-character ` +
+          "blob ids) and why (one line)",
+      );
+    }
+  }
+  return data.approvals;
+}
+
+/** The approvals at `rev` (none without a rev). The seam check reads them too. */
+function readApprovals(rev) {
+  if (!rev) return [];
+  try {
+    return parseApprovals(blobAt(rev, APPROVALS) && git(["show", `${rev}:${APPROVALS}`]));
+  } catch (error) {
+    throw new Error(`${APPROVALS} at ${rev} cannot be read: ${error.message}`, { cause: error });
+  }
+}
+
+/**
+ * The approvals this range makes: the merge-base has exactly the old blob and the head exactly the new one, both as
+ * plain files. A head that still has the old text still runs its import, so nothing changes for it.
+ */
+function approvedEdits(approvals, mergeBase, head) {
+  const plain = (rev, file, blob) =>
+    git(["ls-tree", "-z", "--full-tree", rev, "--", file]) === `100644 blob ${blob}\t${file}\0`;
+  return approvals.filter(
+    (entry) => plain(mergeBase, entry.file, entry.old) && plain(head, entry.file, entry.new),
+  );
+}
+
+/**
+ * The files of a commit (any import may name any file); texts are read only when the walk asks. `approved`: edits
+ * whose file is read as its new text, so the old text's imports are not followed.
+ */
+function readTree(rev, approved = []) {
   const blobs = new Map();
   for (const record of git(["ls-tree", "-r", "-z", "--full-tree", rev]).split("\0")) {
     const match = record.match(/^\d+ blob ([0-9a-f]+)\t(.+)$/s);
     if (match) blobs.set(match[2], match[1]);
   }
+  for (const entry of approved) blobs.set(entry.file, entry.new);
   return {
     files: [...blobs.keys()],
     has: (file) => blobs.has(file),
@@ -1055,12 +1111,22 @@ function compareTrees(before, after) {
 }
 
 function main(argv) {
-  const [base, head] = argv;
-  if (!base || !head) {
-    console.error("Usage: fork-schema-check.cjs <base> <head>");
+  const withConfig = argv[0] === "--config-ref";
+  const configRef = withConfig ? argv[1] : undefined;
+  const [base, head] = withConfig ? argv.slice(2) : argv;
+  if (!base || !head || (withConfig && !configRef)) {
+    console.error("Usage: fork-schema-check.cjs [--config-ref <rev>] <base> <head>");
+    return 2;
+  }
+  let approvals;
+  try {
+    approvals = readApprovals(configRef);
+  } catch (error) {
+    console.error(error.message);
     return 2;
   }
   const mergeBase = git(["merge-base", base, head]).trim();
+  const approved = approvedEdits(approvals, mergeBase, head);
   const entries = parseRawDiff(
     git(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", mergeBase, head]),
   );
@@ -1077,10 +1143,13 @@ function main(argv) {
     sameAsBase: isGuardFile(entry.path) ? blobAt(base, entry.path) === entry.newBlob : undefined,
     fromOldMain: isGuardFile(entry.path) && stale.length > 0 ? fromOldMain(entry) : undefined,
   }));
-  const judged = compareTrees(readTree(mergeBase), readTree(head));
+  const judged = compareTrees(readTree(mergeBase, approved), readTree(head));
   const { closure, outside } = judged;
   const reasons = [...judged.reasons];
-  reasons.push(...findSchemaChanges(changes, { closure, staleCommits: stale.length }));
+  const unapproved = changes.filter(
+    (change) => !approved.some((edit) => edit.file === change.path),
+  );
+  reasons.push(...findSchemaChanges(unapproved, { closure, staleCommits: stale.length }));
   const guardFiles = guardFileChanges(changes, { staleCommits: stale.length });
   console.log(
     `Schema code: ${closure.size} guarded files. Imports from outside this repository (their ` +
@@ -1092,6 +1161,11 @@ function main(argv) {
         "branch's doing; the check needs teaching, the branch needs no change):",
     );
     for (const reason of judged.known) console.log(`- ${reason}`);
+  }
+  for (const edit of approved) {
+    console.log(
+      `Approved edit (${APPROVALS}): ${edit.file} ${edit.old} -> ${edit.new}: ${edit.why}`,
+    );
   }
   if (guardFiles.length > 0) {
     console.log(
@@ -1110,12 +1184,16 @@ function main(argv) {
 }
 
 module.exports = {
+  APPROVALS,
+  approvedEdits,
   compareTrees,
   findSchemaChanges,
   guardFileChanges,
   isSchemaInput,
   lex,
+  parseApprovals,
   parseRawDiff,
+  readApprovals,
   schemaClosure,
   traceSchema,
   CHECK_FILES,

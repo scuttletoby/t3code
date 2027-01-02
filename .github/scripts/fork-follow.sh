@@ -484,7 +484,7 @@ fi
 schema_refusal="Fork changes must not change the database schema"
 schema_check() { # schema_check BASE WHAT: fails with the check's output, a refusal or a crash
   local status=0
-  node "$tools/fork-schema-check.cjs" "$1" HEAD > "$logs/schema-check.log" 2>&1 || status=$?
+  node "$tools/fork-schema-check.cjs" --config-ref "$main_head" "$1" HEAD > "$logs/schema-check.log" 2>&1 || status=$?
   ((status != 0)) || return 0
   if ((status == 1)) && grep -qF "$schema_refusal" "$logs/schema-check.log"; then
     fail "$2 changes the database schema:" "$(quoted "$(cat "$logs/schema-check.log")")"
