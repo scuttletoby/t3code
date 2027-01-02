@@ -77,6 +77,7 @@ import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as AgentSourceControlEnvironment from "../sourceControl/AgentSourceControlEnvironment.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
+import * as ForkQueuedAlarm from "../fork/supervise/queuedAlarm.ts";
 import * as ForkThreadQueueGate from "../fork/threadQueueGate.ts";
 
 export const layerEventInfrastructure = Layer.mergeAll(
@@ -239,6 +240,7 @@ const layerRunFinalizationServiceProvided = RunFinalizationService.layer.pipe(
 const layerOrchestratorProvided = Orchestrator.layer.pipe(
   // Fork: the queue gate the handoff service owns (a due handoff runs first); memoized by reference.
   Layer.provide(ForkThreadQueueGate.layer),
+  Layer.provide(ForkQueuedAlarm.layer), // Fork: the supervisor looks at its queued alarms again (issue 3213)
   Layer.provide(
     Layer.mergeAll(
       BackgroundCompactionService.layer,

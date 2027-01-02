@@ -28,7 +28,7 @@ const SEND_AFTER_TICKS = 2;
 const STALE_AFTER_INTERVALS = 3;
 
 /** What the parent's own turn end delivers: held while the parent runs. */
-const HELD_WHILE_RUNNING = new Set<SupervisorEventKind>([
+export const HELD_WHILE_RUNNING: ReadonlySet<SupervisorEventKind> = new Set<SupervisorEventKind>([
   "report_undelivered",
   "ended_no_report",
   "target_gone",
@@ -53,6 +53,8 @@ export interface TickContext {
   readonly tickedAt: number;
   /** Threads whose newest run is running. */
   readonly running: ReadonlySet<string>;
+  /** Parents whose finished results are in line for an agent slot: on their way, not lost. */
+  readonly resultWaits?: ReadonlySet<string>;
   /** Threads that could not be read on this tick: they may be running. */
   readonly unreadThreads: ReadonlySet<string>;
   /** The waiter of each `wait:` and `watch:` subject. */
@@ -100,9 +102,11 @@ export function makeDryLedger() {
             ? undefined
             : context.running.has(event.notify)
               ? `${event.notify} is running; its turn's end reads its results`
-              : context.unreadThreads.has(event.notify)
-                ? `${event.notify} could not be read on this tick; it may be running`
-                : undefined;
+              : context.resultWaits?.has(event.notify) === true
+                ? `${event.notify} gets its results once an agent slot is free`
+                : context.unreadThreads.has(event.notify)
+                  ? `${event.notify} could not be read on this tick; it may be running`
+                  : undefined;
       return {
         kind: event.kind,
         subject: event.subject,

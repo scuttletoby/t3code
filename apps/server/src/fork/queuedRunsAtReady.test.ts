@@ -56,6 +56,7 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import { HANDOFF_MESSAGE_PREFIX, handoffWriteIds } from "./handoff/handoffFacts.ts";
 import * as QueuedRunsAtReady from "./queuedRunsAtReady.ts";
+import * as QueuedAlarm from "./supervise/queuedAlarm.ts";
 import * as ThreadQueueGate from "./threadQueueGate.ts";
 
 const INSTANCE = ProviderInstanceId.make("codex");
@@ -94,6 +95,7 @@ const makeLayerRuntime = (settings?: Parameters<typeof ServerSettings.layerTest>
     RuntimeLayer.layer,
     // The orchestrator's own gate (one layer by reference): unowned, it holds nothing.
     ThreadQueueGate.layer,
+    QueuedAlarm.layer,
     RuntimeLayer.layerEventSink,
     ProjectionStore.layer,
     ThreadCommandExecutor.layer,
@@ -651,5 +653,52 @@ describe("a held queue (threadQueueGate.ts)", () => {
         expect(run("wake").status).toBe("queued");
         expect(decided).toEqual([run("turn").id]);
       }).pipe(Effect.scoped, Effect.provide(layerRuntime)),
+  );
+
+  it.effect("a queued alarm is looked at again at its start: over, it starts no turn", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const asked: Array<string> = [];
+      yield* (yield* QueuedAlarm.QueuedAlarm).setJudge((_, messageId) =>
+        messageId === "alarm-broken"
+          ? Effect.die("cannot be read")
+          : Effect.sync(() => (asked.push(messageId), messageId === "alarm-over")),
+      );
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`${threadId}:create`),
+        threadId,
+        projectId: ProjectId.make(`${threadId}:project`),
+        title: "Queued alarm",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      yield* send("turn", "start_immediately");
+      for (const name of ["alarm-over", "alarm-stands", "alarm-broken"]) {
+        yield* send(name, "queue_after_active");
+      }
+      // Nothing is asked while it waits, only when its turn would start.
+      expect(asked).toEqual([]);
+      const next = (name: string) =>
+        Effect.gen(function* () {
+          yield* ends(name);
+          yield* send(`after-${name}`, "queue_after_active");
+          return yield* runsByMessage;
+        });
+      let run = yield* next("turn");
+      expect(asked).toEqual(["alarm-over", "alarm-stands"]);
+      expect([run("alarm-over").status, run("alarm-stands").status]).toEqual([
+        "cancelled",
+        "starting",
+      ]);
+      // One that cannot be judged is told.
+      run = yield* next("alarm-stands");
+      expect(run("alarm-broken").status).toBe("starting");
+    }).pipe(Effect.scoped, Effect.provide(layerRuntime)),
   );
 });

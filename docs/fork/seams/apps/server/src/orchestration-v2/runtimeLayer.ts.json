@@ -1,5 +1,5 @@
 {
-  "why": "Fork layers wired into upstream's orchestration runtime, from before every upstream file was counted (pending, ceiling 28) plus #2267's queue gate: the waits worker (#91, off by default) and its agent-slot continuations (#110), the playtest layer (#261), the agent slot gate, and the handoff service's thread queue gate (fork/threadQueueGate.ts, #2267: a due handoff runs first and alone), each provided where upstream builds its layers. Moved out of `pending` so its lines are listed, not counted.",
+  "why": "Fork layers wired into upstream's orchestration runtime, from before every upstream file was counted (pending, ceiling 28) plus #2267's queue gate: the waits worker (#91, off by default) and its agent-slot continuations (#110), the playtest layer (#261), the agent slot gate, and the handoff service's thread queue gate (fork/threadQueueGate.ts, #2267: a due handoff runs first and alone), each provided where upstream builds its layers. Moved out of `pending` so its lines are listed, not counted. #3213: the queued alarm check beside the queue gate (fork/supervise/queuedAlarm.ts).",
   "added": [
     "import * as WaitWorker from \"../waits/WaitWorker.ts\";",
     "import * as PlaytestLayer from \"../playtest/PlaytestLayer.ts\";",
@@ -31,6 +31,8 @@
     "WaitWorker.layer.pipe(",
     "// Fork (playtest): reads its file at the first call or sweep (empty unless a session was started).",
     "// Its end notices are thread items written through the event sink (they start no agent turn).",
-    "PlaytestLayer.layer.pipe("
+    "PlaytestLayer.layer.pipe(",
+    "import * as ForkQueuedAlarm from \"../fork/supervise/queuedAlarm.ts\";",
+    "Layer.provide(ForkQueuedAlarm.layer), // Fork: the supervisor looks at its queued alarms again (issue 3213)"
   ]
 }
