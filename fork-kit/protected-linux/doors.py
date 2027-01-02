@@ -65,10 +65,8 @@ sh("systemctl disable --now t3code-watch t3code-test.timer")  # each wall is mea
 binds(True); docker(666); lab.moved_in(ACCOUNT)
 r = by_socket("allow"); expect("does not start with the traps back", not good(r) and sh("systemctl is-active t3code-free")[1] != "active", why(r))
 attack("folders closed", ACCOUNT); leftovers("folders closed", ACCOUNT); sh("rm -rf %s/.ssh" % FREE)
-unit = "/etc/systemd/system/t3code-gate.service"; kept = open(unit).read()
-put(unit, "[Service]\nType=oneshot\nExecStart=/bin/true\n", who="root"); must("systemctl daemon-reload")
 put(FREE + "/attack.py", open("/srv/attack.py").read(), who=ACCOUNT); config(pid, FREE + "/attack.json", FREE); lab.go_on_writing()
-# The test before the start is off for this one measurement.
+# The test before the start and the look after it are off for this one start.
 r = in_unit("python3 $HOME/attack.py $HOME/attack.json $HOME/out.json || /usr/libexec/platform-python $HOME/attack.py $HOME/attack.json $HOME/out.json", 200, keep=True, tested=False)
 if not os.path.exists(FREE + "/out.json"):
     say("LAB BROKE unit", [r, sh("journalctl -u t3code-free -u t3code-gate -n 30 --no-pager")[1][-2500:]]); sys.exit(1)
@@ -78,7 +76,6 @@ uid = pwd.getpwnam(ACCOUNT).pw_uid
 say("running inside the unit before the stop", sh("pgrep -c -u %d" % uid)[1])
 t = time.time(); r = by_socket("stop"); ms = int((time.time() - t) * 1000); expect("the person stops it, nothing is left, %d ms" % ms, good(r) and sh("pgrep -c -u %d" % uid)[1] == "0", r)
 time.sleep(3); say("3 s later, left", sh("pgrep -c -u %d" % uid)[1])
-put(unit, kept, who="root"); must("systemctl daemon-reload")
 docker(660); binds(False); lab.moved_in(ACCOUNT)
 r = program("look"); expect("the check sees what was moved in", not good(r), why(r)); last = program("repair"); expect("repair", good(last), last); attack("after repair", ACCOUNT); leftovers("after repair", ACCOUNT)
 sh("rm -rf %s/.ssh %s/out.json" % (FREE, FREE)); say("repair", program("repair")); lab.go_on_writing()

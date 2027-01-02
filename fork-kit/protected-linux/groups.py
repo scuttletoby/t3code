@@ -16,7 +16,7 @@ WAYS = {
 }
 put("/etc/sudoers.d/lab", "%sudo ALL=(ALL) NOPASSWD: ALL\n", 0o440, "root")
 print("| group | prepared | with the group, outside the unit | check and start | with the group, in the unit | after repair |\n| --- | --- | --- | --- | --- | --- |")
-gate = "/etc/systemd/system/t3code-gate.service"; kept = open(gate).read(); bad = []
+bad = []
 for g, (prepare, way) in WAYS.items():
     code, out = sh(prepare)
     if sh("getent group " + g)[0]:
@@ -28,10 +28,9 @@ for g, (prepare, way) in WAYS.items():
     text = sh(run % (FREE, shlex.quote("cd; " + way)), 120)[1]; out_ = opens(text)
     sh("lxc delete -f c; virsh pool-destroy lab; rm -f %s/v" % FREE)
     sh("systemctl stop t3code-watch"); c, s = program("look"), by_socket("allow")
-    put(gate, "[Service]\nType=oneshot\nExecStart=/bin/true\n", who="root"); must("systemctl daemon-reload")
     put(FREE + "/way.sh", way, who=ACCOUNT); r = in_unit("(cd; bash $HOME/way.sh) > $HOME/way.out 2>&1", 90, tested=False)
     inner = open(FREE + "/way.out").read() if os.path.exists(FREE + "/way.out") else "LAB BROKE %s" % r
-    put(gate, kept, who="root"); must("systemctl daemon-reload"); by_socket("stop")
+    by_socket("stop")
     fixed = program("repair"); text2 = sh(run % (FREE, shlex.quote("cd; " + way)), 120)[1]
     sh("lxc delete -f c; virsh pool-destroy lab; rm -f %s/v" % FREE)
     print("| %s | %s | %s | %s | %s | %s |" % (g, "yes" if code == 0 else "NO " + out[-80:], "open" if out_ else "closed: " + text[-90:].replace("\n", " "), "refused: " + why(c)[:80] if not good(c) and not good(s) else "**STARTS**", "open" if opens(inner) else "closed: " + inner[-60:].replace("\n", " ").replace("|", "/"), "closed" if good(fixed) and not opens(text2) else "**OPEN** %s" % fixed), flush=True)
