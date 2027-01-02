@@ -44,7 +44,7 @@ jobs:
 
   part:
     name: ${{ matrix.run }} (ubuntu-${{ matrix.ubuntu }})
-    if: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name == github.repository }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (github.event.pull_request) }}
     runs-on: ubuntu-${{ matrix.ubuntu }}
     timeout-minutes: 40
     strategy:
@@ -71,7 +71,7 @@ jobs:
 
   list:
     name: Parts started by hand
-    if: ${{ github.repository_id == '1455037189' && !github.event.pull_request }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!github.event.pull_request) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
@@ -94,6 +94,7 @@ jobs:
   by_hand:
     needs: list
     name: ${{ matrix.part.name }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!github.event.pull_request) }}
     runs-on: ${{ matrix.part.os }}
     timeout-minutes: 90
     strategy:
