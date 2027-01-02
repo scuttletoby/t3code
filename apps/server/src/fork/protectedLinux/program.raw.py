@@ -1315,7 +1315,7 @@ def undo(wanted):
     under = [m["at"] for m in mounts() if inside(m["at"], HOME) or inside(m["at"], ROOT)]
     if under:
         raise Impossible("Something is mounted in %s. Unmount it first: undo deletes that folder." % under[0])
-    put_rights_back(record); step("undo-rights")
+    put_rights_back(record, person_or_none(record)); step("undo-rights")
     sh("systemctl", "disable", "--now", SOCKET)
     if have("nft"):
         sh("nft", "delete", "table", *WALL.split())
@@ -1350,8 +1350,14 @@ def empty(top):
     shutil.rmtree(top)
 
 
-def put_rights_back(record):
+def person_or_none(record):
+    with contextlib.suppress(Impossible):
+        return person_of(record)
+
+
+def put_rights_back(record, person):
     before = Before().all
+
     def back(fd, old):
         os.chmod(it(fd), old["mode"])
         for name, value in old["acl"].items():
@@ -1362,6 +1368,10 @@ def put_rights_back(record):
     for f in folders_of(record):
         with contextlib.suppress(OSError), Chain(f["path"]) as c:
             for folder, name, rel, s in walk(c.fd):  # also a file that has another name by now
+                if person and s.st_uid in free_numbers(record):  # the next account of this computer could get that number
+                    with held(folder, name, s) as fd:
+                        if fd is not None:
+                            own(fd, person)
                 if str(s.st_ino) in numbers and not stat.S_ISLNK(s.st_mode):
                     with held(folder, name, s) as fd:
                         old = before.get("%d-%s" % (s.st_ino, born(fd))) if fd is not None else None
