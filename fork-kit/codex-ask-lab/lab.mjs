@@ -42,7 +42,7 @@ const model = http.createServer((req, res) => {
     const [, namespace, tool] = /CALL (\S+) (\S+)/.exec(textOf(input[last]?.content)) ?? [];
     const item = !namespace || done
       ? { type: "message", role: "assistant", id: id("msg"), content: [{ type: "output_text", text: "done" }] }
-      : { type: "function_call", id: id("fc"), call_id: id("call"), name: tool, namespace, arguments: "{}" };
+      : { type: "function_call", id: id("fc"), call_id: id("call"), ...(old ? { name: `${namespace}__${tool}` } : { name: tool, namespace }), arguments: "{}" };
     const response = { id: id("resp"), object: "response", status: "completed", model: body.model, output: [item], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } };
     res.writeHead(200, { "content-type": "text/event-stream" });
     for (const [type, data] of [["response.created", { response: { ...response, status: "in_progress", output: [] } }], ["response.output_item.added", { output_index: 0, item }], ["response.output_item.done", { output_index: 0, item }], ["response.completed", { response }]])
@@ -127,10 +127,21 @@ const names = (live) => live.map((s) => `${s.name}:${s.runtimeStatus}${s.pluginI
 const cases = {
   async "config server, as today"(say) {
     const a = await start(say.key, { home: "[mcp_servers.lab]\nSERVER(lab)" });
-    say("without", await a.turn(await a.load(), "lab"));
+    const first = await a.load();
+    say("live", await a.live(first).then(names, (e) => e.message));
+    say("without", await a.turn(first, "lab"));
     const keys = codexAsks(await a.config(), none);
     say("keys", JSON.stringify(keys));
     say("with", await a.turn(await a.load(keys), "lab"));
+    return a;
+  },
+  async "slow server is listed with its tools"(say) {
+    const a = await start(say.key, { home: "[mcp_servers.slow]\nSERVER(slow)" });
+    const thread = await a.load(codexAsks(await a.config(), none));
+    const at = Date.now();
+    const live = await a.live(thread);
+    say("live", names(live), "tools:", live.flatMap((s) => Object.keys(s.tools ?? {})).join(","), Date.now() - at > 2000 ? "waited" : "did not wait");
+    say("with", await a.turn(thread, "slow"));
     return a;
   },
   async "server T3 adds"(say) {
@@ -170,6 +181,8 @@ const cases = {
     say("loaded again with", await a.turn(thread, "lab"));
     await a.reload(thread);
     say("loaded again without", await a.turn(thread, "lab"));
+    const fork = (await a.call("thread/fork", { threadId: thread, cwd: a.project, config: {}, excludeTurns: true })).thread.id;
+    say("fork loaded again before its first turn", await a.reload(fork, keys).then((t) => a.turn(t, "lab"), (e) => e.message));
     return a;
   },
   async "plugin server"(say) {
@@ -186,7 +199,7 @@ const cases = {
     const live = await a.live(thread);
     say("live", names(live), `${Date.now() - at} ms`, "plugins in config:", q(Object.keys((await a.config()).plugins ?? {})));
     say("names of the config only", await a.turn(thread, "plug"));
-    const keys = codexAsks(await a.config(), none, codexForeignServers(live, none));
+    const keys = codexAsks(await a.config(), none, codexForeignServers(await a.config(), live, none));
     say("keys", q(keys.plugins), "covered:", codexAsksCover(keys, keys));
     const second = await a.load(keys);
     say("with", await a.turn(second, "plug"));

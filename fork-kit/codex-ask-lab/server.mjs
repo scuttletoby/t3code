@@ -2,6 +2,7 @@
 import * as fs from "node:fs";
 import * as readline from "node:readline";
 const [, , name, log] = process.argv;
+if (name === "slow") await new Promise((yes) => setTimeout(yes, 4000));
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const m = JSON.parse(line);
   if (m.id === undefined) return;
