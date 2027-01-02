@@ -361,7 +361,8 @@ minutes old, a kind the kit gives none for, or no kit: the server's own learned 
 cost raises after an OOM kill apply to either. The same background read takes over the kit's one growth
 amount for all agents while its `heavy.capacity.mode` is `real` (#2850, `agentGrowth`): the gate's own
 rule then holds that amount in place of room for each agent, so it does not refuse what the kit would
-allow. An older kit, another mode, no amount measured yet, or an answer more than 5 minutes old: the
+allow. With it comes what the kit measured while agents started (`byStarting`, #2523): new agents then share the
+amount too, up to the number the kit measured. An older kit, another mode, no amount measured yet, or an answer more than 5 minutes old: the
 gate's rule as before. The gate still counts only its own agents: heavy's
 jobs, other agents and reservations stay counted in the kit alone. The kit counts pending starts in
 the cost of one piece of `--kind`, so a count ceiling for that kind in the kit's rule sees one piece

@@ -2740,7 +2740,8 @@ describe("SlotGate enforce mode", () => {
         of: (read: number) => Record<string, number> | null;
         tier: (read: number) => string;
         growth: () => KitFacts.KitReading["agentGrowth"];
-      } = { of: () => ({}), tier: () => "full", growth: () => undefined };
+        starts: KitFacts.KitReading["startGrowth"];
+      } = { of: () => ({}), tier: () => "full", growth: () => undefined, starts: undefined };
       const layer = Layer.succeed(
         KitFacts.KitFacts,
         KitFacts.KitFacts.of({
@@ -2761,6 +2762,7 @@ describe("SlotGate enforce mode", () => {
                     costs: read,
                     tier,
                     ...(agentGrowth === undefined ? {} : { agentGrowth }),
+                    ...(costs.starts === undefined ? {} : { startGrowth: costs.starts }),
                   });
             }),
         }),
@@ -3516,16 +3518,18 @@ describe("SlotGate enforce mode", () => {
 
     it.effect("an agent's age is its scope's, so a restarted server knows it at once", () =>
       Effect.gen(function* () {
-        const owed = (madeAtMs: number) =>
+        const owed = (ageMs: number, starts?: KitFacts.KitReading["startGrowth"]) =>
           Effect.gen(function* () {
             const world = enforceWorld(12_000);
             const units = [1, 2].map((n) => `t3code-claude-writer-0000000${n}.scope`);
             world.threads = units.map((unit, index) => ({ id: `t${index}`, unit }));
             for (const unit of units) scopeFiles(world, unit, 150);
+            const madeAtMs = (yield* Clock.currentTimeMillis) - ageMs;
             world.madeAtMs = Object.fromEntries(units.map((unit) => [unit, madeAtMs]));
             const kit = kitSaying({ type: "free" });
             kit.costs.of = () => ({ [WRITER_KIND]: 1664 });
             kit.costs.growth = () => [{ agents: 2, mb: 500 }];
+            kit.costs.starts = starts;
             return yield* run(
               world,
               {},
@@ -3542,7 +3546,10 @@ describe("SlotGate enforce mode", () => {
             );
           });
         assert.deepStrictEqual(yield* owed(0), [2 * (1664 - 150), 500]);
-        assert.deepStrictEqual(yield* owed(-AGENT_SETTLE_MS), [500, 500]);
+        assert.deepStrictEqual(yield* owed(AGENT_SETTLE_MS), [500, 500]);
+        // The kit measured all agents while that many started; measured for one, the other owes in full.
+        assert.deepStrictEqual(yield* owed(0, [{ agents: 2, mb: 900 }]), [900, 500]);
+        assert.deepStrictEqual(yield* owed(0, [{ agents: 1, mb: 900 }]), [900 + 1514, 500]);
       }),
     );
 
