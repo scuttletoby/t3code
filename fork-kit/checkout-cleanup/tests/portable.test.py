@@ -99,7 +99,7 @@ class Portable(unittest.TestCase):
             os.utime(os.path.join(path, 'a.txt'), (time.time() - 8 * 86400,) * 2)
         code, text = self.run_tool()
         self.assertEqual((code, os.listdir(self.root)), (0, ['edited']), text)
-        self.assertIn('lacks the committed one (a.txt)', text)
+        self.assertRegex(text, r'kept .*edited: .*a\.txt')      # a newer git tells the change without the content
 
     def test_files_and_checkouts_that_others_add_during_the_scan_stop_no_checkout(self):
         path, follow, scans = self.ended(os.path.join(self.root, 'one')), tool.Dependencies.follow, []

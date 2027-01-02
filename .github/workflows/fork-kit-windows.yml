@@ -76,9 +76,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        # Not the fork's own action: it needs GNU timeout, which macOS lacks.
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
           sparse-checkout: |
             fork-kit/checkout-cleanup
             fork-kit/common
