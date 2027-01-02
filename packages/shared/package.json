@@ -278,10 +278,7 @@
       "types": "./src/capacityFormat.ts",
       "import": "./src/capacityFormat.ts"
     },
-    "./capacityVectors": {
-      "types": "./src/capacityVectors.ts",
-      "import": "./src/capacityVectors.ts"
-    },
+    "./capacityVectors": "./src/capacityVectors.ts",
     "./slotObserve": {
       "types": "./src/slotObserve.ts",
       "import": "./src/slotObserve.ts"
