@@ -8,6 +8,7 @@ import {
   TYPE_TO_FOCUS_EDITABLE_SELECTOR,
   TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR,
 } from "./composerFocusRedirect";
+import { createDiagonalWheelWindow } from "../fork/diagonalWheel/diagonalWheelWindow";
 import { resolveTimelineIsAtEnd } from "./MessagesTimeline.logic";
 import {
   createUpwardScrollDetector,
@@ -115,13 +116,16 @@ export function attachTimelineViewport(
     middleScrollPending = false;
   };
   let lastDiagonalWheel = -Infinity;
+  const diagonalWheel = createDiagonalWheelWindow(view); // Fork: outlasts a busy page
   const handleWheel = (event: WheelEvent) => {
     cancelMiddleScroll();
     lastDiagonalWheel = -Infinity;
+    diagonalWheel.close();
     if (event.ctrlKey || event.shiftKey) return;
     // A sideways swipe can scroll a table or move the timeline up. Wait for the native scroll.
     if (event.deltaY < 0 && isHorizontalWheel(event.deltaY, event)) {
       lastDiagonalWheel = event.timeStamp;
+      diagonalWheel.open();
       return;
     }
     if (!isTimelineScrollTarget(event.target, scrollNode, event.deltaY, event)) return;
@@ -208,6 +212,7 @@ export function attachTimelineViewport(
       }) &&
       (middleScrollPending ||
         event.timeStamp - lastDiagonalWheel < WHEEL_SCROLL_WINDOW_MS ||
+        diagonalWheel.isOpen() ||
         selectingText() ||
         frameHasInput()) &&
       // LegendList updates its scroll state on the next animation frame.
@@ -273,6 +278,7 @@ export function attachTimelineViewport(
     },
     dispose: () => {
       view.removeEventListener("message", handleFrameResize, true);
+      diagonalWheel.close();
       listeners.clear();
       followReleasedListeners.clear();
       scrollNode.removeEventListener("scroll", handleScroll);
