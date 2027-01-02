@@ -480,9 +480,11 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
     barrier: bootBarrier,
     drain: bootDrain,
   });
-  // Hold, release and the barrier change the state, the latch and the marker together.
+  // Hold, release, the barrier and the drain change the state, the latch and their file together:
+  // a caller that goes away stops one only while it still waits for its turn.
   const transitions = yield* Semaphore.make(1);
-  const serially = transitions.withPermits(1);
+  const serially = <A, E, R>(change: Effect.Effect<A, E, R>) =>
+    transitions.withPermits(1)(Effect.uninterruptible(change));
   const registered = yield* Ref.make(new Set<WorkAdmissionConsumer>());
   // The fresh marker as this process last read or wrote it.
   const freshMarker = yield* Ref.make<UpdateHold | undefined>(undefined);
@@ -514,17 +516,28 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
   const runHeldWorkStarter = Ref.get(heldWorkStarter).pipe(
     Effect.flatMap((start) => start ?? Effect.void),
   );
+  /** `serially`, then the held starts when `change` says so. They are part of the change: once it is
+   * made nothing asks for them again, so a caller that goes away cannot stop them either. */
+  const seriallyThenStart = <A extends { readonly startNow: boolean }, E>(
+    change: Effect.Effect<A, E>,
+  ) =>
+    Effect.uninterruptibleMask((restore) =>
+      restore(transitions.take(1)).pipe(
+        Effect.andThen(Effect.ensuring(change, transitions.release(1))),
+        Effect.tap(({ startNow }) => (startNow ? runHeldWorkStarter : Effect.void)),
+      ),
+    );
   /** Drops the barrier (only `only` when given). A marker whose held runs have not all started
    * keeps them without the barrier, so a crash before they start leaves a plain update hold. */
   const liftWhere = Effect.fn("workAdmission.liftBarrier")(function* (
     only?: (barrier: UpdateBarrier) => boolean,
   ) {
-    const lifted = yield* serially(
+    const lifted = yield* seriallyThenStart(
       Effect.gen(function* () {
         const current = yield* Ref.get(state);
         const barrier = current.barrier;
         if (barrier === undefined || (only !== undefined && !only(barrier))) {
-          return { lifted: false } as const;
+          return { lifted: false, startNow: false } as const;
         }
         const fresh = yield* Ref.get(freshMarker);
         const started = new Set(fresh?.started ?? []);
@@ -552,12 +565,11 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
         return { lifted: true, barrier, heldRuns, startNow } as const;
       }),
     );
-    if (!lifted.lifted) return lifted;
-    if (lifted.startNow) yield* runHeldWorkStarter;
+    if (!lifted.lifted) return { lifted: false } as const;
     return { lifted: true, barrier: lifted.barrier, heldRuns: lifted.heldRuns } as const;
   });
   /** Startup's ask to start held work: now, or by whatever lifts the barrier or ends the drain. */
-  const startOrDefer = serially(
+  const startOrDefer = seriallyThenStart(
     Effect.gen(function* () {
       const current = yield* Ref.get(state);
       const waits = current.barrier !== undefined || current.drain !== undefined;
@@ -569,9 +581,9 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
             : "Held work waits for the machine to be undrained.",
         );
       }
-      return !waits;
+      return { startNow: !waits };
     }),
-  ).pipe(Effect.flatMap((startNow) => (startNow ? runHeldWorkStarter : Effect.void)));
+  );
   const expireBarrier = Effect.fn("workAdmission.expireBarrier")(
     function* (barrier: UpdateBarrier) {
       const leftMs = barrierLeftMs(barrier, DateTime.toEpochMillis(yield* DateTime.now));
@@ -719,6 +731,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
               }),
           }),
           Effect.andThen(startOrDefer),
+          Effect.asVoid,
         ),
     setPreparationResumer: (resume) => Ref.set(resumer, resume),
     resumePreparation: (preparation) =>
@@ -837,7 +850,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
     endDrain: Effect.fn("workAdmission.endDrain")(function* (input?: {
       readonly onlyTrigger?: MachineDrain["trigger"] | undefined;
     }) {
-      const ended = yield* serially(
+      const ended = yield* seriallyThenStart(
         Effect.gen(function* () {
           const current = yield* Ref.get(state);
           const drain = current.drain;
@@ -856,7 +869,6 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
           return { ended: true, drain, startNow } as const;
         }),
       );
-      if (ended.startNow) yield* runHeldWorkStarter;
       return ended.ended
         ? { ended: true, drain: ended.drain }
         : { ended: false, drain: ended.drain };

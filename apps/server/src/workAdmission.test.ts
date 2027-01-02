@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -605,6 +606,55 @@ describe("WorkAdmission", () => {
     );
   });
 
+  it.effect.each(["lift", "undrain"] as const)(
+    "a caller that goes away during the %s's held starts loses none of them",
+    (end) =>
+      Effect.gen(function* () {
+        const marker = yield* memoryUpdateHoldStore;
+        const drainStore = yield* memoryDrainStore;
+        const now = DateTime.formatIso(yield* DateTime.now);
+        const barrier = { by: "golive", targetVersion: "2", raisedAt: now };
+        yield* marker.set({
+          heldAt: now,
+          targetVersion: "2",
+          ...(end === "lift" ? { barrier } : {}),
+        });
+        if (end === "undrain") {
+          yield* drainStore.set({ by: "owner", trigger: "owner", since: now });
+        }
+        const gate = yield* makeWorkAdmissionGate({ marker, drainStore });
+        const started = yield* Ref.make<ReadonlyArray<string>>([]);
+        const starting = yield* Deferred.make<void>();
+        const write = yield* Deferred.make<void>();
+        // As startup recovery's starter: each run is saved as started before its start is written.
+        yield* gate.setHeldWorkStarter(
+          Effect.gen(function* () {
+            for (const run of ["a", "b"]) {
+              yield* gate.recordHeldRunsStarted([run]);
+              yield* Deferred.succeed(starting, undefined);
+              yield* Deferred.await(write);
+              yield* Ref.update(started, (runs) => [...runs, run]);
+            }
+            yield* gate.finishHeldWork;
+          }).pipe(Effect.orDie),
+        );
+        yield* gate.heldForUpdate;
+        yield* gate.recordHeldRuns(["a", "b"]);
+        yield* gate.startHeldWork;
+        const caller = yield* Effect.forkChild(
+          end === "lift" ? Effect.asVoid(gate.liftBarrier) : Effect.asVoid(gate.endDrain()),
+        );
+        yield* Deferred.await(starting);
+        const leaving = yield* Effect.forkChild(Fiber.interrupt(caller));
+        yield* settle;
+        yield* Deferred.succeed(write, undefined);
+        yield* Fiber.join(leaving);
+        expect(yield* Ref.get(started)).toEqual(["a", "b"]);
+        expect(yield* gate.heldWorkSettled).toBe(true);
+        expect(yield* marker.current).toBeUndefined();
+      }),
+  );
+
   // Fork (issue 884 S3): draining this machine before it goes away.
   describe("machine drain", () => {
     const owner = { by: "owner", trigger: "owner" } as const;
@@ -686,6 +736,46 @@ describe("WorkAdmission", () => {
           yield* gate.liftBarrier;
           expect(yield* gate.admit(Effect.succeed(1))).toBe(1);
         }),
+    );
+
+    it.effect("a caller that goes away leaves the drain file and the gate the same", () =>
+      Effect.gen(function* () {
+        const memory = yield* memoryDrainStore;
+        const reached = yield* Ref.make(yield* Deferred.make<void>());
+        const finish = yield* Ref.make(yield* Deferred.make<void>());
+        // The file has changed; the call that changed it has not returned yet.
+        const slowly = Effect.gen(function* () {
+          yield* Deferred.succeed(yield* Ref.get(reached), undefined);
+          yield* Deferred.await(yield* Ref.get(finish));
+        });
+        const gate = yield* makeWorkAdmissionGate({
+          drainStore: {
+            read: memory.read,
+            write: (drain) => memory.write(drain).pipe(Effect.andThen(slowly)),
+            clear: memory.clear.pipe(Effect.andThen(slowly)),
+          },
+        });
+        for (const call of [
+          Effect.asVoid(gate.startDrain(owner)),
+          Effect.asVoid(gate.endDrain()),
+        ]) {
+          yield* Ref.set(reached, yield* Deferred.make<void>());
+          yield* Ref.set(finish, yield* Deferred.make<void>());
+          const caller = yield* Effect.forkChild(call);
+          yield* Deferred.await(yield* Ref.get(reached));
+          // One that still waits for its turn may leave at once.
+          const waiting = yield* Effect.forkChild(gate.startDrain(sleep));
+          yield* settle;
+          yield* Fiber.interrupt(waiting);
+          const leaving = yield* Effect.forkChild(Fiber.interrupt(caller));
+          yield* settle;
+          yield* Deferred.succeed(yield* Ref.get(finish), undefined);
+          yield* Fiber.join(leaving);
+          expect(yield* gate.drain).toEqual(yield* memory.current);
+          expect(yield* gate.isHeld).toBe((yield* memory.current) !== undefined);
+        }
+        expect(yield* gate.admit(Effect.succeed(1))).toBe(1);
+      }),
     );
 
     it.effect("a wake ends only a sleep's drain; an owner's drain takes over and stays", () =>
