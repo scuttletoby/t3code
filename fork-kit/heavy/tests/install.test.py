@@ -1070,6 +1070,9 @@ class UserInstall(FakeHost):
         argv = [cmd + '-user'] + (['--source', KIT, '--sha', sha] if cmd == 'install' else [])
         return self.run_main(*argv, stop_after=stop_after)
 
+    def versions(self):
+        return sorted(os.listdir(os.path.join(self.base, 'versions')))
+
     def in_use(self):
         return os.readlink(os.path.join(self.base, 'current'))
 
@@ -1091,17 +1094,41 @@ class UserInstall(FakeHost):
         self.assertEqual(self.in_use(), os.path.join(self.base, 'versions', SHA1))   # stopped half-way: unchanged
         self.assertEqual(self.user(sha=SHA2)[0], 0)
         self.assertEqual(self.in_use(), os.path.join(self.base, 'versions', SHA2))
+        self.assertEqual(self.user(sha=SHA2)[0], 0)                     # again: the one before it still is the way back
+        self.assertEqual(self.versions(), [SHA1, SHA2])
+        os.symlink(os.path.join(self.base, 'versions', SHA1), os.path.join(self.base, 'current.bak'))
+        for sha in ('c' * 40, 'd' * 40):                                # old ones go, not one that a link keeps
+            self.assertEqual(self.user(sha=sha)[0], 0)
+        self.assertEqual(self.versions(), [SHA1, 'c' * 40, 'd' * 40])
         with open(os.path.join(self.in_use(), 'bin', 'heavy'), 'a') as f:   # a changed copy: the check says so
             f.write('#\n')
         self.assertEqual(self.user('self-check')[0], 1)
         self.assertEqual(self.user('uninstall')[0], 0)
         self.assertEqual((os.path.exists(self.base), os.listdir(self.bin)), (False, []))
 
-    def test_only_on_macos(self):
-        self.m.PLATFORM = 'linux'
-        code, _, err = self.user()
+    def test_a_copy_that_does_not_start_by_its_own_python_line_is_refused(self):
+        self.assertEqual(self.user()[0], 0)
+        source = os.path.join(self.root, 'release', 'fork-kit', 'heavy')
+        for path, at in ((KIT, source), (os.path.join(os.path.dirname(KIT), 'common'), os.path.dirname(source) + '/common'),
+                         (CAPACITY, self.root + '/release/packages/shared/src/capacity')):
+            shutil.copytree(path, at, ignore=shutil.ignore_patterns('tests', '__pycache__'))
+        tool = os.path.join(source, 'bin', 'heavy')
+        with open(tool) as f:
+            text = f.read()
+        with open(tool, 'w') as f:
+            f.write(text.replace('#!/usr/bin/python3 -IB', '#!/no/such/python3 -IB', 1))
+        code, _, err = self.run_main('install-user', '--source', source, '--sha', SHA2)
         self.assertEqual(code, 1)
-        self.assertIn('install as root', err)
+        self.assertIn('bin/heavy does not start', err)
+        self.assertEqual(self.in_use(), os.path.join(self.base, 'versions', SHA1))
+
+    def test_only_on_macos(self):
+        for platform, words in (('linux', 'install as root'), ('win32', 'heavy does not run on Windows. Nothing was')):
+            self.m.PLATFORM = platform
+            code, _, err = self.user()
+            self.assertEqual(code, 1)
+            self.assertIn(words, err)
+        self.assertFalse(os.path.exists(self.base))
 
 
 class OneFile(FakeHost):

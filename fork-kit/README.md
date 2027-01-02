@@ -19,8 +19,9 @@ head -n 1 fork-kit/*/README.md
 On hosts without full sudo, the root timer (`fork-align-kits.timer`) installs configured kit upgrades. Agents must
 not run `*-install` or `fork-align kits` with sudo. The owner does the first install, configures the
 [gardener timer](gardener/README.md#fork-align-every-repository-and-machine-on-the-latest-release) and enables it.
-User-only installers still run as their user; the same page's `userKits` lets that user's `fork-align.timer` run them
-for each new release.
+User-only installers still run as their user; the same page's `userKits` lets that user's `fork-align.timer` (on a
+Mac a launchd agent, `gardener-user-install`) run them for each new release. On Windows nothing does yet, and the
+installers there say so.
 
 - **Host kits** (folders with `sbin/` and either a `bootstrap.sh` of their own or an arm in
   [`common/bootstrap.sh`](common/bootstrap.sh)):

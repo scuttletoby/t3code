@@ -758,8 +758,18 @@ or the release changed.
   newer release. A first install has no previous copy.
   Without `--apply` it lists what it would do and writes nothing.
 - `fork-align check` reads and reports only; `fork-align report` prints the last report.
-- On Windows (a PC or a server) every command refuses, says so and changes nothing: kits there are updated by running
-  their installers again.
+- `fork-align settings` reads the settings, looks for `gh` and `git` and changes nothing.
+
+Which machines follow releases:
+
+| Machine                    | Kits follow releases                                                                                      |
+| -------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Linux, WSL (with systemd)  | yes: the two timers, `kits` (root) and `userKits`                                                         |
+| Mac                        | yes, `userKits` only: a launchd agent ([macOS](#macos-per-user-gardener-user-install))                    |
+| Windows PC, Windows Server | no: every command refuses, says so and changes nothing. Update a kit there by running its installer again |
+
+The installers that run on Windows (checkout-cleanup, the caretaker's reporter) end with a line that says their copy does
+not follow releases, and so does every user installer on a Mac without fork-align.
 
 **Holds.** A repository stays on an older pin only with a hold that ends: `forkCi.hold {"until": "YYYY-MM-DD",
 "why": "..."}` in its project index, or the machine file's `holds` (`"what"`: `OWNER/NAME` or `kit:FOLDER`). A
@@ -824,7 +834,7 @@ self-check). A kit installed by hand is reported behind until it has an entry; s
 installed with (the installers keep their settings, so `args` holds only what must be given every run).
 
 A `userKits` entry: `dir` (a kit with a `bin/<dir>-user-install`: `checkout-cleanup`, `nightly-audit`, `gh-cache`,
-`caretaker`, `log-archive`, `slot-filler`) and `args` (what its installer is given every time, a path absolute or `~/...`: the same
+`caretaker`, `log-archive`, `slot-filler`, on a Mac also `heavy` and `gardener`) and `args` (what its installer is given every time, a path absolute or `~/...`: the same
 options it was installed with by hand). A kit that is listed and not there is installed. Take a kit off the list before you
 uninstall it. A hold works as for the other kits (`"what": "kit:checkout-cleanup"`).
 
@@ -833,6 +843,9 @@ nightly-audit). Whatever the order in `userKits`, it is installed after the kits
 on that release (its install failed, it has a hold, or it is not in `userKits`), the kit keeps its installed copy and
 is reported as `waiting` with the reason (exit 2 once per release, `align.user-kit-waits`). The first tick after the
 reason is gone installs it. A release that changes nothing in the kit needs no such order.
+The same file can name `reads` (folders of the release its installer copies from besides its own and `common/`: heavy's
+capacity rule, so a release that changes only that rule is installed too) and `folder` (where below the home folder the
+copy in use is, when that is not `~/.local/share/fork-kit/<dir>`).
 
 Enable: as the user (with a `gh` login that can push branches and open pull requests in each repository)
 `systemctl --user daemon-reload && systemctl --user enable --now fork-align.timer`, and as root
@@ -884,6 +897,57 @@ entry out, ends it. A new check's settings live in its entry's `options`, which 
 name is the only thing an older kit sees. Remove: first each user runs `systemctl --user disable --now
 gardener.timer` (the uninstall says so before it removes the units), then `gardener-install uninstall` as root.
 State folders and report issues stay.
+
+## macOS, per user (`gardener-user-install`)
+
+A Mac has no systemd, so root's installer above is not for it. The user who runs T3 there installs fork-align alone (not
+the gardener's daily checks), without root. It keeps the kits in `userKits` on each release, itself included.
+
+1. Write the machine file, `/Library/Application Support/fork-kit/machine.json`. Root must own the file and its folder (the
+   only step with `sudo`: `sudo install -d -m 755 -o root -g wheel FOLDER`, then `sudo install -m 644 -o root -g wheel FILE
+   FOLDER/machine.json`). `gardener` must be in the list, or fork-align itself would stay behind. List each other kit that
+   is installed on that Mac, with the `args` it was installed with:
+
+   ```json
+   {
+     "version": 1,
+     "fork-align": {
+       "source": "FORK_OWNER/FORK",
+       "userKits": [
+         { "dir": "heavy" },
+         { "dir": "log-archive" },
+         {
+           "dir": "checkout-cleanup",
+           "args": ["--config", "~/.config/fork-kit/checkout-cleanup.json"]
+         },
+         { "dir": "gardener" }
+       ]
+     }
+   }
+   ```
+
+   `holds` work as on Linux: a kit with one (`"what": "kit:heavy"`, `until`, `why`) stays on its release until the date.
+
+2. Install from a release commit's tree, with Python 3.12 or newer (`/usr/bin/python3` is older and is refused):
+
+   ```
+   sha=RELEASE_SHA; d=$(mktemp -d) && curl -fsSL "https://codeload.github.com/FORK_OWNER/FORK/tar.gz/$sha" | tar -xz -C "$d" && python3 -I -B "$d"/*/fork-kit/gardener/bin/gardener-user-install; rm -rf "${d:?}"
+   ```
+
+It copies fork-align to `~/.local/share/fork-kit/gardener/versions/<hash>/`, has the new copy read the settings with the
+PATH the job gets, switches the link `current` and loads the launchd agent `fork-kit.fork-align`
+(`~/Library/LaunchAgents/`), which runs `fork-align tick` now, at each login and every 15 minutes. The agent runs only
+while the user is logged in. Anything it refuses leaves the Mac as it was: no machine file, settings that cannot work, an
+old Python, a `gh` or `git` it cannot find, launchd saying no.
+
+Look: `~/.local/state/fork-align/report.md` (each kit, its release, and why one was not installed) and
+`~/Library/Logs/fork-align.log` (errors). No gardener runs on a Mac, so nothing sends these on.
+
+State: run again, it changes nothing. Stopped at any step, one whole copy is in use and the next run or tick finishes the
+rest. An update never stops the job it runs in: when a release changes the job's own file, launchd reads it at the next
+login. A job somebody turned off (`launchctl bootout gui/$(id -u)/fork-kit.fork-align`) stays off. The copy before the one
+in use stays for a way back: give the kit a hold, then `ln -sfn` the link `current` to the other folder in `versions/`.
+Remove: `gardener-user-install --uninstall` (the kits stay, and follow nothing any more).
 
 ## Tests
 

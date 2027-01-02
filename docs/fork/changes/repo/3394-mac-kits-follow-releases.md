@@ -1,0 +1,5 @@
+- Change: gardener kit: fork-align runs on a Mac (`gardener-user-install`, a launchd agent every 15 minutes), so each kit in its `userKits` follows releases there as on Linux, holds included: heavy (new `heavy-user-install`), log-archive, checkout-cleanup and fork-align itself. Installers that run on Windows, or on a Mac without fork-align, say that their copy does not follow releases.
+- Why: only root's installer and systemd timers started fork-align, and heavy had no user installer, so a Mac ran a heavy several releases old and nothing said so (#3394).
+- Setting: fork-align `userKits` in the machine file
+- Default: off; installed once by hand per Mac
+- PR: [#3394](https://github.com/scuttletoby/t3code/issues/3394)

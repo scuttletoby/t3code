@@ -290,6 +290,8 @@ def report_install(name, ssh, globs, pins=(), pin_names=()):
                  f'there first; its log: {os.path.join(HOME, "Library", "Logs", "caretaker-report.log")} on macOS, '
                  '`journalctl --user -u caretaker-report` on Linux); then run this again')
     print(f'caretaker reporter {name} installed: {where}, every 3 minutes; its first scheduled run succeeded.')
+    if user_kit.follows(HOME):
+        print(user_kit.follows(HOME))
 
 
 def report_uninstall():

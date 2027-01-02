@@ -52,6 +52,8 @@ class Install(unittest.TestCase):
                         f.write('old')
                 out = self.install(platform)
                 self.assertIn(' event --config ', out)
+                # nothing brings it to the next release on Windows, or on a Mac without fork-align: it says so
+                self.assertEqual('does not follow new releases' in out, platform != 'linux')
                 self.assertFalse([name for name in files if os.path.lexists(name)])
                 said = [' '.join(argv) for argv in self.calls]
                 self.assertFalse([c for c in said if 'enable' in c or 'bootstrap' in c or 'Register-' in c.replace(

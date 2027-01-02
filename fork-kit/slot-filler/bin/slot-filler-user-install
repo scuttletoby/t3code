@@ -79,6 +79,8 @@ def install(config, home, platform=sys.platform, run=subprocess.run):
             kit.link(os.path.join(dest, 'bin', name), os.path.join(home, *COMMANDS, name))
     print(f'installed in {dest}; the commands are in {os.path.join(home, *COMMANDS)}. The settings and the jobs of '
           'this machine are as they were.')
+    if user_kit.follows(home, platform):
+        print(user_kit.follows(home, platform))
 
 
 def uninstall(home):
