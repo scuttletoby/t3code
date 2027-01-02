@@ -5,7 +5,8 @@ name: Fork protected projects Linux
 # changes rights and takes it all back. Each job stands alone (fork-kit/protected-linux/README.md says what each part does).
 # - A pull request that changes one of these files: every attack, every cut-off and every broken state on three Ubuntus.
 # - By hand (workflow_dispatch, or a push to a branch proof/protected-linux-*, which also works before the file is on
-#   main): the list fork-kit/protected-linux/parts.json instead. Other systems in virtual machines with real restarts and
+#   main; proof/protected-linux-only-TEXT runs the parts with TEXT in their name): the list
+#   fork-kit/protected-linux/parts.json instead. Other systems in virtual machines with real restarts and
 #   power cuts, other firewalls, the computers that must be refused, and each rule taken out once.
 # Not a required check.
 on:
@@ -50,7 +51,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
-        run: [doors, life, race -- watch -- wall -- refuse]
+        run: [doors, life way cuts, life states cost, race -- watch, wall -- refuse]
     steps:
       - name: Checkout
         uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
@@ -84,7 +85,10 @@ jobs:
         id: read
         env:
           ONLY: ${{ inputs.only }}
-        run: echo "parts=$(jq -c --arg only "$ONLY" 'map(select(.name | contains($only)))' fork-kit/protected-linux/parts.json)" >> "$GITHUB_OUTPUT"
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          case "$BRANCH" in proof/protected-linux-only-*) ONLY="${BRANCH#proof/protected-linux-only-}" ;; esac
+          echo "parts=$(jq -c --arg only "$ONLY" 'map(select(.name | contains($only)))' fork-kit/protected-linux/parts.json)" >> "$GITHUB_OUTPUT"
 
   by_hand:
     needs: list
@@ -93,7 +97,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 14
+      max-parallel: 20
       matrix:
         part: ${{ fromJSON(needs.list.outputs.parts) }}
     steps:

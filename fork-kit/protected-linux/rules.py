@@ -1,5 +1,5 @@
 """Is each rule really what holds? One rule at a time is taken out of the program, and the part that guards it has to go red.
-usage: rules.py GROUP      The line that guards the rule has to be the first one that says NO: later ones can be its echo."""
+usage: rules.py GROUP [SHARE/OF]      The line that guards the rule has to be the first one that says NO: later ones can be its echo."""
 import os, re, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__)); GOOD = open(HERE + "/program.raw.py").read()
 # group: [(rule, [(old, new)...], part, the line that has to say NO)]
@@ -60,7 +60,8 @@ def scrub():
 
 
 scrub(); bad = []; print("| rule taken out | part | went red at the right line |\n| --- | --- | --- |", flush=True)
-for rule, changes, part, line in RULES[sys.argv[1]]:
+share, of = map(int, (sys.argv + ["1/1"])[2].split("/"))
+for rule, changes, part, line in RULES[sys.argv[1]][share - 1::of]:
     text = GOOD
     for old, new in changes:
         if text.count(old) != 1:
