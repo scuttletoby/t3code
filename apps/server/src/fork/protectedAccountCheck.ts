@@ -3,8 +3,9 @@
  * each call, as a login can change while its session is open. With no protected project recorded
  * the layer hands on upstream's registry itself.
  */
-import type { ProjectId, ThreadId } from "@t3tools/contracts";
+import { AcpRegistryOperationError, type ProjectId, type ThreadId } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -77,6 +78,41 @@ export const CARRIES_TEXT: Readonly<Record<keyof Runtime, boolean>> = {
   mcpSignIn: false,
   rollbackThread: false,
 };
+
+/**
+ * Every member of a provider instance, and how it can start the provider for a project: `project`
+ * members name the thread's project, `folder` members are called with a folder, and `machine` ones
+ * are about the account, whose start was checked (`blockedInstance`). Complete by its type, like the
+ * list above.
+ */
+export const STARTS: Readonly<
+  Record<keyof ProviderInstance, "project" | "folder" | "machine" | "nothing">
+> = {
+  orchestrationAdapter: "project",
+  // `TextGeneration.generate` checks the project before it takes this.
+  textGeneration: "project",
+  snapshotForCwd: "folder",
+  acpSessionManagement: "folder",
+  snapshot: "machine",
+  refreshModels: "machine",
+  consumeResetCredit: "machine",
+  auth: "machine",
+  beforeUpdate: "machine",
+  afterUpdate: "machine",
+  instanceId: "nothing",
+  driverKind: "nothing",
+  continuationIdentity: "nothing",
+  displayName: "nothing",
+  accentColor: "nothing",
+  enabled: "nothing",
+  listsWorkspaceModels: "nothing",
+  // Reads configuration and never starts the provider.
+  runtimeModeLimitsForCwd: "nothing",
+  workspaceRescans: "nothing",
+  invalidateCaches: "nothing",
+  investigatesCheckout: "nothing",
+  usageLimitKey: "nothing",
+};
 const TEXT_CALLS = (Object.keys(CARRIES_TEXT) as Array<keyof Runtime>).filter(
   (name) => CARRIES_TEXT[name],
 );
@@ -134,11 +170,65 @@ const makeWrap = (
     }
     return withOverrides(runtime, overrides as Partial<Runtime>);
   };
+  const folderRefusal = (instance: ProviderInstance, folder: string) =>
+    accountRefusal(record, { folder }, instance.instanceId, instance.snapshot.getSnapshot);
+  /** The members that start the provider in a folder no thread names (`STARTS`: folder). */
+  const checkedFolderCalls = (instance: ProviderInstance): Partial<ProviderInstance> => {
+    const { snapshotForCwd, acpSessionManagement: sessions } = instance;
+    const session =
+      <Input, A>(call: (input: Input) => Effect.Effect<A, AcpRegistryOperationError>) =>
+      (input: Input) =>
+        folderRefusal(
+          instance,
+          typeof input === "string" ? input : (input as { readonly cwd: string }).cwd,
+        ).pipe(
+          Effect.flatMap((reason) =>
+            reason === undefined
+              ? call(input)
+              : Effect.fail(
+                  new AcpRegistryOperationError({ reason: "runner_unavailable", message: reason }),
+                ),
+          ),
+        );
+    return {
+      ...(snapshotForCwd === undefined
+        ? {}
+        : {
+            snapshotForCwd: (cwd) =>
+              folderRefusal(instance, cwd).pipe(
+                Effect.flatMap((reason) =>
+                  reason === undefined
+                    ? snapshotForCwd.call(instance, cwd)
+                    : Effect.fail(
+                        new ProviderDriverError({
+                          driver: instance.driverKind,
+                          instanceId: instance.instanceId,
+                          detail: reason,
+                        }),
+                      ),
+                ),
+              ),
+          }),
+      ...(sessions === undefined
+        ? {}
+        : {
+            acpSessionManagement: {
+              listSessions: session(sessions.listSessions),
+              logout: session(sessions.logout),
+              deleteSession: session(sessions.deleteSession),
+              listProviders: session(sessions.listProviders),
+              setProvider: session(sessions.setProvider),
+              disableProvider: session(sessions.disableProvider),
+            },
+          }),
+    };
+  };
   return (instance: ProviderInstance): ProviderInstance => {
     const known = wrapped.get(instance);
     if (known !== undefined) return known;
     const adapter = instance.orchestrationAdapter;
     const next = withOverrides(instance, {
+      ...checkedFolderCalls(instance),
       orchestrationAdapter: withOverrides(adapter, {
         openSession: (input) =>
           refusalFor(instance, input).pipe(

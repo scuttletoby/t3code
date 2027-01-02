@@ -16,6 +16,38 @@ const STRICTNESS: ReadonlyArray<typeof PiFolderLimit.Type> = ["anywhere", "ask",
 const isStricter = (a: typeof PiFolderLimit.Type, b: typeof PiFolderLimit.Type) =>
   STRICTNESS.indexOf(a) > STRICTNESS.indexOf(b);
 
+/** Every folder that belongs to a project, the project, and the projects known to be deleted. */
+export const projectFolders = Effect.fnUntraced(function* (sql: SqlClient.SqlClient) {
+  const projects = yield* ProjectStore.make.pipe(
+    Effect.flatMap((store) => store.listShells()),
+    Effect.provideService(SqlClient.SqlClient, sql),
+  );
+  const deleted = yield* sql<{ readonly id: string }>`
+    SELECT project_id AS "id" FROM projection_projects WHERE deleted_at IS NOT NULL
+  `.pipe(
+    NodeSqliteClient.readOnly,
+    Effect.map((rows) => new Set(rows.map(({ id }) => id))),
+  );
+  const worktrees = yield* sql<{ readonly folder: string; readonly projectId: ProjectId }>`
+    SELECT DISTINCT
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END AS "folder",
+      project_id AS "projectId"
+    FROM orchestration_v2_projection_threads
+    WHERE deleted_at IS NULL
+      AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END IS NOT NULL
+  `.pipe(NodeSqliteClient.readOnly);
+  const folders = [
+    ...projects.flatMap((project) =>
+      [project.workspaceRoot, ...(project.trackedFolders ?? []).map(({ path }) => path)].map(
+        (folder) => ({ folder, projectId: project.id }),
+      ),
+    ),
+    ...worktrees.filter(({ projectId }) => !deleted.has(projectId)),
+  ];
+  const titles = new Map<string, string>(projects.map(({ id, title }) => [id, title]));
+  return { folders, titles, deleted };
+});
+
 /**
  * The Pi folder limit for a folder, where no thread says which project it is: a slash-command lookup
  * and helper texts. The closest project or worktree decides, the strictest of several. An unknown
@@ -29,39 +61,9 @@ export const makePiFolderPolicyAt = Effect.gen(function* () {
   // Hosts built without the database know no projects.
   const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
 
-  /** Every folder that belongs to a project, the project, and the projects known to be deleted. */
-  const known = Effect.gen(function* () {
-    if (Option.isNone(sql)) return { folders: [], titles: new Map(), deleted: new Set<string>() };
-    const provideSql = Effect.provideService(SqlClient.SqlClient, sql.value);
-    const projects = yield* ProjectStore.make.pipe(
-      Effect.flatMap((store) => store.listShells()),
-      provideSql,
-    );
-    const deleted = yield* sql.value<{ readonly id: string }>`
-      SELECT project_id AS "id" FROM projection_projects WHERE deleted_at IS NOT NULL
-    `.pipe(
-      NodeSqliteClient.readOnly,
-      Effect.map((rows) => new Set(rows.map(({ id }) => id))),
-    );
-    const worktrees = yield* sql.value<{ readonly folder: string; readonly projectId: ProjectId }>`
-      SELECT DISTINCT
-        CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END AS "folder",
-        project_id AS "projectId"
-      FROM orchestration_v2_projection_threads
-      WHERE deleted_at IS NULL
-        AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END IS NOT NULL
-    `.pipe(NodeSqliteClient.readOnly);
-    const folders = [
-      ...projects.flatMap((project) =>
-        [project.workspaceRoot, ...(project.trackedFolders ?? []).map(({ path }) => path)].map(
-          (folder) => ({ folder, projectId: project.id }),
-        ),
-      ),
-      ...worktrees.filter(({ projectId }) => !deleted.has(projectId)),
-    ];
-    const titles = new Map<string, string>(projects.map(({ id, title }) => [id, title]));
-    return { folders, titles, deleted };
-  });
+  const known = Option.isNone(sql)
+    ? Effect.succeed({ folders: [], titles: new Map<string, string>(), deleted: new Set<string>() })
+    : projectFolders(sql.value);
   const real = (folder: string) =>
     fs.realPath(folder).pipe(Effect.orElseSucceed(() => path.resolve(folder)));
 

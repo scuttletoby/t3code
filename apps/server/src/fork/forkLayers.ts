@@ -56,6 +56,7 @@ import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
 import * as NoticeDigestShadow from "./noticeDigest/noticeDigestShadow.ts";
 import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
 import * as ProtectedAccountCheck from "./protectedAccountCheck.ts";
+import * as ProtectedGate from "./protectedGate.ts";
 import * as PullRequestHold from "./pullRequestHold.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
@@ -219,11 +220,17 @@ export const handoffThreadsSkipIdleCompaction = Layer.merge(
  * and fixes the turn's T3 tool groups. holdWork.boot.test.ts checks the reads go through it. The
  * provider switch plan built there reads the switch check (fork/mcpProfileSwitchCheck.ts) too.
  */
-export const mcpProfileTurnCheck = Layer.merge(
+export const mcpProfileTurnCheck = Layer.mergeAll(
   // Nearest upstream's registry: a protected project's sessions, on its picked account only.
   McpProfileTurnCheck.layer.pipe(Layer.provide(ProtectedAccountCheck.layer)),
   McpProfileSwitchCheckLayer.layer,
+  // The record learns which folder a project has, and a change of it stops this server.
+  ProtectedGate.layerProjects,
+  ProtectedGate.layerWatch,
 );
+
+/** The terminals' way to a shell, behind the gate of a protected project. */
+export const gatedPty = ProtectedGate.gatedPty;
 
 const layerUpdateBarrier = UpdateBarrier.layer.pipe(
   Layer.provide(

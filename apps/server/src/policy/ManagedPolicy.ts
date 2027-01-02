@@ -26,6 +26,7 @@ import {
 } from "@t3tools/shared/managedPolicyFile";
 
 import { telemetryChannel } from "../config.ts";
+import { withProtectedRecord } from "../fork/protectedPolicy.ts"; // Fork
 import { type ProtectedRecord, protectedRecordOf } from "../fork/protectedRecord.ts"; // Fork
 import * as ManagedLimits from "./managedLimits.ts";
 import * as ManagedProviders from "./managedProviders.ts";
@@ -228,7 +229,7 @@ const make = Effect.gen(function* () {
       lockedSettings: policy.summary.lockedSettings,
     });
   }
-  return policy;
+  return yield* withProtectedRecord(policy, platform); // Fork
 });
 
 // A single-executable server resolves packages on disk only through `require`.
