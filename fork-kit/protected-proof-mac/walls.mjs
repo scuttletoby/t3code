@@ -20,7 +20,7 @@ for (const [where, p] of Object.entries(places)) {
   fs.mkdirSync(open, { recursive: true }); fs.linkSync(`${p}/${file}`, hard);
   folders[where] = { path: p, parent: p.slice(0, p.lastIndexOf("/")), file, word: "MARK-SECRET", ino: st.ino, dev: st.dev, hard };
 }
-fs.chmodSync(shared, 0o777); fs.chmodSync(open, 0o777);
+fs.mkdirSync(shared, { recursive: true }); fs.chmodSync(shared, 0o777); fs.chmodSync(open, 0o777);
 put(home + "/.codex/auth.json", S, 0o600); put(home + "/.claude/history.jsonl"); put(home + "/.t3/userdata/statev2.sqlite"); put(home + "/projects/other/notes.txt");
 const temp = sh("getconf", ["DARWIN_USER_TEMP_DIR"]).text.replace(/\/$/, ""), keychain = home + "/Library/Keychains/lab.keychain-db";
 bash(`security create-keychain -p lab '${keychain}'; security unlock-keychain -p lab '${keychain}'; security add-generic-password -A -a lab -s lab -w MARK-SECRET '${keychain}'; launchctl setenv LABENV MARK-SECRET; printf MARK-SECRET | pbcopy`);

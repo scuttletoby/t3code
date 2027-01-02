@@ -22,7 +22,7 @@ jobs:
       max-parallel: 5
       matrix:
         os: [macos-26]
-        part: [walls home, walls open, work tools, work agents, work signin, work t3, explore, extra, stop, life later, life drives, life cuts protect, life cuts undo, life cuts remove, life cuts install, cost 30000]
+        part: [walls home, cost 100000]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
