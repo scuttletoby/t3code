@@ -1,7 +1,7 @@
 {
   "1c5a8097616de8bb": "Files outside this project",
-  "4408a0cd7742a429": "Agents may not use files outside this project, in any access mode.",
   "4f971446b9e6f153": "Only the project",
   "502fb54cdb033b06": "Anywhere",
-  "b78c5b5af6cd883c": "Agents can also use files outside this project."
+  "9b365052d5aef5b3": "Agents can also change files outside this project.",
+  "9f059187161e8673": "Agents may not change files outside this project, in any access mode."
 }

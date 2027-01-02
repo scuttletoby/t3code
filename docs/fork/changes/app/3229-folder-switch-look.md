@@ -1,4 +1,4 @@
-- Change: one choice beside the access mode, saved per project: may its agents use files outside it, or only the project. Hidden and without effect until an agent keeps it.
+- Change: one choice beside the access mode, saved per project: may its agents change files anywhere, or only in the project. Codex and Claude keep it in every access mode; every other agent does not start in such a project.
 - Why: a person wants to keep work in one project away from the rest of the computer, without accounts, setup or an administrator.
 - Setting: `projectOverride.folderLimit`
 - Default: not set (anywhere, as before)

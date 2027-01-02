@@ -37,9 +37,13 @@ const TURN_LIST_TIMEOUT = "90 seconds";
 const START_LIST_TIMEOUT = "40 seconds";
 const NO_LIST = "Codex did not list this thread's MCP servers. Try again, or choose another mode.";
 
-/** Supervised with its own values; a policy set by hand keeps what it says. */
+/**
+ * Supervised with its own values; a policy set by hand keeps what it says. "Only the project" asks in
+ * every mode: a tool server runs outside Codex's sandbox.
+ */
 const isSupervised = (policy: ProviderAdapterRuntimePolicy) =>
-  policy.runtimeMode === "approval-required" && policy.approvalPolicy === undefined;
+  policy.folderLimit !== undefined ||
+  (policy.runtimeMode === "approval-required" && policy.approvalPolicy === undefined);
 
 /** A failed request whose reason the user reads (failure.ts shows a ClaudeMcpProfileError cause). */
 const refuse = (reason: string, cause = new ClaudeMcpProfileError({ reason })) =>
@@ -278,15 +282,17 @@ export const make = (
       const names = [...foreign.map(({ name }) => name), ...open];
       if (names.length === 0) return;
       const named = (servers: ReadonlyArray<string>) => `(${servers.join(", ")})`;
+      const limited = turn.turnInput.runtimePolicy.folderLimit !== undefined;
+      const asking = limited ? '"Only the project"' : "Supervised";
       // Codex cannot read a project's entry without an address, but joins it with T3's own.
       if (turn.config === undefined) {
         return yield* refuse(
-          `Supervised asks before every tool, but T3 Code couldn't read Codex's settings for its MCP servers ${named(names)}. Check Codex's config files and try again, or choose another mode.`,
+          `${asking} asks before every tool, but T3 Code couldn't read Codex's settings for its MCP servers ${named(names)}. Check Codex's config files and try again, or choose another mode.`,
         );
       }
       if (!readsAsks) {
         return yield* refuse(
-          `Supervised asks before every tool, but this version of Codex can't do that for its MCP servers ${named(names)}. Update Codex, switch them off, or choose another mode.`,
+          `${asking} asks before every tool, but this version of Codex can't do that for its MCP servers ${named(names)}. Update Codex, switch them off, or choose another mode.`,
         );
       }
       const skip = defined(turn.mcpSession);
@@ -303,7 +309,7 @@ export const make = (
       const left = unasked(yield* foreignServers(turn, TURN_LIST_TIMEOUT));
       if (left.length === 0) return;
       return yield* refuse(
-        `Supervised asks before every tool, but T3 Code can't make Codex ask for these MCP servers ${named(left)}. Switch them off in Codex, or choose another mode.`,
+        `${asking} asks before every tool, but T3 Code can't make Codex ask for these MCP servers ${named(left)}. Switch them off in Codex, or choose another mode.`,
       );
     }),
   };

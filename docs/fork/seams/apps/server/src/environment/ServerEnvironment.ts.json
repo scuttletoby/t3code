@@ -1,0 +1,4 @@
+{
+  "why": "\"Only the project\" (#3229): the server tells the apps that it keeps the choice; without it they hide it.",
+  "added": ["folderLimit: true, // Fork"]
+}

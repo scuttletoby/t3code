@@ -17,6 +17,7 @@ import * as Schema from "effect/Schema";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
+import { folderLimitPart } from "../fork/folderLimit.ts"; // Fork
 import * as AgentSourceControlEnvironment from "../sourceControl/AgentSourceControlEnvironment.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -213,10 +214,12 @@ export const layerFromProjectStore: Layer.Layer<
           Effect.orElseSucceed(() => false),
         );
         const environment = instanceSetsToken ? {} : yield* agentEnvironment.forCheckout(cwd);
+        const limitedFolder = { ...policy, workspace }; // Fork: "Only the project" (issue 3229)
         return ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           ...policy,
           ...(workspace === undefined || workspace.folders.length === 0 ? {} : { workspace }),
           ...(Object.keys(environment).length === 0 ? {} : { environment }),
+          ...(yield* folderLimitPart(serverSettings, input.thread, limitedFolder, environment)), // Fork
         });
       }),
     });

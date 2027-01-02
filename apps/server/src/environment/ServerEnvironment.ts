@@ -254,6 +254,7 @@ export const make = Effect.gen(function* () {
       otlpEndpointCheck: true,
       textGeneratorUpdates: true,
       agentMcpServerUpdates: true,
+      folderLimit: true, // Fork
       secretSourceCheck: true,
       projectWorktreeCleanup: true,
       settledWorktreeCleanup: true,

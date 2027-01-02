@@ -1,6 +1,8 @@
 {
-  "why": "The server configuration needs one optional version per machine for the web-only release check (#3042). Older servers omit it and clients drop unreadable answers.",
+  "why": "The server configuration needs one optional version per machine for the web-only release check (#3042). Older servers omit it and clients drop unreadable answers. \"Only the project\" (#3229): the capability by which the apps know that the server keeps the choice.",
   "added": [
-    "liveWebVersion: ForwardCompatibleOptional(Schema.String), // Fork: verified web-only release"
+    "liveWebVersion: ForwardCompatibleOptional(Schema.String), // Fork: verified web-only release",
+    "/** Fork: agents keep a project's folder limit; without it the apps do not offer the choice. */",
+    "folderLimit: Schema.optionalKey(Schema.Boolean),"
   ]
 }

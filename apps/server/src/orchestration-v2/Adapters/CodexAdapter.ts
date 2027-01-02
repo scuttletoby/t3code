@@ -145,6 +145,7 @@ import {
 } from "../../attachmentStore.ts";
 import * as CodexMcpProfile from "../../fork/codexMcpProfile.ts"; // Fork: MCP profiles
 import * as CodexSupervisedMcp from "../../fork/codexSupervisedMcp.ts"; // Fork: issue 3229
+import * as CodexFolderLimit from "../../fork/codexFolderLimit.ts"; // Fork: issue 3229
 import * as McpStartupRemoved from "../../fork/mcpStartupRemoved.ts"; // Fork: issue 2101
 import * as RoleQuestionSeat from "../../fork/roleQuestionSeat.ts"; // Fork: role-thread questions
 import * as PortScanner from "../../preview/PortScanner.ts";
@@ -7476,6 +7477,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             const ownRequest = CODEX_T3_MCP_SERVERS.has(payload.serverName)
               ? yield* mcpSessions.findApprovalRequest(context.input.threadId, payload.message)
               : undefined;
+            // Fork: T3's own tools check the project's folder limit themselves (issue 3229)
+            const { serverName } = payload;
+            const ownTool = ownRequest === undefined && CODEX_T3_MCP_SERVERS.has(serverName);
+            if (ownTool && CodexFolderLimit.t3ToolRunsUnasked(context)) return acceptance;
             // T3 Code asks only when a person has to answer, so its own request is never
             // answered here: a turn's runtime mode alone does not say the thread is in Full access.
             if (
@@ -9299,7 +9304,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             const askLate = { lateBackgroundCompaction: supportsCompactionThreshold };
             const askCompaction = { backgroundCompaction: asyncCompaction, ...askLate };
             const askThread = { ...askCompaction, threadId: turnInput.threadId, mcpSession };
-            const askLoad = { ...askThread, mcpServerNames: askNames, reasoningEffort: askEffort };
+            // The working folder stays as loaded; the variables would be lost by the reload.
+            const askPolicy = { ...turnInput.runtimePolicy, cwd: null };
+            const askNamed = { ...askThread, mcpServerNames: askNames, runtimePolicy: askPolicy };
+            const askLoad = { ...askNamed, reasoningEffort: askEffort };
             const askParams = (asks: CodexSupervisedMcp.Asks) =>
               codexThreadRuntimeParams({ ...askLoad, asks });
             const askResume = (asks: CodexSupervisedMcp.Asks) =>
@@ -11551,6 +11559,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               ),
           ),
         };
+        CodexFolderLimit.limitCodexSession(runtime, client, ensureInitialized); // Fork: issue 3229
         return runtime;
       },
       (effect, input) =>

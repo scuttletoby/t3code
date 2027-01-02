@@ -75,6 +75,7 @@ import {
 import { readLoginShellVariables } from "../os-jank.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { handsOnForThread } from "../fork/roleQuestion.ts";
+import { folderLimitRefusal } from "../fork/folderLimit.ts"; // Fork
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -3781,6 +3782,10 @@ export const layerWithOptions = (
                 instanceId: input.modelSelection.instanceId,
                 expectedDriver: input.expectedDriver,
               };
+              // Fork: an agent that cannot keep the project's folder limit does not start.
+              const runs = existing?.runtime.driver ?? (yield* lookupAdapter(target)).driver; // Fork
+              const cause = folderLimitRefusal(input.runtimePolicy, runs); // Fork
+              if (cause) return yield* new ProviderSessionOpenError({ ...target, cause }); // Fork
               if (existing !== undefined) {
                 yield* checkDriver(target, existing.runtime.driver);
                 const attached = existing.attachedThreadIds.has(input.threadId);

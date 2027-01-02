@@ -1,10 +1,10 @@
-/** Fork: may work in this project use files outside it? One control beside the access mode. */
+/** Fork: may work in this project change files outside it? One control beside the access mode. */
 import {
   FOLDER_SWITCH_CHOICES,
-  FOLDER_SWITCH_SHOWN,
   FOLDER_SWITCH_TITLE,
   folderLimitOf,
   folderLimitPatch,
+  serverKeepsFolderLimit,
 } from "@t3tools/client-runtime/fork/folder-switch";
 import {
   AuthSettingsWriteScope,
@@ -36,7 +36,11 @@ import { SharedTooltipTrigger } from "../../ui/shared-tooltip";
 type Props = { readonly environmentId: EnvironmentId; readonly projectId: ProjectId | null };
 
 export function ForkFolderSwitch({ environmentId, projectId }: Props) {
-  return FOLDER_SWITCH_SHOWN && projectId !== null ? (
+  const shown = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    serverKeepsFolderLimit,
+  );
+  return shown && projectId !== null ? (
     <FolderSwitch environmentId={environmentId} projectId={projectId} />
   ) : null;
 }

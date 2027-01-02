@@ -41,6 +41,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import { ProviderFolderLimit } from "./forkFolderLimit.ts"; // Fork: issue 3229
 import * as Context from "effect/Context";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -84,6 +85,7 @@ export const ProviderAdapterRuntimePolicy = Schema.Struct({
    * login Settings chose for its repository. Secret until the adapter hands them to a process.
    */
   environment: Schema.optional(Schema.Record(Schema.String, Schema.Redacted(Schema.String))),
+  folderLimit: Schema.optional(ProviderFolderLimit), // Fork
 });
 export type ProviderAdapterRuntimePolicy = typeof ProviderAdapterRuntimePolicy.Type;
 

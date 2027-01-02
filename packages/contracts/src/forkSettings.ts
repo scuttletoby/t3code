@@ -565,7 +565,7 @@ export const FORK_PROJECT_SCOPED_KEYS = [
  * Fork keys only a project has, never the server: a project's fact, not a setting it overrides.
  * `reviewRulesRepo`: the GitHub repo its lens tools act on when its workspace has no GitHub remote.
  * `pullRequestHold`: a project's skip labels and hold check name for watched PRs put on hold.
- * `folderLimit`: whether its agents may use files outside it. Saved only so far: nothing reads it.
+ * `folderLimit`: whether its agents may change files outside it (server: fork/folderLimit.ts).
  */
 export const FORK_PROJECT_ONLY_KEYS = [
   "reviewRulesRepo",
