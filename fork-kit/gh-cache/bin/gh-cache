@@ -46,6 +46,7 @@ DEFAULTS = {
     'watch_min_interval_seconds': 60,
 }
 PRUNE_AGE = 86400
+FULL_BUDGET = 5000  # core requests an hour of a usual account; `bulk_reserve` is meant for this budget
 STATS_MAX = 20 * 1024 * 1024
 
 
@@ -480,6 +481,11 @@ def job_sweep(root, who, reset, now):
     return False
 
 
+def reserve_of(conf, limit):
+    """`bulk_reserve`, or its share for a token whose whole hourly budget is smaller (a workflow token has 1000)."""
+    return int(conf['bulk_reserve']) * min(limit, FULL_BUDGET) // FULL_BUDGET
+
+
 def bulk_hold(root, conf, argv, kind, env):
     """Only bulk reads yield. A timer or sweep can mark its own reads. Never gate a write."""
     if kind not in ('read', 'rest') or env.get('GH_CACHE_PRIORITY') == '1' or not argv:
@@ -503,7 +509,7 @@ def bulk_hold(root, conf, argv, kind, env):
             and q['resource'] == 'core'
             and 0 <= now - q['at'] <= 3600
             and now < q['reset'] <= q['at'] + 3600
-            and q['remaining'] <= int(conf['bulk_reserve'])
+            and q['remaining'] <= reserve_of(conf, q['limit'])
         ):
             if not explicit:
                 if not conf.get('stats', True) or not job_sweep(root, who, q['reset'], now):

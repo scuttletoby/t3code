@@ -211,6 +211,24 @@ class Cache(unittest.TestCase):
                 f.write(json.dumps(old) if old else '{')
             self.assertEqual(self.run_gh(bulk).returncode, 0)
 
+    def test_the_bulk_reserve_shrinks_with_a_smaller_budget(self):
+        self.put('reset', str(int(time.time()) + 600))
+        for limit, left, code in ((5000, 1501, 0), (5000, 1500, 75), (1000, 999, 0), (1000, 301, 0), (1000, 300, 75),
+                                  (60, 59, 0), (60, 18, 75)):
+            token = {'GH_TOKEN': 'limit-%d-%d' % (limit, left)}
+            self.put('limit', str(limit))
+            self.put('left', str(left))
+            self.assertEqual(self.run_gh(['api', 'repos/o/r/actions/runs'], **token).returncode, 0)
+            self.assertEqual(self.run_gh(['run', 'view', '1'], **token).returncode, code, (limit, left))
+
+    def callers_over_ssh(self, script):
+        ssh = os.path.join(self.tmp, 'fake-bin', 'ssh')
+        with open(ssh, 'w') as f:
+            f.write('#!/bin/sh\n' + script)
+        os.chmod(ssh, 0o755)
+        cmd = [sys.executable, '-IB', WRAPPER, 'callers', '--no-journal', '--traces', os.path.join(self.tmp, 'none')]
+        return subprocess.run(cmd + ['--ssh', 'peer'], capture_output=True, env=self.env, text=True)
+
     def test_single_job_lists_yield_only_for_a_busy_caller_in_the_same_low_window(self):
         def jobs(i, **env):
             path = 'repos/o/r/actions/runs/%d/jobs?per_page=100' % i
