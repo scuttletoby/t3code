@@ -299,6 +299,7 @@ MALFORMED_MARKER = 'malformed_marker'   # the `stopped` code of a marker whose r
 REFUSED_TELL_S = 60     # a refused file is told to its parent once it is this old (someone may still be writing it)
 ROOM_FILE = 'room.json'    # the hosts make-room keeps free, and the jobs it stopped there
 ROOM_BY = 'slot-filler make-room'    # the server's MACHINE_ROOM_BY (apps/server/src/fork/machineRoom.ts)
+ROOM_UNCLEAR = ('no_answer', 'unreachable', 'unreadable')    # T3 may have done what it was asked all the same
 ROOM_POLL_S = 10
 ROOM_CACHE_S = 150    # pc-agents hands a WSL distro's file cache back in its 2-minute check
 ROOM_SETTLE_S = 30    # how long a stopped job's memory may take to show as free
@@ -2221,6 +2222,7 @@ class Filler:
         self.told_path = os.path.join(self.state, 'told.json')
         self.room_path = os.path.join(self.state, ROOM_FILE)
         self.rooms_read = None       # room.json, read once (rooms)
+        self.rooms_changed = False   # it was read in an older form, or a machine in it has a new name
         try:
             self.notes = read_json(self.notes_path)
             if not isinstance(self.notes, dict):
@@ -8843,16 +8845,22 @@ class Filler:
 
     # --- a shared computer kept free (make-room, give-back) --------------------------------------------------------
     def rooms(self):
-        """{host: {'held', 'floorMb', 'at', 'release': [machines whose T3 still holds new work], 'stopped': [the jobs
-        that go on after give-back]}} of room.json. No file: none. One that cannot be read stops the run: it may name
-        stopped jobs, which would then count as ended and start a second time."""
+        """{host: {'held', 'floorMb', 'at', 'holds': [what make-room did at each T3], 'stopped': [the jobs that go on
+        after give-back]}} of room.json. A hold: 'machine'; 'environmentId' (null: the T3 on this machine); 'asked':
+        true once a hold may have reached it, false when it surely did not, null when none was ever sent; 'confirmed':
+        it said that it is held. 'release', their names, is for a kit from before `holds`, and a file it wrote is read.
+        No file: none. One that cannot be read stops the run: it may name stopped jobs, which would then count as ended
+        and start a second time."""
         if self.rooms_read is None:
             try:
                 got = read_json(self.room_path)
+                before = json.dumps(got)
                 for e in got.values():
-                    e['held'], e['release'], int(e['floorMb'])
+                    e['held'], int(e['floorMb'])
                     for r in e['stopped']:
                         r['taskId'], r['parentThreadId'], r['machine'], r['title']
+                    self.read_holds(e)
+                self.rooms_changed = json.dumps(got) != before
             except FileNotFoundError:
                 got = {}
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
@@ -8861,10 +8869,41 @@ class Filler:
             self.rooms_read = got
         return self.rooms_read
 
+    def read_holds(self, room):
+        """The room's holds as they are read: one only an older kit's `release` names, and a machine the config calls
+        something else now, which goes on under that name."""
+        holds = [h for h in room.get('holds') or [] if h['machine'] in room['release']]
+        for name in set(room['release']) - {h['machine'] for h in holds}:
+            m = self.cfg['machines'].get(name)
+            holds.append({'machine': name, 'asked': True, 'confirmed': False,
+                          **({'environmentId': m.get('environmentId')} if m else {})})
+        for h in holds:
+            h['asked'], h['confirmed']
+            now = self.machine_of_env(h['environmentId']) if 'environmentId' in h else None
+            if now and now != h['machine']:
+                for r in room['stopped']:
+                    r['machine'] = now if r['machine'] == h['machine'] else r['machine']
+                h['machine'] = now
+        room['holds'] = sorted(holds, key=lambda h: h['machine'])
+        room['release'] = [h['machine'] for h in room['holds']]
+
+    def holds_of(self, room, names):
+        """The hold of each of these machines in the room, a new one for a machine that has none."""
+        out = []
+        for name in names:
+            env = self.cfg['machines'][name].get('environmentId')
+            hold = next((h for h in room['holds'] if h.get('environmentId', '') == env), None)
+            if hold is None:
+                hold = {'machine': name, 'environmentId': env, 'asked': None, 'confirmed': False}
+                room['holds'].append(hold)
+            out.append(hold)
+        return out
+
     def save_room(self, host, room):
         """Keeps the host's room, or drops it once nothing is left to undo."""
         self.rooms()[host] = room
-        if not (room['held'] or room['release'] or room['stopped']):
+        room['release'] = [h['machine'] for h in room['holds']]
+        if not (room['held'] or room['holds'] or room['stopped']):
             del self.rooms()[host]
         write_json(self.room_path, self.rooms())
 
@@ -8954,21 +8993,31 @@ class Filler:
         again, so a machine that sleeps gets its part once it answers. While the host is really in use its T3s stay
         drained, since a release starts at once what waited there; a stopped job goes on when a start of it may."""
         left, recs = [], self.started_records()
-        for name in list(room['release']):
+        for hold in list(room['holds']):
+            name = hold['machine']
             use = self.pc_use(name)
             if use and use[1] == pc_in_use.IN_USE:
                 left.append(f'{name} still starts nothing new: its host {host} is in use')
                 continue
-            ans = self.room_machine(name, 'release') if name in self.cfg['machines'] else {}
-            if ans.get('state') == 'refused' and ans.get('code') != 'older':     # an older T3 was never held
-                left.append(f'{name} still starts nothing new: {ans.get("why")}')
+            if 'environmentId' in hold:
+                ans = self.room_ask({'action': 'release', 'environmentId': hold['environmentId']})
+            else:
+                ans = {}
+                self.log(f'give-back: {name} is not in the config any more, and the older make-room that held it kept '
+                         'no environment id: if nothing new starts there, press Undrain in its T3')
+            on, older = hold['confirmed'] or hold['asked'], ans.get('code') == 'older'
+            # Only a machine no hold can have reached is done when it refuses. An older T3 also says "no such route" to a
+            # link it does not let in, so that alone does not end a hold.
+            if ans.get('state') == 'refused' and (on or (on is None and not older)):
+                left.append(f'{name} still starts nothing new: {ans.get("why")}'
+                            + ('; or it does not let this link in: link the machines again' if older else ''))
                 continue
             if ans.get('state') == 'held':
                 self.log(f'give-back: {name} stays drained by {ans.get("by")}, not by make-room')
-            room['release'].remove(name)
+            room['holds'].remove(hold)
             self.save_room(host, room)
         for rec in list(room['stopped']):
-            why = (f'{rec["machine"]} is not given back yet' if rec['machine'] in room['release'] else
+            why = (f'{rec["machine"]} is not given back yet' if rec['machine'] in [h['machine'] for h in room['holds']] else
                    self.pc_refuses(rec['machine'], recs.get(rec['taskId']) or {'kind': 'writer'})
                    or self.continue_job(host, rec))
             if why:
@@ -8981,6 +9030,8 @@ class Filler:
 
     def settle_rooms(self):
         """What a make-room or give-back could not finish yet."""
+        if self.rooms() and self.rooms_changed:     # kept now: a machine renamed later is still found by its id
+            write_json(self.room_path, self.rooms())
         for host, room in list(self.rooms().items()):
             self.tell_room(host, room)
             for why in [] if room['held'] else self.give_back(host, room):
@@ -9099,12 +9150,17 @@ def room_rid(prefix, task_id):
 
 
 @contextlib.contextmanager
-def filler_lock(cfg):
-    """The lock of a run, waited for."""
+def filler_lock(cfg, waits=None):
+    """The lock of a run, waited for; `waits` is called first when a run has it."""
     os.makedirs(cfg['stateDir'], exist_ok=True)
     fd = os.open(os.path.join(cfg['stateDir'], 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if waits:
+                waits()
+            fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
         os.close(fd)
@@ -9123,22 +9179,33 @@ def make_room(cfg, host, floor_mb=None, world=None, out=None):
               f'slot-filler: say how much must be free: --floor-mb N, or "roomFloorMb" in "hosts.{host}"',
               file=sys.stderr)
         return 2
-    f, ok = Filler(cfg, world), True
-    for name in mates:          # first, and without the lock: a run under way may take minutes
-        ans = f.room_machine(name, 'hold')
-        if ans.get('state') == 'held':
-            whose = '' if ans.get('by') == ROOM_BY else f' (drained by {ans.get("by")}: give-back leaves that on)'
-            print(f'{name}: nothing new starts{whose}', file=out)
-        else:
-            ok = False
-            print(f'{name}: NOT held, only this filler starts nothing there: {ans.get("why")}', file=out)
-    with filler_lock(cfg):
+    ok = True
+    # Nothing is asked before the lock and the record: a run under way could be ending an older give-back, which would
+    # open what was just held, and a stop here would leave machines held that no file names.
+    with filler_lock(cfg, lambda: print('a run of the filler is under way: nothing is held until it ends', file=out,
+                                        flush=True)):
         f = Filler(cfg, world)
-        try:
-            old = f.rooms().get(host) or {}
-            room = {'held': True, 'floorMb': floor, 'release': list(mates), 'stopped': old.get('stopped') or [],
-                    'at': old['at'] if old.get('held') else iso(world.now())}
+        old = f.rooms().get(host) or {}
+        room = {'held': True, 'floorMb': floor, 'holds': old.get('holds') or [], 'stopped': old.get('stopped') or [],
+                'at': old['at'] if old.get('held') else iso(world.now())}
+        holds = f.holds_of(room, mates)
+        on = [h['confirmed'] or h['asked'] for h in holds]
+        for hold in holds:
+            hold['asked'] = True
+        f.save_room(host, room)
+        for hold, was_on in zip(holds, on):
+            name = hold['machine']
+            ans = f.room_ask({'action': 'hold', 'environmentId': hold['environmentId']})
+            if ans.get('state') == 'held':
+                hold['confirmed'] = True
+                whose = '' if ans.get('by') == ROOM_BY else f' (drained by {ans.get("by")}: give-back leaves that on)'
+                print(f'{name}: nothing new starts{whose}', file=out)
+            else:
+                ok = False
+                hold['asked'] = bool(was_on) or ans.get('code') in ROOM_UNCLEAR
+                print(f'{name}: NOT held, only this filler starts nothing there: {ans.get("why")}', file=out)
             f.save_room(host, room)
+        try:
             free = free_host_memory(f, host, room, len(mates) > 1, out)
         except ApiError as e:
             print(f'T3 did not answer, so no (more) jobs were stopped: {e}', file=out)
@@ -9173,7 +9240,7 @@ def free_host_memory(f, host, room, has_guests, out):
     jobs = [(str(c.get('startedAt') or (recs.get(c.get('taskId')) or {}).get('startedAt') or ''), parent, c)
             for parent in f.known_parents() for c in f.ask_parent(parent)['children']
             if c.get('live', c.get('status') not in SETTLED) and not (ours.get(c.get('taskId')) or {}).get('done')
-            and f.machine_of_env(c.get('environmentId')) in room['release']]
+            and f.machine_of_env(c.get('environmentId')) in [h['machine'] for h in room['holds']]]
     for _, parent, c in sorted(jobs, key=lambda x: x[0], reverse=True):
         if free is None or free >= room['floorMb']:
             break
@@ -9211,16 +9278,17 @@ def give_back(cfg, host, world=None, out=None):
     with filler_lock(cfg):
         f = Filler(cfg, world or World(cfg))
         try:
-            room = f.rooms().get(host) or {'floorMb': 0, 'at': iso(f.w.now()), 'stopped': []}
+            room = f.rooms().get(host) or {'floorMb': 0, 'at': iso(f.w.now()), 'holds': [], 'stopped': []}
             jobs = [r['title'] for r in room['stopped']]
-            room.update(held=False, release=list(mates))
+            room['held'] = False
+            f.holds_of(room, mates)         # all of them: asked again, it only makes sure
             f.save_room(host, room)
             left = f.give_back(host, room)
         except ApiError as e:
             print(f'slot-filler: {e}', file=out)
             return 1
         f.save_notes()
-    print(f'{host}: {"not all" if room["release"] else "all"} machines given back; the floor is the config\'s again; '
+    print(f'{host}: {"not all" if room["holds"] else "all"} machines given back; the floor is the config\'s again; '
           f'stopped jobs: {"; ".join(jobs) or "none"}', file=out)
     for why in left:
         print(f'{why}; each run of the filler tries again', file=out)

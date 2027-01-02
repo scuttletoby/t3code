@@ -10500,6 +10500,100 @@ class MakeRoom(Base):
         self.assertEqual(self.w.api.starts, [])
         self.assertIn('room.json is unreadable', '\n'.join(self.log_lines()))
 
+    def refuse(self, action, env, **answer):
+        """The route refuses this action for this machine, until the function it returns is called."""
+        real = self.w.api.room
+
+        def room(body):
+            if body['action'] == action and body.get('environmentId') == env:
+                return dict({'state': 'refused', 'why': 'no'}, **answer)
+            return real(body)
+        self.w.api.room = room
+        return lambda: setattr(self.w.api, 'room', real)
+
+    def test_a_held_machine_is_not_forgotten_over_a_no_such_route(self):
+        self.assertEqual(self.make()[0], 0)
+        mend = self.refuse('release', 'env-wsl', code='older')      # or a link an older T3 does not let in
+        code, out = self.back()
+        self.assertEqual((code, self.w.api.held), (1, {'env-wsl': sf.ROOM_BY}))
+        self.assertIn('pc: not all machines given back', out)
+        self.assertIn('link the machines again', out)
+        mend()
+        self.run_filler()
+        self.assertEqual((self.w.api.held, self.saved('state/room.json')), ({}, {}))
+
+    def test_an_older_t3_is_never_held_so_give_back_is_done_with_it(self):
+        self.w.api.live, self.free = [], 9000
+        self.refuse('hold', 'env-wsl', code='older')
+        self.refuse('release', 'env-wsl', code='older')
+        self.assertIn('wsl: NOT held', self.make()[1])
+        self.assertEqual((self.back()[0], self.saved('state/room.json')), (0, {}))
+        self.assertEqual(self.back()[0], 0)             # and with no record at all
+
+    def test_a_make_room_killed_at_any_point_leaves_no_machine_held_that_nobody_names(self):
+        self.w.api.live, self.free = [], 9000
+        real, ask = sf.filler_lock, self.w.api.room
+
+        def killed(*_):
+            raise Crash()
+        sf.filler_lock = killed
+        self.addCleanup(setattr, sf, 'filler_lock', real)
+        self.assertRaises(Crash, self.make)             # while a run has the lock
+        self.assertEqual(self.w.api.held, {})
+        sf.filler_lock = real
+
+        def dies_at_wsl(body):
+            answer = ask(body)
+            if body.get('environmentId') == 'env-wsl':
+                raise Crash()                           # held there, and killed before the answer
+            return answer
+        self.w.api.room = dies_at_wsl
+        self.assertRaises(Crash, self.make)
+        self.w.api.room = ask
+        mend = self.refuse('release', 'env-wsl', code='older')
+        self.assertEqual(self.back()[0], 1)
+        mend()
+        self.run_filler()
+        self.assertEqual((self.w.api.held, self.saved('state/room.json')), ({}, {}))
+
+    def test_a_give_back_under_way_does_not_open_what_make_room_just_held(self):
+        self.w.api.live, self.free = [], 9000
+        self.old_room(release=['win', 'wsl'])
+        real = sf.filler_lock
+
+        def after_a_run(cfg, *waits):
+            self.run_filler()                           # the run that had the lock finishes an older give-back
+            return real(cfg, *waits)
+        sf.filler_lock = after_a_run
+        self.addCleanup(setattr, sf, 'filler_lock', real)
+        self.assertEqual(self.make()[0], 0)
+        self.assertEqual(self.w.api.held, {'env-win': sf.ROOM_BY, 'env-wsl': sf.ROOM_BY})
+
+    def test_a_machine_renamed_or_dropped_while_held_is_still_released(self):
+        self.w.api.live, self.free = [self.job('new', 3)], 5000
+        self.assertEqual(self.make()[0], 0)
+        self.refuse('release', 'env-win', code='unreachable')
+        self.cfg['machines']['wsl2'] = self.cfg['machines'].pop('wsl')
+        del self.cfg['machines']['win']
+        self.assertEqual(self.back()[0], 1)
+        self.assertEqual(self.w.api.held, {'env-win': sf.ROOM_BY})
+        room = self.saved('state/room.json')['pc']
+        self.assertEqual((self.asked('continue'), room['stopped'], room['release']), (['new'], [], ['win']))
+        self.assertEqual([(h['machine'], h['environmentId'], h['confirmed']) for h in room['holds']],
+                         [('win', 'env-win', True)])
+
+    def test_an_older_kits_room_keeps_each_id_and_names_a_machine_it_has_none_for(self):
+        self.w.api.held = {'env-win': sf.ROOM_BY, 'env-wsl': sf.ROOM_BY, 'env-gone': sf.ROOM_BY}
+        self.old_room(held=True, release=['gone', 'win', 'wsl'])
+        self.run_filler()
+        self.cfg['machines']['wsl2'] = self.cfg['machines'].pop('wsl')
+        room = self.saved('state/room.json')
+        room['pc']['held'] = False
+        self.write('state/room.json', json.dumps(room))
+        self.run_filler()
+        self.assertEqual((self.w.api.held, self.saved('state/room.json')), ({'env-gone': sf.ROOM_BY}, {}))
+        self.assertIn('give-back: gone is not in the config any more', '\n'.join(self.log_lines()))
+
     def old_room(self, *jobs, **room):
         """A room.json as the kit before `holds` wrote it: give-back was asked, and these jobs wait to go on."""
         stopped = [{'taskId': self.tid(n), 'parentThreadId': 'thread-orch', 'machine': 'wsl', 'title': f'job {n}',
