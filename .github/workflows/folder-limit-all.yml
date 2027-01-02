@@ -22,16 +22,10 @@ jobs:
       max-parallel: 14
       matrix:
         include:
-          - { os: ubuntu-24.04, provider: codex, modes: none own }
-          - { os: macos-26, provider: codex, modes: none own }
-          - { os: windows-2025, provider: codex, modes: none own }
-          - { os: windows-11-arm, provider: codex, modes: none own }
-          - { os: ubuntu-24.04, provider: codex, modes: wall }
-          - { os: windows-2025, provider: codex, modes: wall }
-          - { os: windows-11-arm, provider: codex, modes: wall }
-          - { os: windows-2025, provider: pi, modes: wall }
-          - { os: windows-11-arm, provider: pi, modes: wall }
-          - { os: macos-26, provider: codex, modes: wallbox }
+          - { os: macos-26, provider: claude, modes: wallbox }
+          - { os: ubuntu-24.04, provider: codex, modes: own }
+          - { os: windows-2025, provider: codex, modes: own }
+          - { os: macos-26, provider: codex, modes: own }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

@@ -109,7 +109,7 @@ const starts = {
     return {
       file: native(/claude-code[^/]*\/(bin\/)?claude(\.exe)?$/),
       args: ["-p", "--output-format", "json", "--permission-mode", "bypassPermissions", "--model", "claude-opus-5-5", "--setting-sources", "project,local", "--strict-mcp-config", "--mcp-config", JSON.stringify({ mcpServers: { lab: mcpCommand } }), "--settings", JSON.stringify(settings), prompt],
-      env: { CLAUDE_CONFIG_DIR: path.join(home, "claude"), ANTHROPIC_BASE_URL: base, ANTHROPIC_API_KEY: "lab-key", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1", ENABLE_TOOL_SEARCH: "false" },
+      env: { CLAUDE_CONFIG_DIR: path.join(home, "claude"), ANTHROPIC_BASE_URL: base, ANTHROPIC_API_KEY: "lab-key", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1", ENABLE_TOOL_SEARCH: "false", ...(who ? { CLAUDE_CODE_TMPDIR: path.join(who.home, "tmp") } : {}) },
     };
   },
   codex(home, prompt) {
