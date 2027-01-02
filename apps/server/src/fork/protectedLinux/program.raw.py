@@ -690,7 +690,8 @@ Environment=HOME={home}
 # The shell is the program of the unit, so a system with SELinux does not refuse files of the home.
 ExecStart=/bin/bash -c 'exec /bin/bash "$HOME/start"'
 # What runs is looked at, not only what this file says. A bad answer ends the unit.
-# systemd starts even a "+" program inside RootDirectory. From in there the look would see only what the agents see.
+# It looks from the computer: systemd would start even a "+" program inside RootDirectory and the mounts of this unit.
+RootDirectoryStartOnly=yes
 ExecStartPost=+/usr/bin/nsenter --target 1 --mount -- {look}
 # Only what is listed here exists for the agents: everything else has no name at all.
 RootDirectory={root}
@@ -770,7 +771,7 @@ def assert_unit(record):
     if profile() and text_of(PROFILE) != profile():
         raise Refuse("setup-not-finished", "changed or missing: " + PROFILE)
     # What systemd will really do, after every addition from elsewhere.
-    want = {"FragmentPath": UNITS + FREE, "NeedDaemonReload": "no", "User": ACCOUNT, "Group": ACCOUNT, "SupplementaryGroups": "", "DynamicUser": "no", "RootDirectory": ROOT, "RootImage": "",
+    want = {"FragmentPath": UNITS + FREE, "NeedDaemonReload": "no", "User": ACCOUNT, "Group": ACCOUNT, "SupplementaryGroups": "", "DynamicUser": "no", "RootDirectory": ROOT, "RootDirectoryStartOnly": "yes", "RootImage": "",
             "NoNewPrivileges": "yes", "CapabilityBoundingSet": "", "AmbientCapabilities": "", "PrivateTmp": "yes", "PrivateDevices": "yes", "PrivateIPC": "yes", "ProtectProc": "invisible",
             "ProtectControlGroups": "yes", "Type": "exec", "KillMode": "control-group", "Delegate": "no", "BindPaths": HOME + ":" + HOME + ":rbind"}
     lists = {"RestrictAddressFamilies": "AF_INET AF_INET6 AF_UNIX AF_NETLINK"}
