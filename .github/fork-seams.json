@@ -130,6 +130,10 @@
       "lines": 2,
       "gone": 2
     },
+    "apps/server/src/auth/McpOAuth.ts": {
+      "lines": 1,
+      "gone": 1
+    },
     "packages/shared/src/serverSettings.ts": {
       "lines": 1,
       "gone": 1
@@ -211,8 +215,8 @@
       "gone": 12
     },
     "apps/server/src/server.ts": {
-      "lines": 9,
-      "gone": 6
+      "lines": 10,
+      "gone": 7
     },
     "apps/server/src/serverRuntimeStartup.ts": {
       "lines": 6,

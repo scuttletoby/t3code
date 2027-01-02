@@ -1,0 +1,4 @@
+{
+  "why": "One import line, which replaces upstream's: the outside client tag comes from fork/lazyMcpHttpServer.ts, which has it under upstream's key, because importing it from mcp/McpHttpServer.ts loads every tool at boot again (NF10).",
+  "added": ["import * as McpHttpServer from \"../fork/lazyMcpHttpServer.ts\";"]
+}

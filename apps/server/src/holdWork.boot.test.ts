@@ -191,6 +191,7 @@ const childEnv = (
 });
 
 interface Boot {
+  readonly port: number;
   readonly child: NodeChildProcess.ChildProcess;
   readonly output: () => string;
   readonly exited: () => boolean;
@@ -232,7 +233,7 @@ const boot = async (
     exited = true;
     children.delete(child);
   });
-  return { child, output: () => output, exited: () => exited };
+  return { port, child, output: () => output, exited: () => exited };
 };
 
 // quarantine: #1838 Windows ends a process at once on SIGTERM, so nothing runs at its shutdown.
@@ -292,7 +293,10 @@ const when = (what: string, started: Boot, dir: string, check: () => boolean) =>
     probe();
   });
 
-/** Waits until the server listens: it writes its runtime file with its own pid. */
+/**
+ * Waits until the server listens: it writes its runtime file with its own pid. Then one request to
+ * /mcp, answered once its tools are loaded (fork/lazyMcpHttpServer.ts), so the boot has their spans.
+ */
 const ready = async (root: string, started: Boot) => {
   const stateDir = NodePath.join(root, "t3", "userdata");
   const runtimePath = NodePath.join(stateDir, "server-runtime.json");
@@ -307,6 +311,9 @@ const ready = async (root: string, started: Boot) => {
     }
   };
   await when("server-runtime.json", started, stateDir, () => read()?.pid === started.child.pid);
+  // oxlint-disable-next-line effecttsgo/global-fetch -- One request to the child server, outside any Effect runtime.
+  const response = await fetch(`http://127.0.0.1:${started.port}/mcp`, { method: "POST" });
+  expect(response.status).toBe(401);
   return read() ?? {};
 };
 
