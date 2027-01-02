@@ -1,4 +1,4 @@
-"""offsitebackup.cli: init, run and verify (fork-kit/offsite-backup/README.md).
+"""offsitebackup.cli: init, run, verify and login-check (fork-kit/offsite-backup/README.md).
 
 run    one backup: the newest snapshot of each configured mount, bound read-only over that mount in a private mount
        namespace, then `restic backup` of the configured paths with an upload limit. Refuses a snapshot older than
@@ -7,11 +7,13 @@ run    one backup: the newest snapshot of each configured mount, bound read-only
 verify restore the verifyPaths of the newest backup to a temporary folder, compare sha256 with the snapshot it was
        made from, open each restored SQLite database (quick_check) and read each .sql.gz dump to its end.
 init   create the repository (once, by hand).
+login-check  read one small item of the repository with the backup's login; tell the alert channel once when that fails
+       and once when it works again (login.py). Never a backup: no stamp.
 Plain Python 3 standard library; runs as root.
 """
 import contextlib, datetime, fcntl, gzip, hashlib, json, os, re, shutil, sqlite3, stat, struct, subprocess, sys, tempfile, time
 
-from . import config
+from . import config, login
 
 RESTIC = 'restic'          # tests point these at fakes
 UNSHARE = 'unshare'
@@ -324,7 +326,7 @@ def cmd_verify(cfg, paths):
 
 
 def main(argv):
-    if not argv or argv[0] not in ('init', 'run', 'verify'):
+    if not argv or argv[0] not in ('init', 'run', 'verify', 'login-check'):
         print(__doc__, file=sys.stderr)
         return 2
     try:
@@ -336,4 +338,6 @@ def main(argv):
         return cmd_run(cfg)
     if argv[0] == 'verify':
         return cmd_verify(cfg, argv[1:])
+    if argv[0] == 'login-check':
+        return login.check(cfg, [RESTIC], restic_env(cfg), say)
     return subprocess.call([RESTIC, 'init'], env=restic_env(cfg))

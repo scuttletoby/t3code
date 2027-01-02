@@ -1,0 +1,10 @@
+[Unit]
+Description=Does the off-site backup's storage login still work (fork-kit offsite-backup)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/offsite-backup/current/bin/offsite-backup login-check
+# three tries of 60 s with two pauses of 30 s, and the alert command (at most 120 s), with room
+TimeoutStartSec=10min

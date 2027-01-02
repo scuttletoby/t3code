@@ -1,0 +1,5 @@
+- Change: offsite-backup kit: `offsite-backup login-check` reads one small item of the off-site repository each day, hours before the backup, and tells the alert channel once when the storage login is rejected, the storage cannot be reached or the repository cannot be read, and once when it works again.
+- Why: a backup can succeed and the login expire later that day; the first warning was the next failed backup (#3257).
+- Setting: the timer `offsite-backup-login-check.timer`, installed by hand
+- Default: off
+- PR: [#3257](https://github.com/scuttletoby/t3code/issues/3257)

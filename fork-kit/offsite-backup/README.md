@@ -62,6 +62,38 @@ Run it from the systemd units in [systemd/](systemd/) (daily, `Persistent=true`)
 unit, which `unit-watch` alerts on. A missed run (timer off, machine off, stuck) is caught by update-policy's
 `baseline.backups` check: add `{"path": "<stampFile>", "maxHours": 30}`.
 
+## The login check
+
+A backup can succeed and the storage login end later that day. `offsite-backup login-check` reads one small item, the
+repository's `config`, with the backup's own settings, so a dead login is known hours before the next backup. Its
+units are `offsite-backup-login-check.{service,timer}` in [systemd/](systemd/): daily at 17:00, for the backup at
+01:20 (a machine with another backup time moves both).
+
+It makes at most three tries of 60 seconds, 30 seconds apart; a rejected login is an answer and is not tried again.
+It tells the machine's [alert channel](../common/README.md#the-alert-channel):
+
+| Event             | Means                                                                              |
+| ----------------- | ---------------------------------------------------------------------------------- |
+| `login-rejected`  | the storage refused the login: sign in again                                       |
+| `login-network`   | no answer in time, no network, or the storage is busy or down                      |
+| `login-other`     | neither: for example the repository password, the settings or a missing repository |
+| `login-recovered` | the repository can be read again after one of these was told                       |
+
+Each kind is told once until the check works again. The messages and the journal never quote restic or rclone: their
+errors name the storage. To see them, run `restic cat config --no-lock` by hand with the same settings.
+
+| Case                          | What happens                                                                                                 |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Runs again, still failing     | Already told: a journal line, exit 0.                                                                        |
+| Two checks at once            | The second stops, exit 0. A backup that runs is not disturbed: the check takes none of its locks.            |
+| Stops half-way                | Nothing is kept until an alert was sent, so the next check tells (at worst a second time, never not at all). |
+| The alert cannot be sent      | Exit 1 (a failed unit, which `unit-watch` sees); the next check tries again.                                 |
+| No usable `alert` section     | Exit 2 before any read: nobody would be told.                                                                |
+| No state yet, or a broken one | Starts as "nothing told".                                                                                    |
+
+The check runs on Linux only; elsewhere it refuses and says so. It is never a backup: it does not write `stampFile` or change the backup's schedule. What was told is kept in
+`login-check.json` beside `stampFile`, only while a failure lasts.
+
 ## Prove a restore
 
 `offsite-backup verify [path ...]` restores the paths (default `verifyPaths`) of the newest backup into a

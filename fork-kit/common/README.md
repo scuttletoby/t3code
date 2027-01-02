@@ -66,7 +66,7 @@ one in use and the one before it stay. fork-align's `userKits` runs all of them 
 One command per machine that every kit with something to say runs: the machine file's `"alert"` section, read
 by [alert.py](alert.py). A kit that alerts (today [update-policy](../update-policy/README.md), for restarts, drift,
 exposure, failed logins, new ports, full disks and missed backups, [cleaner](../cleaner/README.md), for a failed daily run, [heartbeat](../heartbeat/README.md),
-when T3 stops answering or its supervisor has an event nobody acted on, and [clock](../clock/README.md), when the clock is wrong) uses it unless its own section names a
+when T3 stops answering or its supervisor has an event nobody acted on, [clock](../clock/README.md), when the clock is wrong, and [offsite-backup](../offsite-backup/README.md), when the storage login stops working) uses it unless its own section names a
 command of its own (`alertCommand`), which wins, so a file from before the channel works as before. With neither,
 the kit's alerts go only to the journal, and the kit's daily check reports the missing channel.
 
