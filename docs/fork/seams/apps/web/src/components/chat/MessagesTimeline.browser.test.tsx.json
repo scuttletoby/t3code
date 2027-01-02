@@ -1,0 +1,9 @@
+{
+  "why": "#3442: \"stays at the end when a shorter question reveals an unmeasured earlier reply\" judges what each frame painted (fork/insetSettlePin/testEndDistance). Upstream's own readings, taken in the scroll event, count Legend List's invisible scroll spacer and failed at random. Drop these lines when upstream's test no longer reads scrollHeight there.",
+  "added": [
+    "import { recordEndDistances } from \"../fork/insetSettlePin/testEndDistance\";",
+    "const shown = recordEndDistances(viewport, \"Previous result.\");",
+    "await vi.waitFor(() => expect(shown.length).toBeGreaterThan(0));",
+    "shortfalls.splice(0, shortfalls.length, ...shown); // Fork: judge painted frames, not the scroll spacer"
+  ]
+}
