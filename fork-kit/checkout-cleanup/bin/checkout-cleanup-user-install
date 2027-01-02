@@ -6,8 +6,9 @@
 
 Copies the tool to ~/.local/share/fork-kit/checkout-cleanup, where the machine's event sources run it
 (`checkout-cleanup event ...`). It starts no timer: a daily job that an earlier install started (a systemd user timer,
-a launchd agent, a scheduled task) is stopped and its files removed. The new copy first does a dry run with the same
-settings beside the old one: refused, and nothing is installed. Then the whole folder is switched; an error puts the
+a launchd agent, a scheduled task) is stopped and its files removed. The new copy is first asked, beside the old one,
+to read the same settings and T3's databases (`check`: no scan of the checkouts, which takes minutes on a large
+machine): refused, and nothing is installed. Then the whole folder is switched; an error puts the
 old one back. Run again: updates the copy. --uninstall takes the copy (and any old job) away and leaves the settings and the log. No root.
 Exit 0 done, 2 an error.
 """
@@ -82,16 +83,18 @@ def install(config, home, platform=sys.platform, run=subprocess.run):
     tail = ['--config', os.path.abspath(os.path.expanduser(config))] if config else []
     with user_kit.Install(dest) as kit:
         tool = os.path.join(kit.stage(FILES), 'bin', 'checkout-cleanup')
-        dry = call([python, '-I', '-B', tool, 'run', *tail, '--dry-run'], must=False, run=run)
-        if dry.returncode not in (0, 1):
-            raise Refused(f'the dry run refused, nothing installed: {dry.stderr.strip()[:500]}')
+        check = call([python, '-I', '-B', tool, 'check', *tail], must=False, run=run)
+        if check.returncode:
+            raise Refused(f'the new copy refused, nothing installed: {(check.stderr or check.stdout).strip()[:500]}')
         kit.switch()
     removed = remove_old_job(platform, home, run)
-    print(dry.stdout, end='')
-    command = subprocess.list2cmdline([python, '-I', '-B', os.path.join(dest, 'bin', 'checkout-cleanup'), 'event', *tail])
+    print(check.stdout, end='')
+    installed = [python, '-I', '-B', os.path.join(dest, 'bin', 'checkout-cleanup')]
+    command = subprocess.list2cmdline([*installed, 'event', *tail])
+    look = subprocess.list2cmdline([*installed, 'run', '--dry-run', *tail])
     print(f'installed in {dest}{"; the old daily job is removed" if removed else ""}. No timer: the machine\'s event '
-          f'sources run `{command} --thread ID | --path FOLDER | --branch NAME`; the first run deletes what the dry '
-          'run above names')
+          f'sources run `{command} --thread ID | --path FOLDER | --branch NAME`; see '
+          f'first what a run would delete: `{look}`')
 
 
 def uninstall(home, platform=sys.platform, run=subprocess.run):
