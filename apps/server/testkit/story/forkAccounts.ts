@@ -3,6 +3,7 @@
  * messages and resume stopped threads over them, on a scheduler the story ticks.
  */
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { assert } from "@effect/vitest";
 import {
   ProviderDriverKind,
   ProviderInstanceId,
@@ -10,7 +11,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import type * as Context from "effect/Context";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -18,6 +19,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 
+import * as ThreadQueueGate from "../../src/fork/threadQueueGate.ts";
 import * as UsageHold from "../../src/fork/usageHold.ts";
 import * as Orchestrator from "../../src/orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../src/orchestration-v2/ProjectionStore.ts";
@@ -164,6 +166,14 @@ export function forkAccounts(options: { readonly autoResume?: boolean } = {}) {
       act(
         `records ${can ? "readable" : "unreadable"}`,
         Effect.sync(() => void (can ? unreadable.delete(threadId) : unreadable.add(threadId))),
+      ),
+    /** Whether automatic resumes on the account wait for a typed message now (limitResumeTurn.ts). */
+    resumesWait: (instance: string, expected: boolean): Step =>
+      act(
+        `resumes on ${instance} ${expected ? "wait" : "may go"}`,
+        Effect.suspend(() =>
+          Context.get(runtime!, ThreadQueueGate.ThreadQueueGate).typedFirst(new Set([instance])),
+        ).pipe(Effect.map((waits) => assert.equal(waits, expected))),
       ),
     /** The server's periodic work runs once. */
     tick: act("tick", tick),

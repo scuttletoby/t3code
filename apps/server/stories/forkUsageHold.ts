@@ -130,7 +130,10 @@ export function usageHoldStories() {
         ...accounts.later("1 minute"),
         Story.turnStarts(good, "typed"),
         done(good),
+        // The unreadable message is due too: resumes let it go first, for 30 seconds only.
+        accounts.resumesWait("codex", since === "while it waits"),
         ...accounts.later("30 seconds"),
+        accounts.resumesWait("codex", false),
         Story.turnStarts(resumes, "Continue where you left off."),
         done(resumes),
         Story.runs(bad, ["completed", "queued"]),
