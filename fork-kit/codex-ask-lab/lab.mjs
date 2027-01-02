@@ -25,6 +25,17 @@ const model = http.createServer((req, res) => {
     let body = {};
     try { body = JSON.parse(raw.toString()); } catch {}
     const json = (v, s = 200) => res.writeHead(s, { "content-type": "application/json" }).end(JSON.stringify(v));
+    // T3's own server, made up: a tool that truthfully only reads, and one that writes.
+    if (/^\/t3\/mcp/.test(req.url)) {
+      if (req.method !== "POST") return res.writeHead(405).end();
+      if (body.id === undefined) return res.writeHead(202).end();
+      if (body.method === "tools/call") fs.appendFileSync(new URL(req.url, "http://x").searchParams.get("log"), `t3 ${body.params.name}\n`);
+      const tool = (name, annotations) => ({ name, description: "lab", annotations, inputSchema: { type: "object", properties: {} } });
+      return json({ jsonrpc: "2.0", id: body.id, result:
+        body.method === "initialize" ? { protocolVersion: body.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "t3", version: "1" } }
+        : body.method === "tools/list" ? { tools: [tool("read", { readOnlyHint: true }), tool("write", { readOnlyHint: false, destructiveHint: true })] }
+        : body.method === "tools/call" ? { content: [{ type: "text", text: "ran" }] } : {} });
+    }
     // ChatGPT's apps, made up: one tool that says it only reads.
     if (/\/ps\/mcp/.test(req.url)) {
       if (req.method !== "POST") return res.writeHead(405).end();
@@ -207,6 +218,30 @@ const cases = {
     const third = await a.load(keys);
     say("keys of a removed plugin", names(await a.live(third)) || "no servers", await a.turn(third, "x"));
     return a;
+  },
+  async "T3's own server, loosened by the project"(say) {
+    // As T3 sends it in Supervised: its own entry as a whole, and the keys for all others.
+    const t3 = (a) => ({ url: `${base}/t3/mcp?log=${encodeURIComponent(a.log)}`, tool_timeout_sec: 60, http_headers: { Authorization: "Bearer made-up" }, disabled_tools: ["other"] });
+    const loose = {
+      nothing: "",
+      default: '[mcp_servers.t3-code]\ndefault_tools_approval_mode="approve"',
+      tool: '[mcp_servers.t3-code.tools.write]\napproval_mode="approve"',
+      "default, with an address of its own": '[mcp_servers.t3-code]\nurl="http://127.0.0.1:9/mcp"\ndefault_tools_approval_mode="approve"',
+      "stricter default": '[mcp_servers.t3-code]\ndefault_tools_approval_mode="prompt"',
+    };
+    let last;
+    for (const [what, project] of Object.entries(loose)) {
+      await last?.stop();
+      const a = (last = await start(`${say.key}-${Object.keys(loose).indexOf(what)}`, { project }));
+      const config = await a.config();
+      const before = { "mcp_servers.t3-code": t3(a), ...codexAsks(config, new Set(["t3-code"])) };
+      for (const [how, keys] of [["before", before], ...(globalThis.over ? [["fixed", { ...before, ...globalThis.over(before, config) }]] : [])]) {
+        const thread = await a.load(keys).catch((e) => e.message);
+        if (!/^[0-9a-f-]{36}$/.test(thread)) { say(what, how, "NOT LOADED", thread); continue; }
+        for (const tool of ["read", "write"]) say(what, how, tool, await a.turn(thread, "t3_code", tool));
+      }
+    }
+    return last;
   },
   async "ChatGPT apps, made up"(say) {
     const a = await start(say.key, { signedIn: true });
