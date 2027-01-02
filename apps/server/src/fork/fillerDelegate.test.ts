@@ -58,9 +58,11 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecovery from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
+import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -1779,9 +1781,11 @@ describe("a slot filler start on the real orchestrator", () => {
       Effect.map((records) => records.runs),
     );
   /** A thread whose first turn is over; `during` runs while it goes. */
-  const idleThread = Effect.fn("test.idleThread")(function* (
+  const idleThread = Effect.fn("test.idleThread")(function* <R = never>(
     threadId: ThreadId,
-    during?: (run: OrchestrationV2Run) => Effect.Effect<unknown, Orchestrator.OrchestratorV2Error>,
+    during?: (
+      run: OrchestrationV2Run,
+    ) => Effect.Effect<unknown, Orchestrator.OrchestratorV2Error, R>,
     delegated = false,
   ) {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1923,6 +1927,255 @@ describe("a slot filler start on the real orchestrator", () => {
       },
     });
   });
+
+  /** The server's own tools over the real orchestrator; `sentThere`: what a linked machine was sent. */
+  const layerRealTools = (sentThere: Array<unknown>) =>
+    McpHttpServer.layerOrchestratorToolkit.pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provide(
+        Layer.mock(PeerForwarding.PeerForwarding)({
+          call: (_scope, _tool, _environment, params) =>
+            Effect.sync(() => {
+              sentThere.push(params);
+              return {
+                threadId: "thread:stopped",
+                messageId: "message:continue",
+                runId: "run:there",
+                status: "running",
+                delivery: "started",
+              } as never;
+            }),
+        }),
+      ),
+      Layer.provideMerge(
+        McpToolkitSupport.makeMcpTestBaseLayer({
+          name: "filler-continue",
+          adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([adapter]),
+        }),
+      ),
+    );
+  /** A child of the parent's run `run`, here or on a linked machine, that make-room stopped. */
+  const { commandId: stoppedCommandId, taskId: stoppedTaskId } = FillerDelegate.fillerCommands(
+    parentId,
+    "item-1:1",
+  )[0]!;
+  const stoppedChild = Effect.fn("test.stoppedChild")(function* (
+    run: OrchestrationV2Run,
+    linked: boolean,
+  ) {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const taskId = stoppedTaskId;
+    const asked = {
+      commandId: stoppedCommandId,
+      parentThreadId: parentId,
+      parentRunId: run.id,
+      parentNodeId: run.rootNodeId!,
+      task: "Read the brief.",
+      modelSelection,
+      completionWake: "always",
+    } as const;
+    if (linked) {
+      yield* orchestrator.dispatch({
+        ...asked,
+        type: "delegated_task.remote.request",
+        driver: ProviderDriverKind.make("codex"),
+        remoteChild: {
+          environmentId: EnvironmentId.make("env:pc"),
+          threadId: ThreadId.make("thread:stopped"),
+          label: "PC",
+          runId: RunId.make("run:stopped"),
+        },
+      });
+      yield* orchestrator.dispatch({
+        type: "delegated_task.remote.complete",
+        commandId: CommandId.make("command:make-room-stops"),
+        parentThreadId: parentId,
+        taskId,
+        status: "interrupted",
+        result: "stopped",
+      });
+      return;
+    }
+    yield* orchestrator.dispatch({
+      ...asked,
+      type: "delegated_task.request",
+      createdBy: "agent",
+      creationSource: "mcp",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+    });
+    const { subagents, turnItems } = yield* orchestrator.getThreadRecords(parentId, [
+      "subagents",
+      "turnItems",
+    ]);
+    const child = subagents.find((candidate) => candidate.id === taskId)!;
+    const item = turnItems.find((one) => one.type === "subagent" && one.subagentId === taskId)!;
+    const childRun = (yield* runsOf(child.childThreadId!))[0]!;
+    const now = yield* DateTime.now;
+    const ended = { status: "interrupted", completedAt: now } as const;
+    const at = { driver: child.driver, providerInstanceId: instanceId, occurredAt: now };
+    yield* sink.write({
+      commandId: CommandId.make("command:make-room-stops"),
+      events: [
+        {
+          ...at,
+          id: EventId.make("event:child-run-stops"),
+          type: "run.updated",
+          threadId: childRun.threadId,
+          runId: childRun.id,
+          payload: { ...childRun, ...ended, startedAt: now },
+        },
+        {
+          ...at,
+          id: EventId.make("event:child-stops"),
+          type: "subagent.updated",
+          threadId: parentId,
+          nodeId: taskId,
+          payload: { ...child, ...ended, result: "stopped" },
+        },
+        {
+          ...at,
+          id: EventId.make("event:child-item-stops"),
+          type: "turn-item.updated",
+          threadId: parentId,
+          payload: { ...item, ...ended, updatedAt: now } as never,
+        },
+      ],
+    });
+  }, Effect.orDie);
+  const continueStopped = {
+    action: "continue",
+    parentThreadId: parentId,
+    taskId: stoppedTaskId,
+    requestId: `room-${"0123456789abcdef".repeat(2)}`,
+    message: "go on",
+  };
+
+  it.effect.each([
+    { where: "here", linked: false, next: "idle" },
+    { where: "on a linked machine", linked: true, next: "idle" },
+    { where: "on a linked machine", linked: true, next: "queued" },
+  ])(
+    "make-room: a child $where goes on while its parent is $next, as one task, with no turn of it",
+    ({ linked, next }) => {
+      const sentThere: Array<unknown> = [];
+      return provided(
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          yield* idleThread(parentId, (run) => stoppedChild(run, linked));
+          if (next === "queued") {
+            const [ended] = yield* runsOf(parentId);
+            const id = RunId.make("run:next");
+            yield* (yield* EventSink.EventSinkV2).write({
+              commandId: CommandId.make("command:next"),
+              events: [
+                {
+                  id: EventId.make("event:next"),
+                  type: "run.created",
+                  threadId: parentId,
+                  runId: id,
+                  providerInstanceId: instanceId,
+                  occurredAt: yield* DateTime.now,
+                  payload: {
+                    ...ended!,
+                    id,
+                    ordinal: ended!.ordinal + 1,
+                    status: "queued",
+                    startedAt: null,
+                    completedAt: null,
+                  },
+                },
+              ],
+            });
+          }
+          const shell = yield* orchestrator.getThreadShell(parentId);
+          expect([shell?.activeRunId, shell?.status]).toEqual([
+            null,
+            next === "idle" ? "completed" : "queued",
+          ]);
+          const sent: Array<OrchestrationV2ServerCommand> = [];
+          const server = yield* serveReal(sent, yield* McpServer.McpServer);
+          // The id an older filler sent: T3's own task ids pass no request id check.
+          const raw = { ...continueStopped, requestId: `room-${stoppedTaskId}` };
+          expect((yield* server.room(operate, raw)).status).toBe(400);
+          const first = yield* server.room(operate, continueStopped);
+          expect(JSON.parse(first.text)).toMatchObject({ state: "continued" });
+          const again = yield* server.room(operate, continueStopped);
+          expect(JSON.parse(again.text)).toEqual(JSON.parse(first.text));
+          const { subagents } = yield* orchestrator.getThreadRecords(parentId, ["subagents"]);
+          expect(subagents.map((task) => task.id)).toEqual([
+            stoppedTaskId,
+            JSON.parse(first.text).taskId,
+          ]);
+          expect(sentThere).toHaveLength(linked ? 2 : 0);
+          if (!linked) expect(yield* runsOf(subagents[0]!.childThreadId!)).toHaveLength(2);
+          // The parent got no message and no run.
+          expect(sent).toEqual([]);
+          expect(yield* runsOf(parentId)).toHaveLength(next === "idle" ? 1 : 2);
+        }).pipe(Effect.provide(layerRealTools(sentThere))),
+      );
+    },
+  );
+
+  it.effect(
+    "make-room: under a stopped parent a child goes on, under a settled one it does not",
+    () => {
+      const sentThere: Array<unknown> = [];
+      return provided(
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const sink = yield* EventSink.EventSinkV2;
+          yield* idleThread(parentId, (run) => stoppedChild(run, true));
+          // A person stopped that run: the linked record takes nothing more under it.
+          const [stopped] = yield* runsOf(parentId);
+          const now = yield* DateTime.now;
+          yield* sink.write({
+            commandId: CommandId.make("command:person-stops"),
+            events: [
+              {
+                id: EventId.make("event:person-stops"),
+                type: "run.updated",
+                threadId: parentId,
+                runId: stopped!.id,
+                providerInstanceId: instanceId,
+                occurredAt: now,
+                payload: { ...stopped!, status: "interrupted" },
+              },
+            ],
+          });
+          const sent: Array<OrchestrationV2ServerCommand> = [];
+          const server = yield* serveReal(sent, yield* McpServer.McpServer);
+          yield* orchestrator.dispatch({
+            type: "thread.settle",
+            threadId: parentId,
+            commandId: CommandId.make("command:settle"),
+          });
+          const settled = yield* server.room(operate, continueStopped);
+          expect(JSON.parse(settled.text).code).toBe("thread_not_sendable");
+          expect([sent, sentThere]).toEqual([[], []]);
+          yield* orchestrator.dispatch({
+            type: "thread.unsettle",
+            reason: "user",
+            threadId: parentId,
+            commandId: CommandId.make("command:unsettle"),
+          });
+          const continued = yield* server.room(operate, continueStopped);
+          expect(JSON.parse(continued.text)).toMatchObject({ state: "continued" });
+          // Woken for its run only: released with no turn.
+          expect(sent.map((command) => command.type)).toEqual([
+            "message.dispatch",
+            "prepared-run.release",
+          ]);
+          expect((yield* runsOf(parentId)).map((run) => run.status)).toEqual([
+            "interrupted",
+            "completed",
+          ]);
+          expect(sentThere).toHaveLength(1);
+        }).pipe(Effect.provide(layerRealTools(sentThere))),
+      );
+    },
+  );
 
   it.effect("counts local runs and linked children of other parents only on request", () =>
     provided(

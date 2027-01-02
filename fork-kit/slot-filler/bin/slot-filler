@@ -8918,11 +8918,12 @@ class Filler:
         a new task of the parent, so the started record moves to that task."""
         old, parent = rec['taskId'], rec['parentThreadId']
         try:
-            kids = self.w.api.children(parent).get('children') or []
+            got = self.w.api.children(parent)
         except ApiError as e:
             if e.code != 'parent_missing':
                 return str(e)
-            kids = []
+            got = {}
+        kids, settled = got.get('children') or [], got.get('parentSettled') is True
         kid = next((c for c in kids if c.get('taskId') == old), None)
         if kid is not None:
             if kid.get('live', kid.get('status') not in SETTLED):
@@ -8940,13 +8941,13 @@ class Filler:
                             write_json(path, dict(started, taskId=ans['taskId']))
                 self.log(f'give-back: "{rec["title"]}" goes on on {rec["machine"]} as task {ans["taskId"]}')
                 return None
-            if ans.get('code') not in ('not_found', 'parent_missing'):
+            if ans.get('code') not in ('not_found', 'parent_missing') + ('thread_not_sendable',) * settled:
                 return str(ans.get('message') or ans.get('why') or ans.get('code'))[:200]
         told = self.tell(room_rid('room-lost', old), self.cfg['parentThreadId'],
                          f'[slot filler] "{rec["title"]}", which make-room stopped on {host}, cannot go on: its parent '
-                         f'thread {parent} is gone. Its thread and worktree on {rec["machine"]} keep the work: queue it '
+                         f'thread {parent} is {"settled" if settled else "gone"}. Its thread and worktree on {rec["machine"]} keep the work: queue it '
                          'again there.')
-        return None if told else 'its parent thread is gone, and nobody could be told yet'
+        return None if told else 'its parent thread is gone or settled, and nobody could be told yet'
 
     def give_back(self, host, room):
         """Undoes a make-room as far as it goes now, each step saved: [what is still open]. Every run tries that

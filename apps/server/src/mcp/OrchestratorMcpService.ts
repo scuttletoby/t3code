@@ -171,6 +171,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as DelegateChecks from "../fork/delegateChecks.ts";
+import * as ForkFillerParentRun from "../fork/fillerParentRun.ts"; // Fork: the slot filler's give-back
 import * as HeldMessages from "../fork/heldMessages.ts"; // Fork: agent slots
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
@@ -1781,6 +1782,7 @@ const make = Effect.gen(function* () {
             ? Effect.void
             : Effect.fail(notActive),
         ),
+        ForkFillerParentRun.orEndedRun(threadManagement, parent), // Fork: a child make-room stopped goes on
       );
     }
     return parent.thread.archivedAt !== null ||

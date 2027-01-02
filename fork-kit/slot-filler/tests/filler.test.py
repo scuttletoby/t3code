@@ -163,7 +163,7 @@ class FakeApi:
         self.room_asks.append(body)
         action = body['action']
         if action in ('stop', 'continue', 'first-turn'):
-            child = next(c for c in self.live if c['taskId'] == body['taskId'])
+            child = next(c for kids in (self.live, *self.own.values()) for c in kids if c['taskId'] == body['taskId'])
             env = child['environmentId']
             if env in self.rooms_down:
                 raise sf.ApiError('POST /api/fork/delegate/room: timed out')
@@ -179,6 +179,8 @@ class FakeApi:
                 return {'state': 'stopped'}
             if not REQUEST_ID.fullmatch(body['requestId']):
                 return {'state': 'refused', 'code': 'bad_request', 'message': 'body must be ...'}
+            if body['parentThreadId'] in self.settled_ids:
+                return {'state': 'refused', 'code': 'thread_not_sendable', 'message': 'settled'}
             if self.held.get(env):
                 return {'state': 'refused', 'code': 'slots_full', 'message': 'drained'}
             if body['requestId'] not in self.by_request:
@@ -10520,19 +10522,22 @@ class MakeRoom(Base):
         self.assertEqual((self.asked('continue'), self.saved('state/room.json')), (['new', 'new'], {}))
         self.assertEqual([c['taskId'] for c in self.w.api.live if c['live']], [self.tid('new') + '-on'])
 
-    def test_a_job_whose_parent_is_gone_stays_until_the_orchestrator_is_told(self):
-        self.old_room('new')
+    def test_a_job_whose_parent_is_gone_or_settled_stays_until_the_orchestrator_is_told(self):
+        self.old_room('new', 'mid')
         room = self.saved('state/room.json')
-        room['pc']['stopped'][0].update(parentThreadId='thread-gone', told=True)
+        for rec, parent in zip(room['pc']['stopped'], ('thread-gone', 'thread-settled')):
+            rec.update(parentThreadId=parent, told=True)
         self.write('state/room.json', json.dumps(room))
-        self.w.api.gone, self.w.api.notify_refuse = {'thread-gone'}, 'slots_full'
+        self.w.api.gone, self.w.api.settled_ids, self.w.api.notify_refuse = {'thread-gone'}, {'thread-settled'}, 'slots_full'
+        self.w.api.own['thread-settled'] = [self.job('mid', 2, live=False, status='interrupted')]
         self.run_filler()
-        self.assertEqual([r['title'] for r in self.saved('state/room.json')['pc']['stopped']], ['job new'])
+        self.assertEqual([r['title'] for r in self.saved('state/room.json')['pc']['stopped']], ['job new', 'job mid'])
         self.w.api.notify_refuse = None
         self.run_filler()
         self.run_filler()
-        self.assertEqual([to for to, _, text in self.w.api.notified
-                          if 'cannot go on: its parent thread thread-gone' in text], ['thread-orch'])
+        self.assertEqual([(to, text.split('its parent thread ')[1].split('.')[0]) for to, _, text in self.w.api.notified
+                          if 'cannot go on' in text],
+                         [('thread-orch', 'thread-gone is gone'), ('thread-orch', 'thread-settled is settled')])
         self.assertEqual(self.saved('state/room.json'), {})
 
 
