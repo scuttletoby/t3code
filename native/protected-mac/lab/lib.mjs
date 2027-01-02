@@ -116,7 +116,10 @@ export async function job(who, args, { timeout = 90_000, stay = false } = {}) {
   const log = `/opt/lab/out/${label}.log`;
   const list = (items) => items.map((a) => `<string>${xml(a)}</string>`).join("");
   const text = `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>${label}</string><key>UserName</key><string>${who}</string><key>InitGroups</key><true/><key>ProgramArguments</key><array>${list(args)}</array><key>EnvironmentVariables</key><dict><key>HOME</key><string>/Users/${who}</string><key>PATH</key><string>/opt/lab/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict><key>RunAtLoad</key><true/><key>ProcessType</key><string>Interactive</string><key>SessionCreate</key><true/><key>StandardOutPath</key><string>${log}</string><key>StandardErrorPath</key><string>${log}</string></dict></plist>`;
-  bash(`sudo mkdir -p /opt/lab/out; sudo touch '${log}'; sudo chown ${who} '${log}'`);
+  // launchd appends, and the part before on this Mac may have left a log of the same name.
+  bash(
+    `sudo mkdir -p /opt/lab/out; sudo rm -f '${log}'; sudo touch '${log}'; sudo chown ${who} '${log}'`,
+  );
   NodeChildProcess.execFileSync("sudo", ["tee", file], {
     input: text,
     stdio: ["pipe", "ignore", "inherit"],
