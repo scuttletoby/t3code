@@ -83,6 +83,8 @@ spike between two looks is not seen). Only a cgroup that names the container's i
 none), never the scope itself, a part of it or a folder above it. No note, one that cannot be read, a container
 without the label, a job that ended (its container is then outside every job, in MemAvailable only) or Docker
 missing or down: nothing is credited, the safe side (memory is never counted as free when it is not).
+A `--hold` job's containers outlive it (servers it starts and leaves running), so they must not carry that label:
+heavy would remove them. `--hold --containers LABEL=VALUE` names them instead: counted, never removed (#2467).
 
 Settings: the optional "queue" object in the machine file's "heavy" section (fork-kit/common/README.md); without
 the file or the key, the defaults below hold. Standard library only.
@@ -706,7 +708,8 @@ def container_cgroups(queue_dir, scope, own=None):
     """The cgroups (below the cgroup root) of the containers the job in `scope` labelled, as its heavy noted them
     (note_containers); [] without a note or with one that cannot be read. own: the scope's own cgroup; a noted
     cgroup that is it, a part of it or a folder above it is left out (counted already, or more than the job), and
-    so is one inside another noted cgroup (counted with that one)."""
+    so is one inside another noted cgroup (counted with that one). A hold's named containers (#2467) another job's
+    note has too are left out of this one's: each container counts for one job, whoever reads."""
     if not (isinstance(scope, str) and SCOPE_NAME_RE.match(scope)):
         return []
     data = queue_note(note_path(queue_dir, scope))
@@ -717,19 +720,50 @@ def container_cgroups(queue_dir, scope, own=None):
              and not {'.', '..'} & set(p.split('/'))}
     if own is not None:
         paths = {p for p in paths if not (p == own or p.startswith(own + '/') or own.startswith(p + '/'))}
+    if paths and data.get('hold') is True:
+        paths -= _noted_before(queue_dir, scope)
     return sorted(p for p in paths if not any(p.startswith(q + '/') for q in paths))
 
 
-def note_containers(box, scope, cgroups):
-    """Note the cgroups of the running containers the job in `scope` labelled (bin/heavy ContainerWatch), whole by
-    rename, so a reader never sees half a note; none: the note goes. Notes of heavies that are gone go too."""
+def _noted_before(queue_dir, scope):
+    """The cgroups in the notes that go before the hold's in `scope`: every labelled job's (its peak needs them), and
+    those of the holds whose scope name sorts first (two holds can name the same label)."""
+    out = set()
+    try:
+        names = os.listdir(queue_dir)
+    except OSError:
+        return out
+    for name in names:
+        m = NOTE_RE.match(name)
+        if not m or m.group(1) == scope:
+            continue
+        data = queue_note(os.path.join(queue_dir, name))
+        if (data.get('hold') is not True or m.group(1) < scope) and isinstance(data.get('cgroups'), list):
+            out.update(p for p in data['cgroups'] if isinstance(p, str))
+    return out
+
+
+def hold_note(ticket):
+    """#2467: what is wrong with an admitted --hold ticket (its data) that names no containers, or None."""
+    if ticket.get('hold') is not True or ticket.get('containers'):
+        return None
+    return (f'{_printable(ticket.get("kind"), 40)} holds {ticket.get("mb")} MB for work outside its job and names no '
+            'containers: what that work uses is counted a second time. If it runs in containers, start it with '
+            'heavy --hold --containers LABEL=VALUE (Compose: com.docker.compose.project=NAME)')
+
+
+def note_containers(box, scope, cgroups, hold=False):
+    """Note the cgroups of the running containers the job in `scope` labelled, or (hold) named with --containers
+    (bin/heavy ContainerWatch), whole by rename, so a reader never sees half a note; none: the note goes. Notes of
+    heavies that are gone go too."""
     if not cgroups:
         forget_containers(box, scope)
         return
     d = queue_folder(box.queue_dir)
     _drop_stale_notes(d)
     _replace(note_path(d, scope), json.dumps({'v': VERSION, 'scope': scope, 'pid': os.getpid(),
-                                               'cgroups': sorted(cgroups)}, sort_keys=True))
+                                               'cgroups': sorted(cgroups), **({'hold': True} if hold else {})},
+                                              sort_keys=True))
 
 
 def forget_containers(box, scope):
@@ -1002,11 +1036,12 @@ class Queue:
 
     def given_back(self, admitted):
         """#2742: at most what the end of the admitted jobs gives back to the machine: each its reservation, or its use
-        (with its containers) when that is more."""
+        (with its containers) when that is more. A hold's containers run on after it (#2467): only the rest."""
         back = 0
         for t in admitted:
             scope = t.data.get('scope')
-            back += max(t.mb * MB, (self.box.scope_used(scope) or 0) + self.box.containers_used(scope))
+            used, outside = self.box.scope_used(scope) or 0, self.box.containers_used(scope)
+            back += max(t.mb * MB - outside, used) if t.data.get('hold') is True else max(t.mb * MB, used + outside)
         return back
 
     def passes(self, t, admitted, mine, spare=None):
@@ -1161,7 +1196,8 @@ class Queue:
 
     def use_of(self, admitted, readings=None, verified=False, waiter_slice=None):
         """(owed, used, outside): for the admitted jobs, the part of their reservations not used yet, what their
-        scopes use now, and what their labelled containers use now (outside the slice: #2698)."""
+        scopes use now, and what their labelled containers use now (outside the slice: #2698), which comes back when
+        they end: not a hold's, which run on (#2467)."""
         owed = used_now = outside_now = 0
         for t in admitted:
             scope = t.data.get('scope')
@@ -1180,7 +1216,7 @@ class Queue:
             if not verified or t.slice_name == (waiter_slice or self.box.slice_name):
                 owed += self.still_owed(t, measured, outside)
             used_now += used
-            outside_now += outside
+            outside_now += 0 if t.data.get('hold') is True else outside
         return owed, used_now, outside_now
 
     def owed(self, admitted):
@@ -1636,7 +1672,7 @@ class Queue:
     # ----- waiting -----
 
     def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None, alert=None,
-              origin=None, restart=False, hold=False):
+              origin=None, restart=False, hold=False, containers=None):
         """Wait until the job fits; returns its held Ticket. Raises GaveUp after wait_s (or after stall_s without
         improvement in queue position or available room by at least STALL_ROOM_MB), Stopped on INT/TERM/HUP.
         The stop signals stay blocked the whole time and are only taken in pause(), so no signal can land between
@@ -1680,6 +1716,8 @@ class Queue:
                         t.data.update(state='admitted', admittedAt=self.now())
                         if hold:
                             t.data['hold'] = True
+                            if containers:      # #2467: the label its containers carry (bin/heavy --containers)
+                                t.data['containers'] = containers
                         if restart and not origin and restartable(self.cfg, kind, cmd):
                             t.data['restartable'] = True
                         self.write(t)
@@ -2510,7 +2548,9 @@ def status(queue, rule=None):
                          'pid': t.data.get('pid'), 'passed': passed,             # #2742
                          'reserved': queue.aged(t) if waiting else None,
                          'usedMb': None if used is None else _mb(used), 'since': t.data.get('since'),
-                         'containersMb': None if outside is None else _mb(outside), 'note': t.note})
+                         'containersMb': None if outside is None else _mb(outside),
+                         'containers': t.data.get('containers'),                 # #2467: a hold's, by label
+                         'note': t.note or (hold_note(t.data) if t.state != 'waiting' else None)})
     room = facts['budget'] - facts['used'] - owed
     if facts['avail'] is not None:
         room = min(room, facts['avail'] - queue.cfg['vmReserveMb'] * MB - owed)
@@ -2619,7 +2659,8 @@ def queue_main(queue, argv, rule=None):
                 print(f'    its capacity check gives an error, not an answer: {r["checkError"]}')
         else:
             using = '' if r['usedMb'] is None else f'  using {r["usedMb"]} MB' + \
-                (f' ({r["containersMb"]} in its containers)' if r['containersMb'] else '')
+                (f' ({r["containersMb"]} in its containers)' if r['containersMb'] else
+                 f' (no container with {_printable(r["containers"], 200)} started since)' if r['containers'] else '')
             print(f'  running     {r["kind"]:<16} {r["mb"]:>6} MB  pid {r["pid"]}  for {age}{using}{origin}')
         if r['olderKit']:
             print(f'    runs {r["olderKit"]}, not the one installed now')
