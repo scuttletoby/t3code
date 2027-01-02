@@ -813,8 +813,8 @@ self-check). A kit installed by hand is reported behind until it has an entry; s
 installed with (the installers keep their settings, so `args` holds only what must be given every run).
 
 A `userKits` entry: `dir` (a kit with a `bin/<dir>-user-install`: `checkout-cleanup`, `nightly-audit`, `gh-cache`,
-`caretaker`) and `args` (what its installer is given every time, a path absolute or `~/...`: the same options it was
-installed with by hand). A kit that is listed and not there is installed. Take a kit off the list before you
+`caretaker`, `log-archive`) and `args` (what its installer is given every time, a path absolute or `~/...`: the same
+options it was installed with by hand). A kit that is listed and not there is installed. Take a kit off the list before you
 uninstall it. A hold works as for the other kits (`"what": "kit:checkout-cleanup"`).
 
 Enable: as the user (with a `gh` login that can push branches and open pull requests in each repository)
