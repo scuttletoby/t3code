@@ -7053,14 +7053,24 @@ class Filler:
         return inline, '', None, fmt
 
     def brief_refusals(self, it):
+        return '; '.join(self.brief_refusers(it).values())
+
+    def brief_refusers(self, it):
+        """{machine: why} of the item's machines whose start would refuse its brief."""
         machines = it.get('machines') or [m for m in self.cfg['machines'] if self.takes(m, it['kind'])]
-        reasons = []
+        refusers = {}
         for name in dict.fromkeys(machines):
             try:
                 self.brief_parts(it, name)
             except (OSError, UnicodeError, BriefTooLong) as e:
-                reasons.append(f'{name} refuses the brief: {e}')
-        return '; '.join(reasons)
+                refusers[name] = f'{name} refuses the brief: {e}'
+        return refusers
+
+    def runs_apart_from(self, it, refusers):
+        """Whether a machine that does not refuse the brief could run the item (takes its kind, has an account and a
+        project for it): an item without one would wait in the queue for ever."""
+        return any(self.takes(m, it['kind']) and self.accounts_on(m, it) and not self.project_on(m, it)[1]
+                   for m in it.get('machines') or self.cfg['machines'] if m not in refusers)
 
     def new_prompt(self, it, name):
         inline, preamble, text, fmt = self.brief_parts(it, name)
@@ -10034,7 +10044,8 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_
     why = why or add_problem(f, it, backlog)
     if why:
         return refuse(f'{iid}: {why}')
-    brief_warning = warning = f.brief_refusals(it)
+    refusers = f.brief_refusers(it)
+    brief_warning = warning = '; '.join(refusers.values())
     if legacy:
         warning = ('upgrade the calling kit to include ownerChoices. ' + warning).strip()
     if os.path.exists(path):
@@ -10045,6 +10056,8 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_
         return refuse(f.choices_help())
     if brief_warning and not allow_brief_refusal:
         return refuse(f'{iid}: {warning}; use --allow-brief-refusal if intentional')
+    if brief_warning and not f.runs_apart_from(it, refusers):
+        return refuse(f'{iid}: {brief_warning}; no other machine can run it')
     if check:
         return answer('ok', f'ok, would be added to the {where} ({path})', path=path, where=where)
     os.makedirs(folder, exist_ok=True)
@@ -10183,7 +10196,7 @@ def main(argv=None):
     ap.add_argument('--repo-dir', default='.', help='restore: a checkout of the repo (default: here)')
     ap.add_argument('--backlog', action='store_true', help='add: into the backlog folder, not the queue')
     ap.add_argument('--allow-brief-refusal', action='store_true',
-                    help='add: accept an item even when a listed machine will refuse its brief')
+                    help='add: accept an item when some of its machines refuse its brief and another can run it')
     ap.add_argument('--check', action='store_true', help='add: check only, write nothing')
     ap.add_argument('--json', action='store_true', help='add: one JSON receipt (or refusal) on stdout')
     ap.add_argument('--if-due', action='store_true', help='run: only when something changed or the next run is due')
