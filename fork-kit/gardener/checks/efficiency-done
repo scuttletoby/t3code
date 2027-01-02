@@ -14,6 +14,10 @@ For each such issue closed as completed:
     as install-drift reads it): the merge is in the main commit the release names on its `Fork-CI-Source:` line. One
     that does not: `efficiency-done.not-installed` (warn). Gardener runs on every machine, so every machine reports
     its own. A change to no kit (the app) is counted in the summary, not checked here.
+An owner question is done when it is answered, not merged, so it is skipped and not counted. The owner-questions action's
+own rule (fork-ci/actions/owner-questions/owner_questions.py, imported, never copied; renamed by the project's
+.t3code/issues.json) says what asks. That action takes its label off an answered or closed question, so the labels an
+issue ever had count, not only today's. One that a merge closed became work, and is checked as work.
 Closed as not planned: `efficiency-done.not-planned` (info); as a duplicate: nothing. What the clone cannot tell (the
 merge, a release or its source is not in it: fetch; a release that names no source):
 `efficiency-done.unknown` (warn). `efficiency-done.summary` (info) counts.
@@ -27,9 +31,15 @@ Options (the repository is the project's own "repo"; the check reads the project
 GitHub: one GraphQL search a 50 issues, each with its last 100 comments and the event that closed it. Nothing is kept
 between runs: a run stopped half-way leaves nothing behind. A GitHub error fails the check.
 """
-import datetime, functools, json, os, re, subprocess, sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+import datetime, functools, json, os, re, subprocess, sys, tempfile
+KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(KIT, 'lib'))
 from gardener.contract import emit, read_context  # noqa: E402
+
+_RULE = os.path.join(KIT, 'owner-questions')   # the installed copy; in a fork checkout, the action itself
+sys.path.insert(0, _RULE if os.path.isdir(_RULE) else os.path.join(
+    os.path.dirname(os.path.dirname(KIT)), 'fork-ci', 'actions', 'owner-questions'))
+import owner_questions  # noqa: E402
 
 OPTIONS = ('labels', 'days', 'etc', 'kitEtc')
 SEARCH_CAP = 1000
@@ -40,12 +50,14 @@ QUERY = '''query($q: String!, $after: String) {
     nodes { ... on Issue { number title stateReason body
       labels(first: 100) { nodes { name } }
       comments(last: 100) { nodes { body } }
+      labelled: timelineItems(itemTypes: [LABELED_EVENT], first: 100) { nodes { ... on LabeledEvent {
+        label { name } } } }
       timelineItems(itemTypes: [CLOSED_EVENT], last: 1) { nodes { ... on ClosedEvent { closer {
         __typename ... on PullRequest { number merged body mergeCommit { oid } } ... on Commit { oid } } } } } } }
   }
 }'''
 ENFORCED = re.compile(r'^[ \t>*-]*enforced by:[ \t]*(.+)$', re.I | re.M)
-KIT = re.compile(r'^fork-kit/([^/]+)/')
+KIT_PATH = re.compile(r'^fork-kit/([^/]+)/')
 SHA = re.compile(r'^[0-9a-f]{40}$')
 
 
@@ -81,10 +93,34 @@ def search(ctx, q):
         after = page['endCursor']
 
 
-def owner_question(issue):
-    labels = (issue.get('labels') or {}).get('nodes') or []
-    return (any(label['name'] == 'status:needs-owner-decision' for label in labels)
-            or re.fullmatch(r'approve\s+#\d+\b.*\?', issue['title'].strip(), re.I))
+def merge_of(issue):
+    """(what closed the issue, the commit that merged it or None when no merge closed it)."""
+    events = (issue.get('timelineItems') or {}).get('nodes') or [{}]
+    closer = (events[-1] if isinstance(events[-1], dict) else {}).get('closer') or {}
+    oid = closer.get('oid') if closer.get('__typename') == 'Commit' else (
+        (closer.get('mergeCommit') or {}).get('oid') if closer.get('merged') else None)
+    return closer, oid if isinstance(oid, str) and oid else None
+
+
+def question_rule(root, ref, repo):
+    """The project's owner-question rule as merged (`ref`), read by the action's own loader; no file: its defaults."""
+    code, text = git(root, 'show', f'{ref}:.t3code/issues.json') if ref else (1, '')
+    if code != 0:
+        return owner_questions.DEFAULT_RULE
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='-issues.json') as f:
+        f.write(text)
+        f.flush()
+        try:
+            return owner_questions.load_config(f.name, repo)[1]
+        except owner_questions.ConfigError as e:
+            fail(f'.t3code/issues.json at {ref}: {e}')
+
+
+def owner_question(issue, rule):
+    """Asked now or before: the labels it has, and every label it was ever given."""
+    names = [label['name'] for label in (issue.get('labels') or {}).get('nodes') or []]
+    names += [e['label']['name'] for e in (issue.get('labelled') or {}).get('nodes') or [] if (e or {}).get('label')]
+    return owner_questions.is_owner_question(issue['title'], names, rule)
 
 
 def git(root, *args):
@@ -182,10 +218,10 @@ def main():
         fail('the context has no "today" date')
     label_q = ','.join(f'"{x}"' for x in labels)
     issues, gone = search(ctx, f'repo:{repo} is:issue is:closed label:{label_q} closed:>={since.isoformat()}')
-
-    issues = [i for i in issues if not owner_question(i)]
     ref = next((r for r in ('origin/HEAD', 'origin/main')
                 if root and git(root, 'rev-parse', '--verify', '-q', r)[0] == 0), None)
+    rule = question_rule(root, ref, repo)
+    issues = [i for i in issues if merge_of(i)[1] or not owner_question(i, rule)]
     releases = running_releases(etc, os.environ.get('GARDENER_TEST_PREFIX', ''))
     done, no_kit, not_here = [], [], []
     for issue in sorted(issues, key=lambda i: i['number']):
@@ -196,11 +232,8 @@ def main():
             emit('efficiency-done.not-planned', 'info', 'closed as not planned: the efficiency work was dropped, '
                  'not done', n, 'reopen it if the work is still wanted')
             continue
-        events = (issue.get('timelineItems') or {}).get('nodes') or [{}]
-        closer = (events[-1] if isinstance(events[-1], dict) else {}).get('closer') or {}
-        oid = closer.get('oid') if closer.get('__typename') == 'Commit' else (
-            (closer.get('mergeCommit') or {}).get('oid') if closer.get('merged') else None)
-        if not isinstance(oid, str) or not oid:
+        closer, oid = merge_of(issue)
+        if oid is None:
             by = (f'pull request #{closer["number"]}, which was not merged' if closer.get('__typename') ==
                   'PullRequest' else 'hand')
             emit('efficiency-done.not-merged', 'error', f'closed by {by}: efficiency work is done only when it is '
@@ -223,7 +256,7 @@ def main():
             emit('efficiency-done.unknown', 'warn', f'the merge of {via} ({oid[:12]}) is not in the project\'s '
                  'clone: cannot tell whether it runs here', n, 'fetch the project\'s clone')
             continue
-        kits = {m[1] for f in files.splitlines() if (m := KIT.match(f))}
+        kits = {m[1] for f in files.splitlines() if (m := KIT_PATH.match(f))}
         if not kits:
             no_kit.append(n)
             continue

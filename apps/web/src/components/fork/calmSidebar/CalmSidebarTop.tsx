@@ -5,11 +5,14 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import * as Schema from "effect/Schema";
 import type { ReactNode } from "react";
 
+import { useLocalStorage } from "../../../hooks/useLocalStorage";
 import { Badge } from "../../ui/badge";
 import { CollapsibleSectionHeader } from "../../ui/collapsible-section-header";
 import {
+  CALM_HINT_KEY,
   calmGroupText,
   calmListRows,
   type CalmRowSection,
@@ -37,15 +40,18 @@ export function CalmSidebarTop(props: {
   readonly render: (thread: EnvironmentThreadShell, section: CalmRowSection) => ReactNode;
 }) {
   const { view } = props;
+  const [showHint] = useLocalStorage(CALM_HINT_KEY, false, Schema.Boolean);
   if (view.kind === "no-roles") {
+    if (!showHint) return null;
     return (
       <li
         role="presentation"
         data-testid="fork-calm-no-roles"
         className="mx-0.5 list-none rounded-md px-2 py-1.5 text-xs text-sidebar-foreground/70"
       >
-        Calm view is on, but no thread holds a role yet. Turn on the assistant in Settings → Fork,
-        or open a thread&apos;s menu and pick Role to make it its project&apos;s orchestrator.
+        Calm view is on, but no thread holds a role yet. Turn on the assistant in Settings → How
+        agents work, or open a thread&apos;s menu and pick Role to make it its project&apos;s
+        orchestrator.
       </li>
     );
   }

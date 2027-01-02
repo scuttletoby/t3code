@@ -14,6 +14,9 @@ release (check says what differs) and the next run ends it. uninstall removes on
 """
 import argparse, contextlib, fcntl, hashlib, importlib.util, json, os, pwd, re, shutil, stat, subprocess, sys, tempfile
 
+ROOT_HELP = ('On hosts without full sudo, the root timer (fork-align-kits.timer) installs '
+             'configured kit upgrades. Agents must not run installers with sudo.')
+
 PREFIX = ''          # tests only: every fixed path below is read under this folder
 ROOT_UID = 0         # tests only: who must run this and own the installed files
 MACHINE = None       # tests only: the machine file (None: the fixed path)
@@ -577,7 +580,7 @@ def install(a, stop_after=None, stack=None):
             raise SystemExit(f'stopped after {step} (test)')
 
     if os.geteuid() != ROOT_UID:
-        raise Refused('run this as root')
+        raise Refused('run this as root. ' + ROOT_HELP)
     if a.fleet_config and a.release_fleet_config:
         raise Refused('--fleet-config and --release-fleet-config: one or the other')
     if not SHA.fullmatch(a.sha or ''):
@@ -870,7 +873,7 @@ def uninstall(stack=None):
     template its programs made, the users and deny files it made. Every runner is stopped first; while one still runs,
     the network table, users and record stay (run it again). The record goes last, so a stopped uninstall runs again."""
     if os.geteuid() != ROOT_UID:
-        raise Refused('run this as root')
+        raise Refused('run this as root. ' + ROOT_HELP)
     state = read_state()
     if state is None:
         say(f'no {STATE}: nothing here was installed by this kit (nothing changed)')
@@ -937,9 +940,10 @@ def uninstall(stack=None):
 
 
 def main(argv, stop_after=None):
-    ap = argparse.ArgumentParser(prog='desk-install', description=__doc__.split('\n\n')[0])
+    ap = argparse.ArgumentParser(prog='desk-install', description=__doc__.split('\n\n')[0],
+                                 epilog=ROOT_HELP)
     sub = ap.add_subparsers(dest='cmd', required=True)
-    i = sub.add_parser('install')
+    i = sub.add_parser('install', epilog=ROOT_HELP)
     i.add_argument('--source', required=True)
     i.add_argument('--sha', required=True)
     i.add_argument('--fleet-config')

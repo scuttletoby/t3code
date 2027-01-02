@@ -20,7 +20,7 @@ export const HANDOFF_AGENT_INSTRUCTIONS =
 
 /** After either instructions: what the notes need not say, as T3 reads it itself (`stateLines`). */
 const HANDOFF_T3_ADDS =
-  "T3 adds these facts itself, read at the handoff: open child tasks with their thread ids, open waits, scheduled tasks, linked pull requests with their state and checks, queued messages, and the latest messages of this conversation. Do not list or look up any of them; name one only where a decision, a promise or the next step needs it. Use no tools unless you must.";
+  "T3 adds these facts itself, read at the handoff: open child tasks with their thread ids, open waits, scheduled tasks, linked pull requests with their state and checks, and who has messages queued. Do not list or look up any of them; name one only where a decision, a promise or the next step needs it. The new session gets your notes without the recent conversation. Include any outstanding requests and corrections. Use no tools unless you must.";
 
 const HANDOFF_UPDATE_NOTES =
   "This session began from the previous handoff's notes. Write the updated notes, complete by themselves: keep what still holds, change what changed, drop what is done.";

@@ -1,0 +1,14 @@
+{
+  "why": "Report trace drops, synchronous exit writes and the final close to the local archive.",
+  "added": [
+    "import { openLogArchive } from \"./forkLogArchive.ts\";",
+    "const archive = yield* openLogArchive(options.filePath, \"trace\");",
+    "if (archive) yield* Effect.addFinalizer(() => Effect.sync(() => archive.close()));",
+    "if (archive) yield* Effect.forkScoped(archive.pulse);",
+    "archive,",
+    "archive?.gap(\"write\");",
+    "if (bytes > options.maxBytes) archive?.gap(\"oversize\");",
+    "archive?.gap(\"buffer\");",
+    "if (archive) return archive.appendSync(options.filePath, text);"
+  ]
+}

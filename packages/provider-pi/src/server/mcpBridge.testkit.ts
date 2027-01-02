@@ -60,6 +60,7 @@ function activatesOnRegistration(tool: RegisteredTool) {
 
 export async function loadMcpBridge(
   options: {
+    readonly environment?: NodeJS.ProcessEnv;
     readonly modern?: boolean;
     readonly browserToolsAvailable?: boolean;
     readonly result?: unknown;
@@ -104,6 +105,7 @@ export async function loadMcpBridge(
   await mcpExtensionScript.runInNewContext({
     process: {
       env: {
+        ...options.environment,
         T3_MCP_BROWSER_TOOLS: options.browserToolsAvailable ? "1" : "0",
         T3_MCP_URL: "http://fixture.invalid/mcp",
         T3_MCP_BEARER_TOKEN: "fixture-token",

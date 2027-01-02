@@ -1,7 +1,7 @@
 /**
  * Fork (supervisor steps 4-5, issue 1627): each tick reads the records, samples progress, judges,
  * and tells each event up the ladder (ladder.ts): the thread to wake, the thread a person reads for
- * it, then the owner. A source that cannot be read is named in `unread`; nothing is guessed for it.
+ * it, then the machine alert channel. A source that cannot be read is named in `unread`; nothing is guessed for it.
  * From its own files it takes the measured gaps and the ledger of told keys, once, at its first tick.
  */
 import { type ForkSupervisorRow, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
@@ -39,7 +39,7 @@ import * as HeadLedger from "../budgets/headLedger.ts";
 import { REMINDER_MAX_AGE_MS, supervisorReportIds } from "../delegatedResults/delegatedResults.ts";
 import * as DelegatedResultsStore from "../delegatedResults/DelegatedResultsStore.ts";
 import { makeNeedsYouStore } from "../needsYou/needsYouStore.ts";
-import { type RecordStepResult, recordStep, settleStep } from "../needsYou/needsYouSteps.ts";
+import { settleStep } from "../needsYou/needsYouSteps.ts";
 import * as PromptIndex from "../promptIndex.ts";
 import {
   DRY_RUN_FILE,
@@ -64,6 +64,7 @@ import {
   overdue,
   type ThreadNow,
 } from "./ladder.ts";
+import { readLogArchiveAlarms } from "./logArchiveAlarms.ts";
 import { type CommentFacts, parseReport, type PullRequestFacts } from "./reportCheck.ts";
 import { awakeTick, makeProgressBook, type ProgressReading, readScopeCounters } from "./sampler.ts";
 import {
@@ -71,6 +72,7 @@ import {
   type CurrentPullRequest,
   currentPullRequest,
   loopGoOnAfter,
+  newestRuns,
   reportRuns,
   runStatus,
   type SourceInput,
@@ -94,7 +96,7 @@ export const LEDGER_FILE = "supervisor-ledger.json";
 /** The owner's events (level 3), for the machine's alert channel (fork-kit/heartbeat). */
 export const ALERTS_FILE = "supervisor-alerts.json";
 /** Written each tick, also while off: fork-kit/heartbeat tells the owner when it stops. */
-const HEARTBEAT_FILE = "supervisor-heartbeat.json";
+export const HEARTBEAT_FILE = "supervisor-heartbeat.json";
 /**
  * Since when reports are checked (fork issue 810): written at the first tick that checks, so runs
  * that ended before the check existed are never judged by it.
@@ -241,8 +243,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
   const reportsRead = new Map<string, SourceReport | null>();
   /** The ledger of told keys: read once; undefined until then. */
   let ledger: ReadonlyArray<LedgerEntry> | undefined;
-  /** Level 3 steps refused (too many open): logged once per key and process. */
-  const refusedSteps = new Set<string>();
+
   /** Each alarmed pull request as the forge showed it, and when; null: the read failed. */
   const confirmed = new Map<
     string,
@@ -253,11 +254,26 @@ export const make = Effect.fn("Supervisor.make")(function* (
 
   const quiet = <A>(fallback: A) => Effect.orElseSucceed(() => fallback);
 
-  const writeFile = (target: string, contents: string) =>
-    writeFileStringAtomically({ filePath: target, contents }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fs),
-      Effect.provideService(Path.Path, path),
-    );
+  /** What this process last wrote to each file. */
+  const written = new Map<string, string>();
+  /**
+   * Each write syncs the disk twice and most ticks change nothing, so a file that still holds what
+   * this process wrote is left alone. Gone or changed by someone else: written again. No reader
+   * takes a file's age as a sign of life: the heartbeat and the rows carry their own time.
+   */
+  const writeFile = Effect.fnUntraced(
+    function* (target: string, contents: string) {
+      if (written.get(target) === contents) {
+        const onDisk = yield* fs.readFileString(target).pipe(quiet(undefined));
+        if (onDisk === contents) return;
+      }
+      written.delete(target);
+      yield* writeFileStringAtomically({ filePath: target, contents });
+      written.set(target, contents);
+    },
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(Path.Path, path),
+  );
 
   /** None without a file; one that is there but unreadable fails, so it is never written over. */
   const readLedger = Effect.gen(function* () {
@@ -320,49 +336,24 @@ export const make = Effect.fn("Supervisor.make")(function* (
     }
   });
 
-  /** Lists a level 3 entry on "Waiting on you"; a refused or failed record is tried next tick. */
-  const list = Effect.fn("Supervisor.list")(function* (entry: LedgerEntry, now: number) {
+  /** Older builds could stop after writing a step and before recording its id. Retry unreadable files without blocking agent wakes. */
+  const retireStep = Effect.fn("Supervisor.retireStep")(function* (
+    entry: LedgerEntry,
+    now: number,
+  ) {
+    if (entry.level !== 3 || (entry.step === undefined && entry.state !== "listing")) return entry;
     const threadId = stepThread(entry);
-    if (threadId === null) return { ...entry, state: "listed" } satisfies LedgerEntry;
-    const text = stepText(entry);
-    const result = yield* steps
-      .update<RecordStepResult>((records) => {
-        const recorded = recordStep(records, {
-          threadId,
-          ...text,
-          now,
-          newId: stepIdOf(entry.key),
-        });
-        return recorded.type === "recorded"
-          ? { records: recorded.records, answer: recorded }
-          : { records: null, answer: recorded };
-      })
-      .pipe(Effect.catch((reason) => Effect.succeed({ type: "refused", reason } as const)));
-    if (result.type === "refused") {
-      if (!refusedSteps.has(entry.key)) {
-        refusedSteps.add(entry.key);
-        yield* Effect.logWarning("supervisor: an event could not be listed on Waiting on you", {
-          key: entry.key,
-          reason: result.reason,
-        });
-      }
-      return entry;
-    }
-    return { ...entry, state: "listed", step: result.record.id } satisfies LedgerEntry;
-  });
-
-  /** A handled event's step leaves "Waiting on you"; one a person settled stays as it is. */
-  const unlist = (entry: LedgerEntry, now: number) => {
-    const threadId = stepThread(entry);
-    if (entry.step === undefined || threadId === null) return Effect.void;
-    const id = entry.step;
-    return steps
+    if (threadId === null) return entry;
+    const id = entry.step ?? stepIdOf(entry.key);
+    const retired = yield* steps
       .update((records) => {
         const settled = settleStep(records, { id, by: { kind: "thread", threadId }, now });
-        return { records: settled.type === "settled" ? settled.records : null, answer: undefined };
+        return { records: settled.type === "settled" ? settled.records : null, answer: true };
       })
-      .pipe(Effect.ignore);
-  };
+      .pipe(Effect.orElseSucceed(() => false));
+    const { step: _step, ...rest } = entry;
+    return retired ? rest : { ...rest, step: id };
+  });
 
   // Unreadable: no claim that it is dead.
   const liveSession = Effect.fn("Supervisor.liveSession")(function* (threadId: ThreadId) {
@@ -906,8 +897,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
     }
     // Runs in start order per thread (forEach may finish threads out of order; each thread's own
     // runs stay in order).
-    const newest = new Map<string, Omit<SourceRun, "finalMessage">>();
-    for (const run of runs) newest.set(run.thread, run);
+    const newest = newestRuns(runs);
     const running = [...newest.values()].filter((run) => runStatus(run.status) === "running");
 
     const finalsDue = new Set(reportRuns(tasks, runs).map((entry) => entry.run));
@@ -1245,20 +1235,13 @@ export const make = Effect.fn("Supervisor.make")(function* (
     ]);
     const aboveOf = new Map<string, string | null>();
     for (const id of climbFrom) aboveOf.set(id, yield* above(id));
-    const openSteps = yield* steps.read.pipe(
-      Effect.map((read) =>
-        read.ok
-          ? new Set(read.records.filter((step) => step.state === "open").map((step) => step.id))
-          : null,
-      ),
-    );
-    const stepped = stepLadder(entries, {
+    const migrated = yield* Effect.forEach(entries, (entry) => retireStep(entry, wall));
+    const stepped = stepLadder(migrated, {
       now: wall,
       rows: dry.rows,
       complete: unread.length === 0,
       thread: threadNow,
       above: (id) => aboveOf.get(id) ?? null,
-      openSteps,
       unconfirmed,
     });
     // The sends are in the file before they go: a restart sends them again with the same ids.
@@ -1270,12 +1253,9 @@ export const make = Effect.fn("Supervisor.make")(function* (
           const to = entry.told.at(-1)!;
           return afterSend(entry, yield* send(entry, threadNow(to)), wall);
         }
-        if (entry.state === "listing") return yield* list(entry, wall);
-        // A step recorded just before a stop, while the ledger still said `listing`, has the
-        // key's own id: it is withdrawn too.
-        const step = entry.step ?? stepIdOf(entry.key);
-        if (entry.state === "cleared" && entry.level === 3 && openSteps?.has(step)) {
-          yield* unlist({ ...entry, step }, wall);
+        if (entry.state === "listing") {
+          yield* Effect.logWarning("supervisor: alert", { kind: entry.kind, key: entry.key });
+          return { ...entry, state: "listed" } satisfies LedgerEntry;
         }
         return entry;
       }),
@@ -1287,7 +1267,19 @@ export const make = Effect.fn("Supervisor.make")(function* (
       .filter((entry) => entry.state === "listing" || entry.state === "listed")
       .toSorted((a, b) => a.at - b.at)
       .slice(0, MAX_ALERTS);
-    const alerts = owed.map((entry) => {
+    // No thread can act on these, so they go to the owner at once. The log archive's own
+    // collector reports them too, but it may be the part that is missing.
+    const archiveAlerts = readLogArchiveAlarms(path.dirname(config.serverTracePath), wall).map(
+      ({ kind, problem, since }) => ({
+        key: `log_archive:${kind}:${problem}:${Math.floor(since)}`,
+        text:
+          problem === "outage"
+            ? `Supervisor: the ${kind} log archive has not worked for 30 minutes. New ${kind} logs may not be archived. See the server log and fork-kit/log-archive/README.md.`
+            : `Supervisor: nothing collects the sealed ${kind} logs. They are safe but use more disk space every day. Install or repair the collector: fork-kit/log-archive/README.md.`,
+        since: DateTime.formatIso(DateTime.makeUnsafe(since)),
+      }),
+    );
+    const ladderAlerts = owed.map((entry) => {
       const text = stepText(entry);
       return {
         key: entry.key,
@@ -1295,6 +1287,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
         since: DateTime.formatIso(DateTime.makeUnsafe(entry.at)),
       };
     });
+    const alerts = [...archiveAlerts, ...ladderAlerts].slice(0, MAX_ALERTS);
     yield* writeFile(alertsPath, `${yield* encodeAlerts({ version: 1, alerts })}\n`);
 
     const toldOf = new Map(acted.map((entry) => [entry.key, entry]));

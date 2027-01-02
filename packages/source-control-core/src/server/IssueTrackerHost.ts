@@ -39,6 +39,7 @@ export function asIssueTrackerAccount(
   const as = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.provideService(effect, IssueTrackerAccount, accountId);
   const {
+    repositoryName,
     getIssueSummaries,
     getIssueLink,
     create,
@@ -53,6 +54,7 @@ export function asIssueTrackerAccount(
   // is wrapped instead of silently running as the first account.
   const wrapped: { readonly [K in keyof IssueTrackerApi]-?: IssueTrackerApi[K] | undefined } = {
     kind: api.kind,
+    repositoryName: repositoryName && ((scope) => as(repositoryName(scope))),
     capabilities: api.capabilities,
     getViewer: (input) => as(api.getViewer(input)),
     listIssues: (input) => as(api.listIssues(input)),

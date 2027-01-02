@@ -356,9 +356,8 @@ export interface ClaudeAgentModelPolicyHooks {
 }
 
 /**
- * The matchers each query opens with. Fails closed: an error while checking refuses (a throw would
- * let the call through), and while a policy is on `onFailure: "block"` refuses a timeout too; off, it
- * is left out, as a Claude Code older than 2.1.295 fails every query that sets it.
+ * Only an enforced or unreadable policy should block on hook errors or timeouts. Omit
+ * onFailure in other modes so older Claude Code versions can still open the query.
  */
 export const makeClaudeAgentModelPolicyHook = Effect.gen(function* () {
   const check = yield* makePickCheck;
@@ -391,6 +390,14 @@ export const makeClaudeAgentModelPolicyHook = Effect.gen(function* () {
   const couldNotCheck =
     "Model policy: T3 could not check this call against the model policy, so it refused it. Try again; if it stays, name a model and effort from the policy's rows.";
 
+  const isEnforceOrUnreadable = Option.match(settings, {
+    onNone: () => Effect.succeed(false),
+    onSome: (service) =>
+      Effect.map(Effect.exit(service.getSettings), (read) =>
+        Exit.isSuccess(read) ? modelPolicyStance(read.value.modelPolicy).mode === "enforce" : true,
+      ),
+  });
+
   const toolHook: HookCallback = async (input) => {
     try {
       if (input.hook_event_name !== "PreToolUse") return {};
@@ -421,7 +428,8 @@ export const makeClaudeAgentModelPolicyHook = Effect.gen(function* () {
       if ("refuse" in answer) return deny(answer.refuse);
       return answer.note === undefined ? {} : note(answer.note);
     } catch {
-      return deny(couldNotCheck);
+      const refuse = await run(isEnforceOrUnreadable).catch(() => true);
+      return refuse ? deny(couldNotCheck) : {};
     }
   };
 
@@ -450,7 +458,8 @@ export const makeClaudeAgentModelPolicyHook = Effect.gen(function* () {
       if ("refuse" in answer) return blockExpansion(answer.refuse);
       return answer.note === undefined ? {} : expansionNote(answer.note);
     } catch {
-      return blockExpansion(couldNotCheck);
+      const refuse = await run(isEnforceOrUnreadable).catch(() => true);
+      return refuse ? blockExpansion(couldNotCheck) : {};
     }
   };
 
@@ -466,12 +475,5 @@ export const makeClaudeAgentModelPolicyHook = Effect.gen(function* () {
       ...(onFailure === undefined ? {} : { onFailure }),
     },
   });
-  const policyOn = Option.match(settings, {
-    onNone: () => Effect.succeed(false),
-    onSome: (service) =>
-      Effect.map(Effect.exit(service.getSettings), (read) =>
-        Exit.isSuccess(read) ? modelPolicyStance(read.value.modelPolicy).mode !== "off" : true,
-      ),
-  });
-  return Effect.map(policyOn, (on) => matchers(on ? "block" : undefined));
+  return Effect.map(isEnforceOrUnreadable, (block) => matchers(block ? "block" : undefined));
 });

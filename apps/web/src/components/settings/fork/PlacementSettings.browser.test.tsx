@@ -118,10 +118,20 @@ describe("PlacementSettings", () => {
     await userEvent.click(screen.getByRole("button", { name: "Show anyway" }));
 
     const mode = screen.getByRole("combobox", { name: "Placement mode" });
-    await expect.element(mode).toHaveTextContent("Off");
+    const reset = screen.getByRole("button", { name: "Reset placement to default" });
+    await expect.element(mode).toHaveTextContent("Enforce");
+    await expect.element(reset).not.toBeInTheDocument();
     await userEvent.click(mode);
     await userEvent.click(page.getByRole("option", { name: "Advise" }));
     expect(patches()).toEqual([{ placement: { mode: "advise" } }]);
+
+    state.settings = decodeServerSettings({ placement: { mode: "off" } });
+    await screen.rerender(<PlacementSettings key="upgraded" isProjectScope={false} />);
+    await expect.element(mode).toHaveTextContent("Off");
+    await userEvent.click(reset);
+    expect(patches()[1]).toEqual({
+      placement: { mode: "enforce", labels: [], factsCommand: "", never: [], weights: {} },
+    });
   });
 
   it("saves labels and the facts command in the stored form, and refuses another OS's path without a save", async () => {

@@ -8,12 +8,12 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  combinePrompts,
   isSignedOut,
   needsYou,
-  needsYouCountText,
   needsYouMachines,
+  pagePromptIndex,
   type NeedsYouMachine,
-  waitingEmptyTitle,
 } from "./needsYou.logic";
 
 const laptop = EnvironmentId.make("laptop");
@@ -89,14 +89,12 @@ describe("needsYou", () => {
           machineLabel: "Laptop",
           instanceId: ProviderInstanceId.make("codex"),
           providerName: "Work Codex",
-          step: "Open provider settings to sign in.",
         },
         {
           environmentId: server,
           machineLabel: "Server",
           instanceId: ProviderInstanceId.make("claude"),
           providerName: "Claude Agent",
-          step: "Sign in from a terminal on that machine, then refresh provider status in settings.",
         },
       ],
       unread: [],
@@ -110,11 +108,12 @@ describe("needsYou", () => {
     expect(view).toEqual({ signedOut: [], unread: ["Server"] });
   });
 
-  it("lists nothing for a connected machine whose statuses have not arrived yet", () => {
+  it("distinguishes missing statuses from a machine with no providers", () => {
     expect(needsYou([machine(laptop, "Laptop")], () => undefined)).toEqual({
       signedOut: [],
-      unread: [],
+      unread: ["Laptop"],
     });
+    expect(needsYou([machine(laptop, "Laptop")], () => []).unread).toEqual([]);
   });
 });
 
@@ -136,75 +135,58 @@ describe("needsYouMachines", () => {
       [laptop, server],
     );
     expect(machines).toEqual([machine(laptop, "Laptop"), machine(server, "Server", false)]);
-    expect(needsYou(machines, () => undefined).unread).toEqual(["Server"]);
+    expect(needsYou(machines, () => []).unread).toEqual(["Server"]);
   });
 });
 
-describe("needsYouCountText", () => {
-  it("keeps the owner-question line when nothing waits on a machine", () => {
-    expect(needsYouCountText(1, 0, 0)).toBe("1 open question across your projects.");
-    expect(needsYouCountText(0, 0, 0)).toBe("No open questions across your projects.");
-  });
-
-  it("adds the sign-ins that wait on the owner's machines", () => {
-    expect(needsYouCountText(0, 1, 0)).toBe(
-      "No open questions across your projects, and 1 sign-in on your machines.",
-    );
-    expect(needsYouCountText(2, 3, 0)).toBe(
-      "2 open questions across your projects, and 3 sign-ins on your machines.",
-    );
-  });
-
-  it("gives only what waits on the machines when this server cannot read issues", () => {
-    expect(needsYouCountText(0, 0, 0, false)).toBe("No sign-in waits on your machines.");
-    expect(needsYouCountText(0, 1, 0, false)).toBe("1 sign-in waits on your machines.");
-    expect(needsYouCountText(0, 2, 0, false)).toBe("2 sign-ins wait on your machines.");
-    expect(needsYouCountText(0, 0, 1, false)).toBe("1 step waits on your machines.");
-    expect(needsYouCountText(0, 1, 1, false)).toBe("1 sign-in and 1 step wait on your machines.");
-  });
-
-  it("adds the steps a person must take at a machine", () => {
-    expect(needsYouCountText(0, 0, 1)).toBe(
-      "No open questions across your projects, and 1 step on your machines.",
-    );
-  });
-
-  it("counts sign-ins and machine steps in one line, so neither drops the other", () => {
-    expect(needsYouCountText(1, 1, 1)).toBe(
-      "1 open question across your projects, and 1 sign-in and 1 step on your machines.",
-    );
-    expect(needsYouCountText(2, 3, 4)).toBe(
-      "2 open questions across your projects, and 3 sign-ins and 4 steps on your machines.",
-    );
-  });
-});
-
-describe("waitingEmptyTitle", () => {
-  const steps = (nothingWaits: boolean, rows = 0) => ({
-    rows: Array.from({ length: rows }, (_, i) => ({
-      id: String(i),
-      threadId: ThreadId.make(`thread:${i}`),
-      title: "Needs you at Desk",
-      step: "Do it",
-      detail: "",
-    })),
-    problem: null,
-    nothingWaits,
-  });
-
-  it("says nothing waits only when no sign-in waits and the steps were read as none", () => {
-    expect(waitingEmptyTitle(0, steps(true))).toBe("Nothing is waiting on you");
-  });
-
-  it("stays neutral while a sign-in or a step waits", () => {
-    expect(waitingEmptyTitle(1, steps(true))).toBe("No question is waiting");
-    expect(waitingEmptyTitle(0, steps(false, 1))).toBe("No question is waiting");
-  });
-
-  it("stays neutral while the steps load or cannot be read", () => {
-    expect(waitingEmptyTitle(0, { ...steps(false), problem: "cannot be read" })).toBe(
-      "No question is waiting",
-    );
-    expect(waitingEmptyTitle(0, steps(false))).toBe("No question is waiting");
-  });
+it("counts each request once across machines and trusts an answer on the source machine", () => {
+  const entry = {
+    taskId: null,
+    task: "Sign in",
+    childThreadId: ThreadId.make("helper"),
+    kind: "step" as const,
+    promptId: "sign-in",
+    machine: null,
+    status: "open" as const,
+    label: "Enter the code",
+    reason: null,
+  };
+  const source = { id: laptop, label: "Laptop", index: { entries: [{ entry, reading: null }] } };
+  const peer = {
+    id: server,
+    label: "Server",
+    index: {
+      entries: [
+        { entry: { ...entry, machine: { environmentId: laptop, label: "Laptop" } }, reading: null },
+      ],
+    },
+  };
+  const linked = combinePrompts(server, [source, peer]);
+  expect(linked.entries.map(({ entry }) => entry.machine)).toEqual([
+    { environmentId: laptop, label: "Laptop" },
+  ]);
+  const local = {
+    ...peer,
+    index: {
+      entries: [
+        ...peer.index.entries,
+        { entry, reading: null },
+        { entry: { ...entry, promptId: "another" }, reading: null },
+        { entry: { ...entry, kind: "approval" as const, promptId: "approve" }, reading: null },
+      ],
+    },
+  };
+  const index = combinePrompts(server, [local, source]);
+  expect(index.entries).toHaveLength(4);
+  // This machine's own steps come from its step list, which a Done reaches first.
+  expect(pagePromptIndex(index).entries.map(({ entry }) => entry.promptId)).toEqual([
+    "approve",
+    "sign-in",
+  ]);
+  expect(
+    combinePrompts(server, [peer, { ...source, index: { entries: [] } }]).entries,
+  ).toHaveLength(0);
+  for (const reads of [[peer], [peer, { ...source, index: null }]]) {
+    expect(combinePrompts(server, reads)).toEqual({ entries: [], unavailable: true });
+  }
 });

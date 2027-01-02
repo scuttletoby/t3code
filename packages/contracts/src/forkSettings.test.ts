@@ -92,6 +92,28 @@ describe("ownerQuestionsPage", () => {
 
 // Does a role thread's question wait (upstream) for a file that never named the setting, or named it
 // badly, and does a save refuse a bad value (fork issue 808)?
+describe("checkoutCleanupCommand", () => {
+  const decodeServer = Schema.decodeUnknownSync(ServerSettings);
+  const decodeServerPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
+
+  it("is off by default; a bad value in the file reads as off and keeps the other settings", () => {
+    const command = ["/usr/bin/python3", "-I", "/opt/cleanup"];
+    expect(decodeServer({}).checkoutCleanupCommand).toEqual([]);
+    expect(decodeServer({ checkoutCleanupCommand: command }).checkoutCleanupCommand).toEqual(
+      command,
+    );
+    for (const value of [null, "/opt/cleanup", [""], [1], ["/opt/a\0b"], {}]) {
+      const settings = decodeServer({ checkoutCleanupCommand: value, activityProbe: true });
+      expect(settings.checkoutCleanupCommand).toEqual([]);
+      expect(settings.activityProbe).toBe(true);
+      expect(() => decodeServerPatch({ checkoutCleanupCommand: value })).toThrow();
+    }
+    expect(decodeServerPatch({ checkoutCleanupCommand: [] })).toEqual({
+      checkoutCleanupCommand: [],
+    });
+  });
+});
+
 describe("roleQuestionsWait", () => {
   const decodeServer = Schema.decodeUnknownSync(ServerSettings);
   const decodeServerPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
@@ -310,11 +332,11 @@ describe("fork settings seam", () => {
 
   it("pins the fork's lines in settings.ts", () => {
     const lines = SETTINGS_SOURCE.split("\n");
-    // The import, `export *`, six spreads and the removed-instance check.
-    expect(lines.filter((line) => /forkSettings|ForkSettings/.test(line))).toHaveLength(9);
-    // The inline `automaticUpdates` comment, the removed-instance scope line and the new-install
-    // permission default.
-    expect(lines.filter((line) => line.includes("Fork:"))).toHaveLength(3);
+    // The import, `export *`, eight spreads and the removed-instance check.
+    expect(lines.filter((line) => /forkSettings|ForkSettings/.test(line))).toHaveLength(11);
+    // The inline `automaticUpdates` comment, the removed-instance scope line, the new-install
+    // defaults (runtime mode, restart, notification mode, notificationsOnlyWhenNeeded).
+    expect(lines.filter((line) => line.includes("Fork:"))).toHaveLength(6);
     expect(lines.filter((line) => /^ {2}automaticUpdates:/.test(line))).toHaveLength(2);
     // forkSettings.ts never imports settings.ts, so upstream's file stays the only one with seams.
     expect(FORK_SOURCE).not.toMatch(/from "\.\/settings(\.ts)?"/);

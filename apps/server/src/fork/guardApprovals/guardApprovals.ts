@@ -11,10 +11,12 @@ import type {
   GuardApprovalDecideInput,
   GuardApprovals,
   GuardApprovalWake,
+  ProjectId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
 
+import { noProjectTitles, type ProjectTitles } from "../projectTitles.ts";
 import {
   DECISION_VALID_MS,
   FUTURE_MS,
@@ -40,9 +42,11 @@ const TOP_STEPS_MAX = 32;
 export interface GuardThread {
   /** `null` when the thread is deleted. */
   readonly title: string | null;
+  readonly projectId?: ProjectId;
   readonly parentThreadId: string | null;
   /** Archived: a sub-orchestrator mark never leads to it. Absent: not archived. */
   readonly archived?: boolean;
+  readonly fork?: boolean;
   /**
    * The orchestrator a top thread works for: its sub-orchestrator mark (`threadRoles`, fork issue
    * 2714), the link the prompt mirror's walk reads too. Absent or `null`: none.
@@ -53,7 +57,9 @@ export interface GuardThread {
 export type GuardNotify = "sent" | "held" | "gone" | "failed";
 
 export interface GuardApprovalsWorld {
+  readonly startedBy?: (threadId: string) => Effect.Effect<string | null | undefined>;
   readonly shell: (threadId: string) => Effect.Effect<GuardThread | null>;
+  readonly projectTitles?: ProjectTitles;
   /** One message to the thread through the slot filler's wake; "gone": deleted or archived. */
   readonly notify: (
     threadId: string,
@@ -136,7 +142,7 @@ const inLife = (request: GuardRequest, now: number) =>
 
 export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function* (
   store: Pick<GuardApprovalsStore, "read">,
-  world: Pick<GuardApprovalsWorld, "shell">,
+  world: Pick<GuardApprovalsWorld, "shell" | "startedBy" | "projectTitles">,
   now: number,
 ) {
   const read = yield* store.read;
@@ -162,9 +168,29 @@ export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function
   pending.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
   const shown = pending.slice(0, LIST_MAX);
   const shells = cachedShells(world);
+  const askingThreads = yield* Effect.forEach(shown, ({ threadId }) =>
+    threadId === null ? Effect.succeed(null) : shells.shell(threadId),
+  );
+  const projects = yield* (world.projectTitles ?? noProjectTitles)(
+    askingThreads.flatMap((thread) => thread?.projectId ?? []),
+  );
   const approvals = yield* Effect.forEach(shown, (request) =>
-    topThreadOf(shells, request.threadId).pipe(
-      Effect.map(({ title, top }): GuardApproval => ({
+    Effect.gen(function* () {
+      const id = request.threadId;
+      const asking = id === null ? null : yield* shells.shell(id);
+      const project = asking?.projectId === undefined ? undefined : projects.get(asking.projectId);
+      const starter = id === null || !world.startedBy ? undefined : yield* world.startedBy(id);
+      const parentId =
+        starter === undefined ? (asking?.fork ? null : asking?.parentThreadId) : starter;
+      const parent = parentId ? yield* shells.shell(parentId) : null;
+      const active = asking !== null && asking.title !== null && !asking.archived;
+      const top =
+        active && parentId && parent?.title != null && !parent.archived
+          ? { id: parentId, title: parent.title }
+          : active && id
+            ? { id, title: asking.title }
+            : null;
+      return {
         id: request.id,
         guard: request.guard,
         ...(request.kind === "override"
@@ -182,11 +208,12 @@ export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function
         reason: request.reason,
         createdAt: request.createdAt,
         threadId: request.threadId,
-        threadTitle: title,
+        threadTitle: asking?.title ?? null,
+        ...(project === undefined ? {} : { project }),
         topThreadId: top?.id ?? null,
         topThreadTitle: top?.title ?? null,
-      })),
-    ),
+      } satisfies GuardApproval;
+    }),
   );
   return {
     state: "read",

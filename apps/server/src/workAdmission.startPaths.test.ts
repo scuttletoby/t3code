@@ -99,6 +99,9 @@ describe("agent turn start paths stay behind the work gate", () => {
         // Fork: only reads `get` and calls `releaseUnlessBusy` on the old session of a thread that
         // hands off; never starts a session or a turn.
         "fork/handoff/handoffEndWork.ts",
+        // Fork: only reads `get` to see whether a running turn's session reports that it took a
+        // steer; never starts a session or a turn.
+        "fork/resultsJoinTurn.ts",
         // Fork: only reads `isLive`/`get` and calls `releaseUnlessBusy` on a finished delegated
         // child's idle session; never starts a session or a turn.
         "fork/stopFinishedChildren.ts",
@@ -169,6 +172,8 @@ describe("agent turn start paths stay behind the work gate", () => {
         // Fork: wraps each session's startTurn with the MCP profile check and calls it only from
         // that wrap, so the turn still starts only through the gated turn services below.
         "fork/mcpProfileTurnCheck.ts",
+        // Fork: wraps it the same way with the check for a protected project's account.
+        "fork/protectedAccountCheck.ts",
         "orchestration-v2/ProviderSessionManager.ts",
         "orchestration-v2/ProviderTurnStartService.ts",
         "orchestration-v2/RunExecutionService.ts",

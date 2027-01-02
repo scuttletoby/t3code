@@ -30,6 +30,40 @@ export const orderThatApplies = (
   return settings.accountOrder.length === 0 ? undefined : settings.accountOrder;
 };
 
+/**
+ * The account list that applies for failover on a project: an explicit project or server
+ * `accountOrder` when set (an explicit empty project override disables failover there), else when
+ * `accountFailover` is on, every account of a provider that has at least two distinct accounts on
+ * this server (`automatic: true`). Undefined when off or while no provider has a second account.
+ */
+export const effectiveOrder = (
+  settings: Pick<
+    ServerSettingsValue,
+    "accountFailover" | "accountOrder" | "projectSettingsOverrides"
+  >,
+  projectId: ProjectId,
+  providers: ReadonlyArray<ServerProvider>,
+):
+  | { readonly order: ReadonlyArray<ProviderInstanceId>; readonly automatic: boolean }
+  | undefined => {
+  const explicit = orderThatApplies(settings, projectId);
+  if (explicit !== undefined) {
+    return explicit.length === 0 ? undefined : { order: explicit, automatic: false };
+  }
+  if (!settings.accountFailover) return undefined;
+  const order = providers
+    .filter((provider) =>
+      providers.some(
+        (other) =>
+          other.instanceId !== provider.instanceId &&
+          other.driver === provider.driver &&
+          !sameAccount(other, provider),
+      ),
+    )
+    .map((provider) => provider.instanceId);
+  return order.length === 0 ? undefined : { order, automatic: true };
+};
+
 /** How one account stands for the order. */
 export type AccountState =
   /** Its usage is known and no window is at its limit; or the owner marked it `noLimits`. */
@@ -51,11 +85,17 @@ const isCurrent = (window: WindowPace) =>
 const isFull = (window: WindowPace, pace: InstancePace) =>
   window.usedPercent! >= 100 - (window.effectiveReservePercent ?? pace.reservePercent);
 
-export function accountStateOf(pace: InstancePace | undefined): AccountState {
+export function accountStateOf(
+  pace: InstancePace | undefined,
+  options?: { readonly allowNoLimits?: boolean },
+): AccountState {
   if (pace === undefined) return { kind: "unknown", reason: "notRead" };
   const full = pace.windows.filter((window) => isCurrent(window) && isFull(window, pace));
   if (full.length > 0) return { kind: "spent", windows: full };
-  if (pace.verdict !== "unknown" || pace.unknownReason === "noLimits") return { kind: "open" };
+  if (pace.verdict !== "unknown") return { kind: "open" };
+  if (pace.unknownReason === "noLimits" && options?.allowNoLimits !== false) {
+    return { kind: "open" };
+  }
   return { kind: "unknown", reason: pace.unknownReason ?? "noReading" };
 }
 
@@ -145,6 +185,8 @@ export const moveByOrder = Effect.fnUntraced(function* <Target, E, R>(input: {
   readonly paceOf: (id: ProviderInstanceId) => Effect.Effect<InstancePace | undefined, never, R>;
   readonly targetOn: (id: ProviderInstanceId) => Effect.Effect<TargetOn<Target>, E, R>;
   readonly work: string;
+  /** True for automatic failover (no hand-written order): never moves subscription work to `noLimits`. */
+  readonly automatic?: boolean;
 }): Effect.fn.Return<OrderMove<Target> | undefined, E, R> {
   const { from, work } = input;
   const current = input.providers.find((provider) => provider.instanceId === from);
@@ -157,7 +199,10 @@ export const moveByOrder = Effect.fnUntraced(function* <Target, E, R>(input: {
   const full = `${from} is at its limit (${describeSpent(fromState.windows)})`;
   const skipped: Array<string> = [];
   for (const [index, instanceId] of ids.entries()) {
-    const candidate: OrderCandidate = { instanceId, state: accountStateOf(paces[index]) };
+    const candidate: OrderCandidate = {
+      instanceId,
+      state: accountStateOf(paces[index], { allowNoLimits: input.automatic !== true }),
+    };
     if (candidate.state.kind !== "open") {
       skipped.push(describeSkipped(candidate));
       continue;

@@ -1,11 +1,13 @@
 {
-  "why": "Every RPC in the group names its span category: the fleet usage read `fork.fleetUsage` (fork issue 1146) is a server read. The MCP profile facts read `fork.mcpProfileFacts` (fork issue 875) is a server read. The owner views `fork.ownerRead` and `fork.ownerAct` are server calls. The update pause (`fork.updatePause`, `fork.endUpdatePause`, fork issue 886) is a server call too.",
+  "why": "Every RPC in the group names its span category: the fleet usage read `fork.fleetUsage` (fork issue 1146) is a server read. The MCP profile facts read `fork.mcpProfileFacts` (fork issue 875) is a server read. The owner views `fork.ownerRead` and `fork.ownerAct` are server calls. The update pause (`fork.updatePause`, `fork.endUpdatePause`, fork issue 886) is a server call too. #3193: Show the linked machine’s provider icon and account badge on remote tasks. #3226: Classify the local model control RPC with the other server operations.",
   "added": [
     "\"fork.fleetUsage\": \"server\", // Fork (fleet usage)",
     "\"fork.mcpProfileFacts\": \"server\", // Fork (MCP profile facts)",
     "\"fork.ownerRead\": \"server\", // Fork (owner views)",
     "\"fork.ownerAct\": \"server\", // Fork (owner views)",
     "\"fork.updatePause\": \"server\", // Fork (update pause)",
-    "\"fork.endUpdatePause\": \"server\", // Fork (update pause)"
+    "\"fork.endUpdatePause\": \"server\", // Fork (update pause)",
+    "\"fork.remoteTaskProviders\": \"peerLinks\",",
+    "\"fork.localModel\": \"server\","
   ]
 }

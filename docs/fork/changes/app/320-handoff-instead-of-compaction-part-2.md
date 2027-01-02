@@ -1,5 +1,5 @@
 - Change: Handoff instead of compaction, part 2: the handoff service hands a big or idle thread to a fresh session in the same thread, with T3's state and the recent conversation, only while the thread is quiet and still at the run that triggered it, and shows the handoff in the thread as one gray line that opens its full text; after a restart it sets the idle timer again for a thread whose prompt cache is still warm. A thread that reads itself with `t3_thread_read` gets a line in place of the handoff message its session started from (whole with its `itemId`).
 - Why: Long threads keep their children, PRs and waits instead of compacting.
 - Setting: `server.handoff`, `projectOverride.handoff`
-- Default: off
+- Default: on for new installs
 - PR: [#320](https://github.com/scuttletoby/t3code/pull/320), [#1209](https://github.com/scuttletoby/t3code/pull/1209), [#1536](https://github.com/scuttletoby/t3code/pull/1536)

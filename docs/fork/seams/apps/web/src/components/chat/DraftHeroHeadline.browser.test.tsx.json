@@ -1,0 +1,7 @@
+{
+  "why": "#3229: Share the existing fake environment for the project folder picker in drafts and saved threads.",
+  "added": [
+    "import { testProjectFolders } from \"../fork/testProjectFolders\";",
+    "testProjectFolders();"
+  ]
+}

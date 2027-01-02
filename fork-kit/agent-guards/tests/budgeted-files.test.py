@@ -359,6 +359,7 @@ class Roll(Base):
 class Guard(Base):
     def setUp(self):
         super().setUp()
+        self.active = os.path.join(self.state, '.active-calls.json')
         self.transcript = os.path.join(self.tmp, 'session.jsonl')
         with open(self.transcript, 'w') as f:
             f.write(json.dumps({'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S.000Z',
@@ -366,11 +367,11 @@ class Guard(Base):
         self.item(self.started, 'w-1', title='one', machine='pc')
         budgeted.generate(log=lambda _x: None)
 
-    def hook(self, event, **ti):
+    def hook(self, event, parent='test', **ti):
         ev = dict({'session_id': 's1', 'transcript_path': self.transcript, 'cwd': self.tmp}, **event)
         if ti:
             ev['tool_input'] = ti
-        r = fx.run_hook('budgeted-files-guard', ev, self.machine, env=self.env)
+        r = fx.run_hook('budgeted-files-guard', ev, self.machine, env=self.env, parent=parent)
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout) if r.stdout.strip() else {}
         hso = out.get('hookSpecificOutput') or {}
@@ -446,6 +447,8 @@ class Guard(Base):
             ('notes grown over the cap by an Edit the Pre check missed', 'Edit',
              lambda: self.put(self.notes, '## new\n' + 'z' * 610 + '\n'), None, 'blocked',
              'is 618 bytes, over its cap of 400. Run `budgeted-files roll notes`'),
+            ('an Edit of the notes cannot change a generated part', 'Edit',
+             lambda: self.put(self.state_file, edited), lambda: self.put(self.state_file, whole), 'passed', ''),
             ('the generator wrote the file during the call', 'Monitor',
              lambda: budgeted.generate(log=lambda _x: None), None, 'passed', ''),
             ('a deleted file put back from a backup', 'Bash',
@@ -457,15 +460,94 @@ class Guard(Base):
                 if before:
                     before()
                 call = {'tool_name': tool, 'tool_use_id': f'toolu_{n}'}
-                ti = {'command': 'true'} if tool != 'Edit' else {'file_path': os.path.join(self.tmp, 'other.md'),
-                                                                   'old_string': 'a', 'new_string': 'b'}
+                ti = {'command': 'true'} if tool != 'Edit' else {
+                    'file_path': self.notes, 'old_string': 'a', 'new_string': 'b'}
                 self.assertEqual(self.hook(dict(call, hook_event_name='PreToolUse'), **ti)[0], 'passed')
                 if during:
                     during()
                 got, why = self.hook(dict(call, hook_event_name='PostToolUse'), **ti)
                 self.assertEqual(got, want, why)
                 self.assertIn(reason, why)
-        self.assertEqual(os.listdir(os.path.join(self.state, 'calls')), [])    # each record is taken after its call
+        self.assertFalse(os.path.exists(self.active))    # each record is taken after its call
+
+    def test_overlapping_calls_only_block_the_writer(self):
+        for tool, writer_first in [('Bash', True), ('Monitor', False)]:
+            with self.subTest(tool=tool, writer_first=writer_first):
+                self.put(self.notes, 'short')
+                reader = dict(session_id='s1', tool_name=tool, tool_use_id='read',
+                              tool_input={'command': 'cat DECISIONS.md'})
+                writer = dict(session_id='s2', tool_name='Edit', tool_use_id='edit',
+                              tool_input={'file_path': 'DECISIONS.md', 'old_string': 'short', 'new_string': 'long'})
+                calls = (reader, writer) if writer_first else (writer, reader)
+                for call in calls:
+                    self.assertEqual(self.hook(dict(call, hook_event_name='PreToolUse')), ('passed', ''))
+                    if call == calls[0]:
+                        # A long build or Monitor remains open regardless of its age.
+                        os.utime(self.active, (time.time() - 90000,) * 2)
+                self.put(self.notes, 'x' * 500)  # the tool applied the edit differently than Pre predicted
+                results = {}
+                for call in reversed(calls):
+                    results[call['session_id']] = self.hook(dict(call, hook_event_name='PostToolUse'))
+                self.assertEqual(results['s2'][0], 'blocked')
+                self.assertIn('over its cap of 400', results['s2'][1])
+                self.assertEqual(results['s1'], ('passed', ''))
+        self.assertFalse(os.path.exists(self.active))
+
+    def test_abandoned_and_same_session_calls_do_not_hide_a_shell_write(self):
+        calls = os.path.join(self.state, 'calls')
+        os.makedirs(calls)
+        for i in range(3000):
+            self.put(os.path.join(calls, f's{i % 80}.exec-{i}.json'), '{}', age=i * 30)
+        other = dict(session_id='s2', tool_name='Bash', tool_use_id='lost', hook_event_name='PreToolUse')
+        self.hook(other, parent='claude')   # this parent exits immediately, without a Post
+        self.assertTrue(os.path.exists(self.active))
+        self.hook(dict(other, session_id='s1', tool_use_id='parallel'))
+        shell = dict(tool_name='Bash', tool_use_id='shell')
+        self.assertEqual(self.hook(dict(shell, hook_event_name='PreToolUse')), ('passed', ''))
+        self.put(self.notes, 'x' * 500)
+        post = dict(shell, hook_event_name='PostToolUse')
+        self.assertEqual(self.hook(post)[0], 'blocked')
+        self.assertEqual(self.hook(post), ('passed', ''))  # no record left for this call
+        self.assertEqual(len(os.listdir(calls)), 3000)
+        self.assertFalse(any(name.endswith('.overlap') for name in os.listdir(calls)))
+        self.hook(dict(shell, hook_event_name='Stop'))
+        self.assertFalse(os.path.exists(self.active))
+
+    def test_unsuccessful_calls_and_missed_events_do_not_leave_an_overlap(self):
+        call = dict(session_id='s2', tool_name='Bash', tool_use_id='failed')
+        for end in [dict(call, hook_event_name='PostToolUseFailure'),
+                    dict(call, hook_event_name='PermissionDenied'),
+                    dict(session_id='s2', hook_event_name='PostToolBatch', tool_calls=[call])]:
+            self.hook(dict(call, hook_event_name='PreToolUse'))
+            self.assertTrue(os.path.exists(self.active))
+            self.assertEqual(self.hook(end), ('passed', ''))
+            self.assertFalse(os.path.exists(self.active))
+        # A hook was interrupted. Only a sibling with a result has finished, even in the same prompt.
+        self.hook(dict(call, hook_event_name='PreToolUse'))
+        sibling = dict(call, tool_use_id='sibling', tool_name='Monitor')
+        self.hook(dict(sibling, hook_event_name='PreToolUse'))
+        self.put(self.transcript, json.dumps({'message': {'content': [
+            {'type': 'tool_result', 'tool_use_id': 'failed', 'is_error': True}]}}))
+        later = dict(call, tool_use_id='later')
+        self.hook(dict(later, hook_event_name='PreToolUse'))
+        self.hook(dict(later, hook_event_name='PostToolUse'))
+        self.assertTrue(os.path.exists(self.active))
+        self.hook(dict(sibling, hook_event_name='PostToolUse'))
+        self.assertFalse(os.path.exists(self.active))
+
+    def test_pre_only_providers_check_writes_without_leaving_open_calls(self):
+        self.put(self.notes, 'short')
+        event = dict(session_id='s2', tool_use_id='exec-id', hook_event_name='PreToolUse')
+        self.hook(dict(event, session_id='s1', tool_name='Bash'))
+        for provider in ('codex', 'antigravity'):
+            with mock.patch.dict(self.env, PROVIDER_HOOKS=provider):
+                self.hook(dict(event, tool_name='Bash'))
+                self.assertEqual(self.hook(dict(event, tool_name='Write'),
+                                           file_path=self.notes, content='x' * 500)[0], 'refused')
+        self.put(self.notes, 'x' * 500)
+        self.assertEqual(self.hook(dict(event, session_id='s1', tool_name='Bash', hook_event_name='PostToolUse')),
+                         ('passed', ''))
+        self.assertFalse(os.path.exists(self.active))
 
     def test_session_start_runs_the_generator_in_the_background(self):
         os.unlink(self.state_file)

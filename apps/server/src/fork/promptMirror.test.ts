@@ -1,7 +1,7 @@
 /**
  * Fork: `GET /api/fork/prompt-mirror` (fork/promptMirror.ts), mounted in a real
  * router with a fake auth: what a parent's open tasks wait on, here and on a linked machine, as
- * read-only cards. Never a secret value; a task that cannot be read is an unknown card, not none.
+ * read-only cards. Never a secret value; unreadable tasks stay out of chat.
  */
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
@@ -36,6 +36,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as PromptIndex from "./promptIndex.ts";
 import * as PromptMirror from "./promptMirror.ts";
 import type * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
+import type { AccountWait } from "./spentAccountHold.ts";
 
 const parentThread = ThreadId.make("thread:mirror-parent");
 const localTask = NodeId.make("node:mirror-local");
@@ -128,9 +129,12 @@ interface World {
   /** The prompt index's entries (promptIndex.ts); `null`: no index (a part tested alone). */
   index: ReadonlyArray<PromptIndex.IndexEntry> | null;
   parent: "there" | "missing" | "deleted";
+  parentStatus?: "cancelled" | "interrupted";
   childFails: boolean;
   there: RemoteTaskPrompts.PromptsRead;
   asks: number;
+  /** What automatic messages to the parent wait for (spentAccountHold.ts). */
+  wait?: AccountWait;
 }
 
 const layerThreads = (world: World) =>
@@ -140,6 +144,7 @@ const layerThreads = (world: World) =>
         world.parent === "missing"
           ? null
           : ({
+              status: world.parentStatus,
               deletedAt: world.parent === "deleted" ? "2026-01-01T00:00:00.000Z" : null,
               archivedAt: null,
             } as never),
@@ -173,6 +178,7 @@ const serve = (world: World, threadsLayer = layerThreads(world)) =>
             world.index === null
               ? null
               : { here: HERE, read: Effect.sync(() => world.index ?? []) },
+            () => Effect.sync(() => world.wait ?? null),
           ),
         );
       }),
@@ -219,6 +225,30 @@ const makeWorld = (): World => ({
 const decodeMirror = Schema.decodeUnknownSync(PromptMirrorShape);
 
 describe("the prompt mirror route", () => {
+  it.effect("names the account automatic messages to the thread wait for, and until when", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const world = makeWorld();
+        const get = yield* serve(world);
+        const waitOf = get("reader").pipe(
+          Effect.flatMap((response) => response.json),
+          Effect.map((body) => decodeMirror(body).accountWait),
+        );
+        expect(yield* waitOf).toBeUndefined();
+        const resetsAt = "2026-12-30T13:00:00.000Z";
+        const wait = {
+          type: "account",
+          instanceId: ProviderInstanceId.make("codex"),
+          name: "Codex 2",
+        } as const;
+        world.wait = { ...wait, spent: { label: "5-hour limit", resetsAt } };
+        expect(yield* waitOf).toEqual({ name: "Codex 2", resetsAt });
+        world.wait = { ...wait, spent: null };
+        expect(yield* waitOf).toEqual({ name: "Codex 2", resetsAt: null });
+      }),
+    ),
+  );
+
   it.effect("a reader sees each open prompt here and there as a card, no secret value", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -408,6 +438,24 @@ describe("the prompt mirror route", () => {
     ),
   );
 
+  it.effect("a running task can still ask its parent after Stop or a restart", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const world = makeWorld();
+        const get = yield* serve(world);
+        for (const status of ["cancelled", "interrupted"] as const) {
+          world.parentStatus = status;
+          const response = yield* get("reader");
+          expect(response.status).toBe(200);
+          const mirror = decodeMirror(yield* response.json);
+          expect(mirror.entries.map((entry) => entry.promptId)).toContain(
+            "request:mirror-question",
+          );
+        }
+      }),
+    ),
+  );
+
   it.effect("a linked machine is asked once while its answer is fresh, again after", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -423,7 +471,7 @@ describe("the prompt mirror route", () => {
     ),
   );
 
-  it.effect("a task that cannot be read is an unknown card, not nothing; not kept", () =>
+  it.effect("unreadable tasks stay out of chat and are retried", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const world = makeWorld();
@@ -431,10 +479,7 @@ describe("the prompt mirror route", () => {
         world.there = { type: "unknown", reason: "unreachable" };
         const get = yield* serve(world);
         const mirror = decodeMirror(yield* (yield* get("reader")).json);
-        expect(mirror.entries.map((entry) => [entry.taskId, entry.status, entry.reason])).toEqual([
-          [localTask, "unknown", "unreadable"],
-          [remoteTask, "unknown", "unreachable"],
-        ]);
+        expect(mirror.entries).toEqual([]);
         // An unknown answer is asked again on the next read.
         yield* get("reader");
         expect(world.asks).toBe(2);

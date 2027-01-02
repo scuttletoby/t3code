@@ -116,8 +116,8 @@ Tests: `python3 -I -B fork-kit/offsite-backup/tests/offsite.test.py` (fake resti
 
 ## Private provider originals
 
-Run `bin/provider-archive` from this kit as the data owner on a POSIX host. This opt-in
-export uses Python 3.11+ and SQLite. It reads registered roots locally. It never uses a
+Run `bin/provider-archive` as the data owner. This opt-in export uses SQLite and
+Python 3.11+ on POSIX or Python 3.14+ on native Windows. It reads registered roots locally. It never uses a
 provider login or the T3 CLI. There is no automatic install, transfer or expiry.
 
 Keep the configuration private, outside the checkout. For example, with invented aliases:
@@ -174,9 +174,13 @@ Keep the configuration private, outside the checkout. For example, with invented
   agent-history. Its optional `sessions` inventory is independent evidence, never a
   substitute for the originals. Omit a root to declare unavailable coverage.
 - Claude includes project session JSONL, subagents, titles and supported tool results.
+  Markdown documents directly in project memory folders are outside that inventory.
   Codex includes dated rollouts and flat archived rollouts. A move changes the restore
-  path and retains a single identity. Neon reads only UUID conversation databases
-  and digest-named media in `media_cas`. A stable database and WAL pair is recovered
+  path and retains a single identity. Compressed rollouts require temporary space
+  for one decoded file and, on POSIX, the `zstd` executable. They restore as the original JSONL.
+  A second UUID suffix identifies a separate file for the same session. Neon reads only UUID conversation databases
+  and digest-named media in `media_cas`. The folder is optional. Previously observed
+  media that disappears still fails the check. On POSIX a stable database and WAL pair is recovered
   in a private temporary directory and exported through SQLite backup. A changed
   pair, unexpected schema or unknown media layout leaves coverage incomplete.
 - T3 reads version 2 user `message.updated` payloads from `orchestration_events`
@@ -209,6 +213,59 @@ Both commands need write access to the private store and should run one at a tim
 Check records scan progress and retries. Only capture saves source bytes and advances
 the capture time used by `maxAgeSeconds`.
 
+### Reviewing historical prompt gaps
+
+When pruning preceded the first capture of an event, its projected prompt can
+survive without its event ID and ordering. Review each such loss privately. To
+acknowledge it, run `"$tool" accept-gaps "$store" "$decisions"` with a private JSON
+file for one T3 source. Supply its `origin`, `owner`, `account` and an `items` array.
+Each item needs the message `id`, `threadId` and a nonempty `reason`.
+
+The sealed inventory records each decision against the exact archived prompt.
+Import is atomic and repeatable. It refuses unknown prompts and messages with
+archived events. It does not refresh the capture time or scheduled receipt.
+Scans report matching losses as `acceptedPromptGaps`. New gaps, changed prompts
+and conflicting events still fail. Keep the decision file private and use the
+updated kit for subsequent scans.
+
+### Accepting a lost session by name
+
+Look for the original on every machine and in every backup first. A session whose
+file is truly gone can be accepted with the same command and a `sessions` array.
+Name every field. There is no wildcard.
+
+```json
+{
+  "sessions": [
+    {
+      "provider": "claude",
+      "origin": "desk",
+      "owner": "primary",
+      "account": "a",
+      "id": "11111111-2222-4333-8444-555555555555",
+      "reason": "disk replaced before the first capture"
+    }
+  ]
+}
+```
+
+Run a scan first. The import accepts only what that scan recorded as lost: a session
+known from T3 or agent-history without an archived original, or a provider file that
+check saw and that was gone before the next capture. For a file other than a session
+transcript, `id` is its path below the source root, or both UUIDs joined by `_` for
+a second Codex rollout. It refuses an unknown ID, one that is archived or still
+present, and any ID whose provider folder was unavailable or empty. One bad entry
+rejects the whole file. Importing the same decision again changes nothing, and a
+different reason for an accepted ID is refused.
+
+Raw counters stay as they were. `acceptedMissingNative`, `acceptedMissingHistory`
+and `acceptedUnverified` say how much of `missingNative`, `missingHistory` and
+`unverified` was accepted, and only the rest fails. A runner that compares raw
+counters must subtract them. When an accepted session comes back it is captured as
+usual and its decision ends. Losing it again before a capture fails until
+it is accepted again. A lost T3 row or a file with an older archived revision cannot
+be accepted.
+
 ### After agent-history drains on macOS
 
 Use the same store and config as a manual capture. The launcher can start under
@@ -233,8 +290,12 @@ arguments after them. Replace the examples with the owner's absolute paths.
 
 Keep the drain's regular wake-up (for example `RunAtLoad` and a five-minute
 `StartInterval`). A failed drain exits before capture. The first successful
-drain runs capture and check. Later drains skip both until `captureEverySeconds`
-(default one day, capped at `maxAgeSeconds`) from the last start. Allow time
+drain runs capture and check. Later drains run both when `captureEverySeconds`
+(default one day, capped at `maxAgeSeconds`) has elapsed since the last start,
+or sooner if any registered T3 database has a newer `event-log-prune-mark`.
+This captures the marked events before T3 can prune them a day later. A mark
+written during a run triggers another capture on the next successful drain.
+A missing or unreadable mark leaves the regular interval in effect. Allow time
 for another drain and both scans before `maxAgeSeconds`. A long sleep counts
 towards both limits. A clock rollback forces another run. A second simultaneous
 job exits with an error. The job never initializes or replaces a store.
@@ -256,9 +317,108 @@ before publication leaves the previous receipt due. Repeating a committed captur
 keeps all revisions. To stop scheduling, remove the wrapper or hook and its
 monitor check, keeping the store intact.
 
+### Checking whether a separate job is due
+
+A runner that launches capture and check separately can use the same interval
+and prune-mark rule before starting its worker.
+
+```sh
+"$tool" due "$last_success_receipt" "$config"
+```
+
+Exit 0 means run now, 1 means wait, and 2 means the probe failed. This reads
+the receipt and configured marks without starting a scan or updating the receipt.
+An empty legacy stamp or a partial run cannot postpone the next capture. Set
+`captureEverySeconds` to 72000 to become due 20 hours after the last start
+if no mark arrives sooner. Actual start time depends on the next drain.
+
+Keep the runner lock through both scans. Only after success, atomically replace
+the receipt with the same four fields as `after-drain` above. Record `started`
+before capture, with fractional seconds. The due check decides timing only.
+Check both phase results for failures, including any nonzero `promptGaps`,
+even if an older counter was higher. Only `accept-gaps` can acknowledge a
+specific historical prompt or lost session. Leave the last success intact on failure.
+
+Phase exit 1 means the scan finished with coverage gaps. A runner that still
+records success over reviewed old gaps must compare every failing counter,
+including `missingHistory`, `missingNative`, `unresolved` and `skipped`, and log
+that it did so. Agent history names a Codex session by its rollout file. The kit
+matches that name to the archived UUID, so a rise in `missingHistory` means a
+session without an original.
+
+### Native Windows capture
+
+Keep the released kit in a stable private directory. Use the same private JSON
+config and account aliases as above. Python expands `~` to the user profile.
+Register only real directories, including each separate profile in use.
+
+| Kind     | Root                                                                                              |
+| -------- | ------------------------------------------------------------------------------------------------- |
+| `codex`  | `~/.codex` (both `sessions` and `archived_sessions`)                                              |
+| `claude` | `~/.claude/projects`                                                                              |
+| `neon`   | `~/.gemini/antigravity` and each `~/.t3/userdata/providers/antigravity/<profile>/antigravity-acp` |
+| `t3`     | `~/.t3/userdata` when running a local server. Map its instances in `accounts`.                    |
+
+Run these commands from the kit in Windows PowerShell as the signed-in user.
+Choose an owner-only folder under the profile on a private volume. Keep the
+config there, outside the store. Run `init` only once for a **new** store.
+For an existing store, keep the key and database together and check its ACL
+before reuse. The tasks never initialize a store.
+
+```powershell
+$python = (Get-Command python.exe).Source  # CPython 3.14+ with compression.zstd
+$store = Join-Path $env:LOCALAPPDATA 'agent-history\originals'
+$config = Join-Path $env:LOCALAPPDATA 'agent-history\provider-archive.json'
+& $python -IB .\bin\provider-archive init $store
+.\windows\provider-archive.ps1 Install $store $config $python -WhatIf
+.\windows\provider-archive.ps1 Install $store $config $python
+```
+
+Install registers or updates two limited, below-normal Task Scheduler jobs for
+this user. Both start at logon and repeat while signed in. They launch through
+`conhost.exe --headless` to avoid a console flash. The host can return zero even
+when PowerShell fails. Check the receipt with `status` for actual coverage or run
+the script with `Monitor` instead of `Install` for a console check.
+
+Capture checks every 15 minutes using the same daily and prune-mark rules as
+macOS. If capture saves a file and check sees a later append, the receipt
+counts it as pending but coverage holds as of capture. A file that changes
+during capture or is locked brings the next wake forward. So does an item
+first seen by check, including a new session, sidecar, media file or T3 row.
+Early retries check the inventory seal and verify newly written revisions.
+The daily scan still verifies every revision on its original schedule.
+A lost pending item is a coverage failure.
+
+Optional `deferWhileRunning` process names (without `.exe`) in the config
+pause capture without refreshing the receipt and silence all popups.
+
+Monitor checks every five minutes. The scheduled monitor gives a missing or
+stale receipt one wake (15 minutes) to recover at logon. It reports PENDING
+for up to two hours with the capture lock held. Stale and running share a
+clock. When a deferral ends, Monitor resumes after a gap longer than
+15 minutes, or its first run since GREEN finds a pending retry, capture gets
+a fresh wake. The 24-hour outage limit includes
+repeated deferrals but excludes those gaps in monitoring. A completed
+capture with new items awaiting retry restarts that limit. A retry turns
+RED when the same item misses three consecutive captures or a pending
+retry gets no new receipt for an hour. A missing store, failed run or other
+loss is RED immediately. While a listed program runs, RED stays silent. The monitor
+records the current condition and last alert in `<config>.monitor.json` beside
+the private config. It shows a timed popup once per problem and clears the
+record on GREEN. Disable both Provider archive tasks to pause them.
+
+Windows short scans reuse a verified file at the same relative path, size and
+modification time. They apply the same two-second guard and seven-day full
+read as POSIX. A same-size edit with restored timestamps can go undetected
+until the full read. Python decodes zstd before hashing. Readers share read,
+write and delete access so the provider can append or rotate.
+SQLite serializes a read-only transaction with committed WAL pages,
+preserving the database header. Allow memory for one conversation database.
+The POSIX backup command and its mount jobs remain separate.
+
 ### Short and full scans
 
-- A short scan walks the roots again. It reuses a verified revision only at the
+- On POSIX a short scan walks the roots again. It reuses a verified revision only at the
   same relative path with matching device, inode, size, ctime and mtime. Neon checks
   the database and WAL together. Changes, missing signatures, a clock rollback and
   files modified within two seconds of the previous read force a reread. T3 and
@@ -273,12 +433,16 @@ The first scan of a version 1 store reads everything and upgrades the inventory
 in place. Use the updated tool for that store afterward. The keyed seal covers
 scan state and revisions. A transaction commits them together with any new blocks
 after verification. An interruption rolls the transaction back. A partial scan
-keeps readable originals and reports gaps. Empty input, missing and shorter files
-remain failures. Earlier revisions survive and returning files are read again.
+keeps readable originals and reports gaps. Register a trusted recovery directory
+as another root with the same provider, origin, owner and account. A verified
+session or sidecar absent from those roots counts as `archivedOnly`. Archived
+sessions also satisfy matching native and history references. Empty inputs,
+unavailable roots, unresolved retries, shorter files and other missing items
+still fail. Returning files are read again.
 
 `filesRead` and `filesUnchanged` count provider files read and reused respectively
 (a Neon database with its WAL counts once). Reuse contributes no `sourceBytes`.
-`changedWhileRead` counts files that changed during a completed read. Capture keeps
+`changedWhileRead` counts files that changed during a completed read. On POSIX capture keeps
 the bytes and the next scan reads the file again. The third consecutive change and
 each further change also count as `unverified`, as does disappearance before a
 verified read. Other gaps such as torn records, pending bytes or an unstable database

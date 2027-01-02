@@ -73,6 +73,7 @@ const layerFixedPeerLink = (
           },
           url: "https://peer.example",
           token: "fixture",
+          serverVersion: box.serverVersion,
           capabilities: box.capabilities,
         }),
       recordOutcome: () => Effect.void,

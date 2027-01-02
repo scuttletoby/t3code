@@ -191,8 +191,19 @@ export function refresh(
   const source = message.notification.source;
   const requests = stamps(source);
   const current = requests.filter((stamp) => !stale(projection, stamp));
-  if (current.length === requests.length) return undefined;
-  return { ...message, ...render(current, source.queuedWaits) };
+  // Older queued slot wakes have only a relative countdown. It began before queueing.
+  const waits = source.queuedWaits.map((line) =>
+    line.replace(
+      /^(\[wait [^\]]+\] slot(?: [^:]+)?: free\. )Call delegate_task or t3_thread_send within \d+ s; the slot is held for this thread\./u,
+      "$1The earlier hold may have expired. Try delegate_task or t3_thread_send again.",
+    ),
+  );
+  if (
+    current.length === requests.length &&
+    waits.every((line, i) => line === source.queuedWaits[i])
+  )
+    return undefined;
+  return { ...message, ...render(current, waits) };
 }
 
 export const fold = Effect.fn("BusyNotices.fold")(function* (

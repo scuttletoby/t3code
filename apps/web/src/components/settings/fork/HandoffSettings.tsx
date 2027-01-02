@@ -195,7 +195,7 @@ export function HandoffPrimaryRows({ isProjectScope }: { readonly isProjectScope
             />
           ) : null)
         }
-        description={`Mode for threads that run for a long time: the Assistant, and a project's orchestrator (a thread you give that role from its menu). A thread's own choice still wins. Choose who writes notes under Advanced → Who writes the handoff note. Agent uses an extra paid turn. ${defaultIs("handoffRoles")}`}
+        description={`Mode for threads that run for a long time: the Assistant, a project's orchestrator, and its sub-orchestrators and gardener (threads you give that role from their menu). A thread's own choice still wins. Choose who writes notes under Advanced → Who writes the handoff note. Agent uses an extra paid turn. ${defaultIs("handoffRoles")}`}
         control={
           <RolesSelect
             value={shown.roles ?? "inherit"}

@@ -1962,19 +1962,60 @@ def wait_quiet(cfg, live_version, say):
                 raise QuietSuperseded('superseded by a manual update request; nothing was changed')
 
 
-def _hooks(run, name, paths, home):
-    """A run's pre or post hooks, in one step. They keep the host pause's marker (pause.py): the pre hooks set it
-    before the first runs, the post hooks remove it once every one ran ok. A pause that was held before the run (or
-    set by hand while it ran) is not the run's to end: the pre hooks journal it (`heldBefore`) and run, the post
-    hooks do not run and it stays on."""
-    with pause.hooks_lock(run.state_dir), run.step(name, **(
-            {'heldBefore': pause.held(pause.read(run.state_dir))} if name == 'pre-hooks' else {})) as facts:
+def _not_ours(state_dir, run_id, command):
+    marker = pause.read(state_dir) or {}
+    if marker.get('runId') != run_id or marker.get('by') != f't3-golive {command}':
+        return 'no pause marker belonging to this run'
+    return None
+
+
+def _pre_stop_cleanup(started):
+    marker = started.get('pause-marker', {})
+    if marker.get('version') == 1:
+        return {'markerOnly': not marker.get('hooks') or 'pre-hooks' not in started}
+    return None
+
+
+def pending_cleanup(run):
+    """Before a stop, guards can only undo this run's own pause. Old journals may only record post intent."""
+    started = {s['step']: s['data'] or {} for s in run['steps'] if s['phase'] == 'started'}
+    # Older writers could lose the start to a short write, then append a complete done line.
+    if any(s['step'] == 'pre-hooks' and s['phase'] == 'done' for s in run['steps']):
+        started.setdefault('pre-hooks', {})
+    if 'markerOnly' in started.get('post-hooks', {}):
+        if 'pre-hooks' in started and started.get('pause-marker', {}).get('hooks'):
+            return {'markerOnly': False}
+        return started['post-hooks']
+    if 'stopping' in started or 'stop-service' in started:
+        return None  # normal takeover once a stop began
+    return _pre_stop_cleanup(started)
+
+
+def _hooks(run, name, paths, home, progress=None):
+    """Keep the marker and hooks under one lock. A back keeps its original single pre step."""
+    with pause.hooks_lock(run.state_dir):
+        if name == 'pre-hooks' and run.command != 'back':
+            with run.step('pause-marker', version=1, hooks=bool(paths)):
+                if paths:
+                    pause.mark(run.state_dir, f't3-golive {run.command}', 'its stop of T3', runId=run.id)
+        return _locked_hooks(run, name, paths, home, progress)
+
+
+def _locked_hooks(run, name, paths, home, progress):
+    start = {'heldBefore': pause.held(pause.read(run.state_dir))} if name == 'pre-hooks' else progress
+    with run.step(name, **(start or {})) as facts:
         facts['ran'] = []
         if name == 'post-hooks' and (why := pause.kept(run.state_dir)):
             facts['kept'] = why
             return None
-        if name == 'pre-hooks' and paths:
-            pause.mark(run.state_dir, f't3-golive {run.command}', 'its stop of T3')
+        if name == 'post-hooks' and progress is not None:
+            if why := _not_ours(run.state_dir, run.id, run.command):
+                facts['kept'] = why
+                return None
+            if progress['markerOnly']:
+                paths = ()
+        if name == 'pre-hooks' and paths and run.command == 'back':
+            pause.mark(run.state_dir, f't3-golive {run.command}', 'its stop of T3', runId=run.id)
         for path in paths:
             ok, detail = _run_command(path, home, HOOK_TIMEOUT)
             facts['ran'].append(detail)
@@ -1984,6 +2025,50 @@ def _hooks(run, name, paths, home):
         if name == 'post-hooks':
             pause.unmark(run.state_dir)
     return None
+
+
+def before_stop(run, cfg, adapter, server, with_barrier, owner_says_go, say, last_check, unit, message,
+                stopped=lambda: None, guard_detail=''):
+    """Raise, pause and check up to the stop boundary. Leave interrupts to the guard and rollback to the caller."""
+    try:
+        why = barrier.hold(run, cfg, server, owner_says_go, say, stopped) if with_barrier else None
+        if why is None:
+            why = _hooks(run, 'pre-hooks', cfg.pre_hooks, cfg.home)
+        if why is None:
+            why = last_check()
+        # Probes above and even the quiet command can take time. Revalidate before opening the gap.
+        if why is None and not owner_says_go:
+            why = barrier.changed(run, cfg, server, with_barrier, lambda: quiet_now(cfg, server['version']))
+        if why is None:
+            why = check_mod.server_changed(cfg, adapter, server)
+        if why is None and not _guard_alive(adapter, unit):
+            why = f'the guard {unit} is not running any more{guard_detail}'
+        if why is None:
+            why = stopped() or open_gap(cfg.home)
+        if why is None:
+            say(message)
+            return
+    except Exception as error:  # noqa: BLE001  (raise it again after both cleanup attempts)
+        why = error
+    raise stop_refusal(run, cfg, adapter, why, say)
+
+
+def stop_refusal(run, cfg, adapter, why, say, watch=None):
+    """No stop was attempted. Close the watch and undo each pause even if another cleanup failed."""
+    if watch is not None:
+        try:
+            watch.close()
+        except Exception as e:
+            why.add_note(f'then closing the stray watch failed: {type(e).__name__}: {e}')
+    post_error = None
+    if progress := _pre_stop_cleanup(run.started):
+        try:
+            post_error = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home, progress)
+        except Exception as e:  # noqa: BLE001  (still lift the barrier)
+            post_error = f'{type(e).__name__}: {e}'
+    # A stop start line can already be durable when step entry is interrupted. Record scoped
+    # cleanup before the guard sees that line as permission to take over an earlier pause.
+    return barrier.refusal(run, cfg, adapter, why, say, post_error=post_error)
 
 
 def _wait_started(cfg, adapter, version, old_pid):
@@ -2358,9 +2443,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
             say(_room_note(incomplete, kept)[2:])
         _free_check(cfg, _plan_total(cfg), incomplete, kept)  # before the wait: no use waiting hours for no room
         with_barrier = barrier.usable(cfg, server, owner_says_go, say)
-        if cfg.quiet_command is None and not owner_says_go and not with_barrier:
-            raise journal.Refused(barrier.NO_QUIET)
-        if not owner_says_go and not with_barrier:
+        if barrier.needs_quiet(cfg, with_barrier, owner_says_go):
             wait_quiet(cfg, server['version'], say)
             _free_check(cfg, _plan_total(cfg), incomplete, kept)  # and again after it: the wait may have taken hours
         # the wait may have taken hours: all of it again
@@ -2374,11 +2457,8 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
         # the folder is the run's copy, kept (dropped_if_unused), once the copy at the stop began, and from the stop
         # until T3 is verified running again: never a home-sized delete while T3 may be down
         keep = {'stopped': False, 'copying': False, 'runsAgain': False, 'manifest': False}
-        with dropped_if_unused(
-            run, cfg.backup_dir, dest,
-            lambda: ((keep['copying'] and (not rollout_copy or keep['manifest']))
-                     or (keep['stopped'] and not keep['runsAgain'])),
-        ) as made:
+
+        def prepare(made):
             with run.step('pre-copy', dest=dest, throwaway=True) as facts:
                 held = precopy(run, cfg.home, dest, made, rollout_copy=rollout_copy)
                 facts['files'] = sum(h[0] == 'file' for h in held.values())
@@ -2394,33 +2474,32 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
                 raise journal.Refused(f'the guard {unit} did not come up within {GUARD_WAIT} s'
                                       f'{": " + facts["error"] if "error" in facts else ""}; T3 was not stopped; '
                                       f'{look}')
-            busy = barrier.hold(run, cfg, server, owner_says_go, say) if with_barrier else None
-            if busy is not None:  # no pre hook ran, so no post hook does
-                raise barrier.refusal(run, cfg, adapter, busy, say)
-            failed_hook = _hooks(run, 'pre-hooks', cfg.pre_hooks, cfg.home)
-            if failed_hook is None and not owner_says_go:
-                failed_hook = barrier.changed(run, cfg, server, with_barrier, lambda: quiet_now(cfg, server['version']))
-            if failed_hook is None:  # the last look before the stop
-                failed_hook = _server_changed(cfg, adapter, server) or _home_problem(cfg)
-            if failed_hook is None and not _guard_alive(adapter, unit):
-                failed_hook = f'the guard {unit} is not running any more ({look})'
-            # before the marker: a run refused here leaves none behind for SSH launches to wait on
-            failed_hook = failed_hook or _blind(cfg, adapter, server) or open_gap(cfg.home)
-            if failed_hook is not None:
-                again = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
-                if again:  # jobs may stay paused: not a clean refusal, the owner must look (settle)
-                    raise RuntimeError(f'{failed_hook}; T3 was not stopped; then a post hook failed: {again}')
-                raise barrier.refusal(run, cfg, adapter, failed_hook, say)
-            say(f'stopping {osadapter.UNIT} (t3 {server["version"]}, pid {server["pid"]}) for the copy')
+            return held, unit, look
+
+        with dropped_if_unused(
+            run,
+            cfg.backup_dir,
+            dest,
+            lambda: (
+                (keep['copying'] and (not rollout_copy or keep['manifest']))
+                or (keep['stopped'] and not keep['runsAgain'])
+            ),
+        ) as made:
+            held, unit, look = prepare(made)
+            before_stop(
+                run, cfg, adapter, server, with_barrier, owner_says_go, say,
+                lambda: _home_problem(cfg) or _blind(cfg, adapter, server), unit,
+                f'stopping {osadapter.UNIT} (t3 {server["version"]}, pid {server["pid"]}) for the copy',
+                guard_detail=f' ({look})',
+            )
             error, lock, stopping, watch = None, None, False, None
             try:
                 # From before the stop until T3 runs again: a server a desktop app's SSH launch starts on the home is
                 # stopped (strays.py); one that ran while the copy was made fails the copy (it may miss its writes).
                 watch = strays.Watch(cfg.home, adapter.own_unit())
-                keep['stopped'] = True
                 with run.step('stop-service', version=server['version'], pid=server['pid'], ownerSaysGo=owner_says_go,
                               marker=handoff.marker_path(cfg.home)):
-                    stopping = True
+                    stopping = keep['stopped'] = True
                     adapter.stop()
                     _wait_stopped(adapter, server['pid'])
                     lock = hold_owner_lock(os.path.join(cfg.home, 'userdata'), STOP_WAIT)
@@ -2448,6 +2527,8 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
                     facts['manifest'] = os.path.join(dest, MANIFEST)
                     facts['reportCounts'] = result.get('counts')  # read by check before the wait; `back` compares
             except BaseException as e:
+                if not stopping:
+                    raise stop_refusal(run, cfg, adapter, e, say, watch)
                 error = e
             finally:
                 if lock is not None:
@@ -2492,8 +2573,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
 
 def _guard_checks(run):
     steps = {(s['step'], s['phase']) for s in run['steps']}
-    paused = ('pre-hooks', 'started') in steps and ('post-hooks', 'done') not in steps
-    return ('stop-service', 'started') in steps, paused
+    return ('stop-service', 'started') in steps, pause.hooks_pending(steps)
 
 
 def guard(cfg, adapter, run_id):
@@ -2546,10 +2626,16 @@ def guard(cfg, adapter, run_id):
             except osadapter.AdapterError as e:
                 did.append(f'could not start {osadapter.UNIT}: {e}')
         if raised:
-            did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id))) else []
+            did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id, command='copy'))) else []
         if paused:
-            did += pause.run_post_hooks(cfg.state_dir, cfg.post_hooks,
-                                        lambda p: _run_command(p, cfg.home, HOOK_TIMEOUT))
+            cleanup = pending_cleanup(mine[0]) if mine else None
+            paths = () if cleanup and cleanup['markerOnly'] else cfg.post_hooks
+            did += pause.run_post_hooks(
+                cfg.state_dir,
+                paths,
+                lambda p: _run_command(p, cfg.home, HOOK_TIMEOUT),
+                unless=lambda: cleanup and _not_ours(cfg.state_dir, run_id, 'copy'),
+            )
         return _guard_done(cfg.state_dir, run_id, bool(mine), did)
 
 

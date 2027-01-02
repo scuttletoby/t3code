@@ -1,0 +1,7 @@
+{
+  "why": "Mount the fork’s agent memory row only when selected in thread details.",
+  "added": [
+    "import { AgentMemory } from \"../fork/fleetLoad/AgentMemory\";",
+    "agentMemory: visible.agentMemory ? <AgentMemory /> : null,"
+  ]
+}

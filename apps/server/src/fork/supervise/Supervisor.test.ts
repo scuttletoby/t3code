@@ -17,6 +17,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -84,6 +85,8 @@ interface Threads {
   }>;
   /** Override run status per thread (`running` exercises ended-only selection). */
   readonly runStatus: Map<string, string>;
+  /** Runs of `runs` that were cancelled while queued: they never started. */
+  readonly neverStarted: Set<string>;
 }
 const threadsState = (): Threads => ({
   sent: [],
@@ -100,6 +103,7 @@ const threadsState = (): Threads => ({
   liveSessions: new Map(),
   extraTasks: [],
   runStatus: new Map(),
+  neverStarted: new Set(),
 });
 
 /**
@@ -177,7 +181,11 @@ const world = (
             : fields.includes("providerThreads")
               ? {
                   providerThreads: state.providerThreads.get(threadId) ?? [],
-                  ...(fields.includes("providerSessions") ? { providerSessions: [] } : {}),
+                  ...(fields.includes("providerSessions")
+                    ? {
+                        providerSessions: [...state.liveSessions.keys()].map((id) => ({ id })),
+                      }
+                    : {}),
                 }
               : fields.includes("turnItems")
                 ? {
@@ -199,13 +207,16 @@ const world = (
                     runs: [`${threadId}-r1`, ...(state.runs.get(threadId) ?? [])].map(
                       (id, idx, all) => ({
                         id,
-                        status:
-                          idx === all.length - 1
+                        status: state.neverStarted.has(id)
+                          ? "cancelled"
+                          : idx === all.findLastIndex((other) => !state.neverStarted.has(other))
                             ? (state.runStatus.get(threadId) ?? "completed")
                             : "completed",
-                        startedAt: DateTime.makeUnsafe("2026-12-22T00:30:00.000Z"),
+                        startedAt: state.neverStarted.has(id)
+                          ? null
+                          : DateTime.makeUnsafe("2026-12-22T00:30:00.000Z"),
                         completedAt:
-                          idx === all.length - 1 && state.runStatus.get(threadId) === "running"
+                          !state.neverStarted.has(id) && state.runStatus.get(threadId) === "running"
                             ? null
                             : DateTime.makeUnsafe("2026-12-22T01:00:00.000Z"),
                         delegatedTaskId: threadId === C ? "t" : null,
@@ -323,6 +334,7 @@ const files = Effect.gen(function* () {
     waits: path.join(stateDir, WAIT_STORE_FILE),
     ledger: path.join(stateDir, Supervisor.LEDGER_FILE),
     alerts: path.join(stateDir, Supervisor.ALERTS_FILE),
+    heartbeat: path.join(stateDir, Supervisor.HEARTBEAT_FILE),
     steps: path.join(stateDir, NEEDS_YOU_STEPS_FILE),
     reportCheck: path.join(stateDir, Supervisor.REPORT_CHECK_FILE),
     read: readDryRun(dryRun).pipe(Effect.map((run) => run!)),
@@ -357,6 +369,46 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
       assert.deepStrictEqual((yield* read).silence, silence);
       assert.deepStrictEqual(rows(yield* read), [{ key: REPORT, ticks: 2, wouldSend: true }]);
     }).pipe(Effect.provide(world(new Set()))),
+  );
+
+  it.effect("leaves an unchanged file alone, but not a missing, changed or earlier one", () =>
+    Effect.gen(function* () {
+      const { fs, dryRun, ledger, alerts, heartbeat } = yield* files;
+      const inodes = Effect.forEach([ledger, alerts, dryRun, heartbeat], (file) =>
+        fs.stat(file).pipe(Effect.map((info) => Option.getOrThrow(info.ino))),
+      );
+      const supervisor = yield* Supervisor.make();
+      yield* supervisor.tick();
+      const first = yield* inodes;
+      const texts = yield* Effect.forEach([ledger, alerts], (file) => fs.readFileString(file));
+      yield* TestClock.adjust("1 minute");
+      yield* supervisor.tick();
+      const second = yield* inodes;
+      assert.deepStrictEqual(second.slice(0, 2), first.slice(0, 2));
+      // The two files whose time says the supervisor lives are written at every tick.
+      assert.notStrictEqual(second[2], first[2]);
+      assert.notStrictEqual(second[3], first[3]);
+      assert.include(yield* fs.readFileString(heartbeat), "1970-01-01T00:01:00.000Z");
+
+      // The log archive's alarm reaches the owner from the server, without a collector.
+      const queue = `${(yield* ServerConfig).logsDir}/.archive-v1`;
+      yield* fs.makeDirectory(queue, { recursive: true });
+      yield* fs.writeFileString(`${queue}/trace.uncollected`, "");
+      yield* supervisor.tick();
+      assert.include(yield* fs.readFileString(alerts), "log_archive:trace:uncollected:");
+      yield* fs.remove(queue, { recursive: true });
+
+      yield* fs.remove(alerts);
+      yield* fs.writeFileString(ledger, "");
+      yield* supervisor.tick();
+      assert.deepStrictEqual(
+        yield* Effect.forEach([ledger, alerts], (file) => fs.readFileString(file)),
+        texts,
+      );
+      const third = yield* inodes;
+      yield* (yield* Supervisor.make()).tick();
+      assert.notStrictEqual((yield* inodes)[1], third[1]);
+    }).pipe(Effect.provide(world(new Set(), undefined, { ...threadsState(), delivered: true }))),
   );
 
   it.effect("names what it cannot read, and gives no row from it", () => {
@@ -613,6 +665,7 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
     () => {
       const state = threadsState();
       const reading = Layer.succeed(PromptIndex.PromptIndexService, {
+        localPage: Effect.die("not read"),
         reader: {
           here: "here" as never,
           read: Effect.die("not read"),
@@ -659,6 +712,7 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
         ],
       };
       const reading = Layer.succeed(PromptIndex.PromptIndexService, {
+        localPage: Effect.die("not read"),
         reader: {
           here: "here" as never,
           read: Effect.die("not read"),
@@ -800,6 +854,38 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
         assert.isDefined(unreadable);
         assert.include(unreadable!.evidence, "Not confirmed:");
       }).pipe(Effect.provide(holdWorld));
+    },
+  );
+
+  it.effect(
+    "reads the session of the run that works when a newer queued run was cancelled (#3170)",
+    () => {
+      const state = threadsState();
+      state.runs.set(C, ["c-r2", "c-r3"]);
+      state.neverStarted.add("c-r3");
+      state.runStatus.set(C, "running");
+      // Switched provider: the old session is gone, the run works on the new one.
+      state.providerThreads.set(C, [
+        { appThreadId: C, providerSessionId: "sess-old" },
+        { appThreadId: C, providerSessionId: "sess-new" },
+      ]);
+      state.liveSessions.set("sess-old", false);
+      state.liveSessions.set("sess-new", true);
+      return Effect.gen(function* () {
+        const { read } = yield* files;
+        const supervisor = yield* Supervisor.make();
+        const dead = read.pipe(
+          Effect.map((run) =>
+            run.rows.filter((row) => row.kind === "child_dead").map((row) => row.evidence),
+          ),
+        );
+        yield* supervisor.tick();
+        assert.deepStrictEqual(yield* dead, []);
+
+        state.liveSessions.set("sess-new", false);
+        yield* supervisor.tick();
+        assert.deepStrictEqual(yield* dead, ["Run c-r2 is open but has no provider session."]);
+      }).pipe(Effect.provide(world(new Set(), undefined, state)));
     },
   );
 

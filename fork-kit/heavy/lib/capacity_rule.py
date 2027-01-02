@@ -184,13 +184,14 @@ def _without_cap(psi, cap):
 
 
 def raw_level(prule, r, margin, previous_swap_free=None, now_ms=None):
-    """(level, calm, trend known, unread, signal). Swap counts by its trend, not its level: nearly full and filling is
+    """(level, calm, trend known, unread, signal, stall only). Swap counts by its trend, not its level: nearly full and filling is
     elevated, filling is never calm; with no previous swap read the trend is unknown (see next_pressure). unread: the
     level is "elevated" because a part could not be read (it then goes up at once, see next_pressure). The machine's
     PSI counts without the stall of a cgroup at its own limit (capPsi) except for the severe line. The swap trend
     counts only where the machine has no PSI: where the kernel says how long tasks wait for memory, that decides, and
     free swap moves by tens of MB a second with nobody waiting (swap full of idle pages refills after a process
-    exits; 12-22: 13 MB/s over 30 s, PSI some under 1 %)."""
+    exits; 12-22: 13 MB/s over 30 s, PSI some under 1 %). stall only: not calm because of PSI alone (under the severe
+    line), all else would count as calm."""
     el, sev, calm = prule['elevated'], prule['severe'], prule['calm']
     avail100 = r['availableMb'] * 100
     # Only the same sample can vouch for a capped descendant and room in its parent slice.
@@ -200,44 +201,46 @@ def raw_level(prule, r, margin, previous_swap_free=None, now_ms=None):
         box = _without_cap(box, r.get('capPsi'))
     for name, psi in (('machine', r['psi']), ('box', box)):
         if isinstance(psi, dict) and psi['fullAvg10Pct'] >= sev['psiFullAvg10Pct']:
-            return 'severe', False, True, False, f"{name} full {psi['fullAvg10Pct']:g}%"
+            return 'severe', False, True, False, f"{name} full {psi['fullAvg10Pct']:g}%", False
     if avail100 < margin * sev['availableBelowMarginPercent']:
-        return 'severe', False, True, False, f"available {r['availableMb']} MB"
+        return 'severe', False, True, False, f"available {r['availableMb']} MB", False
     if r['osLevel'] == 'severe':
-        return 'severe', False, True, False, 'os severe'
+        return 'severe', False, True, False, 'os severe', False
     swap = r['swap'] if isinstance(r['swap'], dict) and r['psi'] is None else None
     trend_known = swap is None or is_num(previous_swap_free)
     filling = (swap is not None and is_num(previous_swap_free)
                and previous_swap_free - swap['freeMb'] > prule['swapFillingMb'])
     for key in ('psi', 'boxPsi', 'swap', 'osLevel'):
         if r[key] == 'unreadable':
-            return 'elevated', False, True, True, f'{key} unreadable'
+            return 'elevated', False, True, True, f'{key} unreadable', False
+    roomy = avail100 >= margin * calm['availableAtLeastMarginPercent'] and not filling and r['osLevel'] != 'elevated'
     if r['osLevel'] == 'elevated':
-        return 'elevated', False, True, False, 'os elevated'
+        return 'elevated', False, True, False, 'os elevated', False
     soft = [('machine', _without_cap(r['psi'], r.get('capPsi'))), ('box', box)]
     for name, psi in soft:
         if isinstance(psi, dict):
             for line, key in (('some', 'psiSomeAvg10Pct'), ('full', 'psiFullAvg10Pct')):
                 pct = psi[line + 'Avg10Pct']
                 if pct >= el[key]:
-                    return 'elevated', False, True, False, f'{name} {line} {pct:g}%'
+                    return 'elevated', False, True, False, f'{name} {line} {pct:g}%', roomy
     if avail100 < margin * el['availableBelowMarginPercent']:
-        return 'elevated', False, True, False, f"available {r['availableMb']} MB"
+        return 'elevated', False, True, False, f"available {r['availableMb']} MB", False
     if filling and swap['freeMb'] * 100 < swap['totalMb'] * el['swapFreeBelowPercent']:
-        return 'elevated', False, True, False, f"swap filling, {swap['freeMb']} MB free"
-    quiet = (all(p['someAvg10Pct'] < calm['psiSomeAvg10Pct'] and p['fullAvg10Pct'] < calm['psiFullAvg10Pct']
-                 for _, p in soft if isinstance(p, dict))
-             and avail100 >= margin * calm['availableAtLeastMarginPercent']
-             and not filling)
-    return 'ok', quiet, trend_known, False, None
+        return 'elevated', False, True, False, f"swap filling, {swap['freeMb']} MB free", False
+    no_stall = all(p['someAvg10Pct'] < calm['psiSomeAvg10Pct'] and p['fullAvg10Pct'] < calm['psiFullAvg10Pct']
+                   for _, p in soft if isinstance(p, dict))
+    return 'ok', no_stall and roomy, trend_known, False, None, not no_stall and roomy
 
 
 def next_pressure(prule, raw, previous, now_ms, idle=False):
     """capacityPressure.ts nextPressure: severe at once; from "ok" up to "elevated" only on the second elevated read
     in a row, at least elevatedConfirmSeconds after the first (elevatedSeenMs keeps when that was; reads closer to it,
     elevated or not, are the same sample), at once when a part
-    could not be read, without a clock, or with a clock that went back; no previous state: the raw level."""
+    could not be read, without a clock, or with a clock that went back; no previous state: the raw level. One stall
+    sample does not restart a running wait from "elevated" to "ok" (raw's stall only, its time in elevatedSeenMs), as
+    one does not end "ok"; a second in the same wait does."""
     level, calm, trend_known, unread = raw[:4]
+    stall_only = raw[5]
     if level == 'severe':
         return {'level': 'severe', 'calmSinceMs': None}
     if previous is None:
@@ -277,20 +280,57 @@ def next_pressure(prule, raw, previous, now_ms, idle=False):
                 return {'level': 'elevated', 'calmSinceMs': None}
             normal['idleSinceMs'] = since
         return normal
+    confirm = prule['elevatedConfirmSeconds'] * 1000
+    seen, read, since = (previous.get(k) for k in ('elevatedSeenMs', 'waitReadMs', 'calmSinceMs'))
+    # Reads far apart cannot tell one stall from many: then none is forgiven.
+    close = is_num(now_ms) and is_num(read) and 0 <= now_ms - read <= confirm / 2
     if level == 'elevated' or not calm:
+        # PSI avg10 keeps one short stall above the calm lines for about 10 s: one sample of a running wait.
+        if stall_only and close and is_num(since) and (not is_num(seen) or seen <= now_ms < seen + confirm):
+            return {'level': 'elevated', 'calmSinceMs': since, 'waitReadMs': now_ms,
+                    'elevatedSeenMs': seen if is_num(seen) else now_ms}
         return {'level': 'elevated', 'calmSinceMs': None}
     if not trend_known:       # an unknown swap trend starts or keeps the wait but never ends it
-        since = previous.get('calmSinceMs')
         if not (is_num(since) and (not is_num(now_ms) or since <= now_ms)):
             since = now_ms if is_num(now_ms) else None
         return {'level': previous['level'], 'calmSinceMs': since}
-    return step_down('ok', prule['elevatedClearSeconds'])
+    after = step_down('ok', prule['elevatedClearSeconds'])
+    if not is_num(now_ms):
+        return after
+    if not is_num(seen):
+        return after if after['level'] == 'ok' else dict(after, waitReadMs=now_ms)
+    if not close or seen > now_ms:
+        return {'level': 'elevated', 'calmSinceMs': now_ms, 'waitReadMs': now_ms}
+    # After a forgiven stall, calm must last elevatedConfirmSeconds too.
+    over = previous.get('stallOverMs')
+    over = over if is_num(over) else now_ms
+    if after['level'] == 'ok' and now_ms - over >= confirm:
+        return after
+    return {'level': 'elevated', 'calmSinceMs': since, 'waitReadMs': now_ms, 'elevatedSeenMs': seen,
+            'stallOverMs': over}
 
 
 # ---------- capacityRule.ts ----------
 
 def _ceil_div(n, d):
     return math.ceil(n / d)
+
+
+def _reading(v, total_raw):
+    """An impossible reading (negative, larger than the machine) is not trusted."""
+    return math.floor(v) if is_num(v) and 0 <= v <= total_raw else 0
+
+
+def _read_reservations(rule, reservations, total_raw):
+    b = rule['readingBounds']
+    reserved = unused = 0
+    for res in reservations:
+        rec = res if isinstance(res, dict) else {}
+        mb = min(math.ceil(rec['mb']), b['maxTotalMb']) if is_num(rec.get('mb')) and rec['mb'] > 0 else 0
+        left = max(0, mb - _reading(rec.get('useMb'), total_raw))
+        unused += left
+        reserved += max(0, left - _reading(rec.get('owedMb'), total_raw))
+    return reserved, unused
 
 
 def _read_facts(rule, facts):
@@ -304,15 +344,14 @@ def _read_facts(rule, facts):
     if cores <= 0 or cores > b['maxCpuCores'] or not isinstance(facts.get('pieces'), list):
         return None
 
-    def reading(v):          # an impossible reading (negative, larger than the machine) is not trusted: 0
-        return math.floor(v) if is_num(v) and 0 <= v <= total_raw else 0
     pieces = []
     for piece in facts['pieces']:
         rec = piece if isinstance(piece, dict) else {}
         demand = rec.get('demandMb')
         owes = rec.get('owesMb')
         pieces.append({'kind': rec['kind'] if isinstance(rec.get('kind'), str) else '',
-                       'demandMb': reading(demand), 'unread': not (is_num(demand) and 0 <= demand <= total_raw),
+                       'demandMb': _reading(demand, total_raw),
+                       'unread': not (is_num(demand) and 0 <= demand <= total_raw),
                        'starting': rec.get('starting') is True, 'declaredMb': rec.get('declaredMb'),
                        'unlearned': rec.get('unlearned') is True,
                        'owesMb': math.ceil(owes) if is_num(owes) and 0 <= owes <= total_raw else None})
@@ -320,13 +359,6 @@ def _read_facts(rule, facts):
     reservations = [] if reservations is None else reservations
     if not isinstance(reservations, list):
         return None
-    reserved = unused = 0
-    for res in reservations:
-        rec = res if isinstance(res, dict) else {}
-        mb = min(math.ceil(rec['mb']), b['maxTotalMb']) if is_num(rec.get('mb')) and rec['mb'] > 0 else 0
-        left = max(0, mb - reading(rec.get('useMb')))
-        unused += left
-        reserved += max(0, left - reading(rec.get('owedMb')))
     swap = facts.get('swap')
     if swap is not None:
         st, sf = (swap.get('totalMb'), swap.get('freeMb')) if isinstance(swap, dict) else (None, None)
@@ -338,7 +370,7 @@ def _read_facts(rule, facts):
     if os_level is not None and not (isinstance(os_level, str) and os_level in ('ok', 'elevated', 'severe')):
         os_level = 'unreadable'
     return {'totalMb': total, 'availableMb': math.floor(avail), 'centiCores': math.floor(cores * 100),
-            'pieces': pieces, 'reservedMb': reserved, 'unusedReservedMb': unused,
+            'pieces': pieces, 'reservations': reservations,
             'swap': swap, 'psi': read_psi(facts.get('psi')),
             'idleJobBox': facts.get('idleJobBox') is True,
             'boxCapAtMs': facts.get('boxCapAtMs'), 'boxPsi': read_psi(facts.get('boxPsi')),
@@ -444,26 +476,48 @@ def agent_growth_mb(points, agents):
     return next(p['mb'] for p in points if p['agents'] >= agents)
 
 
-def owed_of(rule, live):
-    """(owed, debts): what live pieces are still likely to grow (README "The rule"). Each job owes its whole debt (its
-    cost less its demand: jobs reach their peak within their short run). Each agent owes its usual use (its kind's
-    measured usualMb, else the lowest cost it can learn: learnedBounds.minPercent of its start cost) less its
+def charges_of(rule, live):
+    """(charges by piece, debts): what live pieces are still likely to grow (README "The rule"). Each job owes
+    its whole debt (cost less demand). Each agent owes its usual use (its kind's measured usualMb, else
+    the lowest cost it can learn: learnedBounds.minPercent of its start cost) less its
     demand, never more than its debt; beside that only the largest
     rests (debt less usual) of max(keptGrowths, ceil(agents / agentsPerKeptGrowth)) agents are owed: agents hardly
     ever grow at once (the bounded overspend), and if more do, the pressure level brakes every start.
     With agentGrowth (#2850: agent_growth_mb) all agents that were read owe the one amount measured for as many agents
     as run, never more than their debts; one not read yet still owes its whole debt, so starts in a row never share
     one room. An agent marked `starting` (#2523: younger than the caller's settle window) owes its whole debt too,
-    under both forms. A job with owesMb (#2850: what its reader measured it can still grow at its age) owes
-    at most that, never more than its debt."""
+    under both forms, unless startGrowth says what all agents were measured to grow together while at least that many
+    started: then the starting ones that were read join the one amount, which is at least that much. Only as many as
+    were measured join; the largest debts beyond them stay whole. A job with owesMb (#2850: what its reader measured it
+    can still grow at its age) owes at most that, never more than its debt."""
     debts = [max(0, p['cost']['mb'] - p['demandMb']) for p in live]
     debts = [debt if p['group'] != 'job' or p.get('owesMb') is None else min(debt, p['owesMb'])
              for p, debt in zip(live, debts)]
     if rule.get('agentGrowth'):
         amount = agent_growth_mb(rule['agentGrowth'], sum(p['group'] == 'agent' for p in live))
-        pooled = sum(debt for p, debt in zip(live, debts)
-                     if p['group'] == 'agent' and not p['unread'] and not p['starting'])
-        return sum(debts) - pooled + min(pooled, amount), debts
+        settled = [i for i, p in enumerate(live) if p['group'] == 'agent' and not p['unread'] and not p['starting']]
+        measured = rule.get('startGrowth')
+        if measured:
+            starting = sorted((i for i, p in enumerate(live)
+                               if p['group'] == 'agent' and not p['unread'] and p['starting']), key=debts.__getitem__)
+            joined = starting[:measured[-1]['agents']]
+            if joined:
+                # Never more than these agents owe beside the amount of the others.
+                amount = max(amount, min(agent_growth_mb(measured, len(joined)),
+                                         amount + sum(debts[i] for i in joined)))
+                settled = sorted(settled + joined)
+        pooled = sum(debts[i] for i in settled)
+        if pooled <= amount:
+            return debts, debts
+        # Attribute the one pool in proportion to its agents' debts. Round cumulative shares so no MB is lost
+        # or credited twice. Jobs and the agents outside the pool keep their own charges.
+        charges = debts.copy()
+        through = paid = 0
+        for i in settled:
+            through += debts[i]
+            share = through * amount // pooled
+            charges[i], paid = share - paid, share
+        return charges, debts
     room = rule['growthRoom']
     agents = sum(p['group'] == 'agent' for p in live)
     growths = max(room['keptGrowths'], _ceil_div(agents, room['agentsPerKeptGrowth']))
@@ -473,14 +527,17 @@ def owed_of(rule, live):
             return debt
         return min(debt, max(0, usual_mb(rule, p['kind']) - p['demandMb']))
     usual = [usual_of(p, debt) for p, debt in zip(live, debts)]
-    rests = sorted((debt - u for debt, u in zip(debts, usual)), reverse=True)
-    growth = sum(rests[:growths])
-    if rule.get('growthBlocks') is True:
-        growth = min(growth, room['trialCapMb'])
-    return sum(usual) + growth, debts
+    rests = [debt - u for debt, u in zip(debts, usual)]
+    largest = sorted(range(len(rests)), key=rests.__getitem__, reverse=True)[:growths]
+    remaining = room['trialCapMb'] if rule.get('growthBlocks') is True else sum(rests)
+    for i in largest:
+        growth = min(rests[i], remaining)
+        usual[i] += growth
+        remaining -= growth
+    return usual, debts
 
 
-def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
+def decision(rule, facts, ask, learned=None, previous=None, now_ms=None, *, reservations_for=None):
     """capacityDecision: admit one piece of ask['kind'] or not, and why (the same keys as the TypeScript)."""
     kind = capacity_kind(rule, ask['kind'])
     spec = rule['kinds'][kind]
@@ -498,13 +555,17 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
                      'cost': cost_of(rule, pk, None if p['unlearned'] else learned, p['declaredMb']),
                      'starting': p['starting'], 'demandMb': p['demandMb'],
                      'unread': p['unread'], 'owesMb': p['owesMb']})
-    owed, debts = owed_of(rule, live)
-    free = r['availableMb'] - margin - owed - r['reservedMb']
+    charges, debts = charges_of(rule, live)
+    owed = sum(charges)
+    # The kit reader can supply caller-specific folders once each piece's actual charge is known.
+    reservations = reservations_for(facts['pieces'], charges) if reservations_for else r['reservations']
+    reserved, unused = _read_reservations(rule, reservations, facts['totalMb'])
+    free = r['availableMb'] - margin - owed - reserved
     pressure, _ = _pressure_of(rule, r, margin, previous, now_ms)
 
     def result(admit, reason):
         return {'admit': admit, 'reason': reason, 'kind': kind, 'level': pressure['level'], 'pressure': pressure,
-                'freeMb': free, 'marginMb': margin, 'owedMb': owed, 'reservedMb': r['reservedMb'],
+                'freeMb': free, 'marginMb': margin, 'owedMb': owed, 'reservedMb': reserved,
                 'costMb': cost['mb']}
     group_live = sum(p['group'] == spec['group'] for p in live)
     if group_live >= rule['ceilings'][spec['group']]:       # a safety stop for a broken reading, not a limit
@@ -542,12 +603,12 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
     # no debt, so the debts of pieces working in a reservation free none of it.
     if why == 'budget' and spec['group'] == 'job' and group_live == 0 and rule['floors']['job'] > 0:
         kept = sum(sorted(debts, reverse=True)[:rule['growthRoom']['keptGrowths']])
-        if cost['mb'] <= r['availableMb'] - margin - r['unusedReservedMb'] - kept:
+        if cost['mb'] <= r['availableMb'] - margin - unused - kept:
             return result(True, 'floor')
     return result(False, why)
 
 
-def fill(rule, facts, steps, learned=None, previous=None, now_ms=None):
+def fill(rule, facts, steps, learned=None, previous=None, now_ms=None, *, reservations_for=None):
     """capacityFill: per step, how many were admitted one by one and the first refusal's reason (None: all were)."""
     readable = isinstance(facts.get('pieces'), list)
     pieces = list(facts['pieces']) if readable else []
@@ -558,7 +619,8 @@ def fill(rule, facts, steps, learned=None, previous=None, now_ms=None):
             ask = {'kind': step['kind']}
             if 'declaredMb' in step:
                 ask['declaredMb'] = step['declaredMb']
-            d = decision(rule, dict(facts, pieces=pieces) if readable else facts, ask, learned, previous, now_ms)
+            current = dict(facts, pieces=pieces) if readable else facts
+            d = decision(rule, current, ask, learned, previous, now_ms, reservations_for=reservations_for)
             if not d['admit']:
                 stop = d['reason']
                 break
@@ -637,6 +699,7 @@ def run_vector(rule, vectors, vector):
     if ('ask' in vector) == ('fill' in vector):
         raise ValueError(f'{vector["name"]}: needs exactly one of ask and fill')
     rule = dict(rule, growthBlocks=vector.get('growthBlocks') is True, agentGrowth=vector.get('agentGrowth'),
+                startGrowth=vector.get('startGrowth'),
                 floors=vector.get('floors', rule['floors']), ceilings=vector.get('ceilings', rule['ceilings']),
                 growthRoom=rule['growthRoom'] if vector.get('shippedGrowthRoom') is True   # these hold the shipped one
                 else {**rule['growthRoom'], **vectors.get('growthRoom', {})})
@@ -647,5 +710,6 @@ def run_vector(rule, vectors, vector):
     d = decision(rule, facts, vector['ask'], *args)
     return {'admit': d['admit'], 'reason': d['reason'], 'level': d['level'],
             'calmSinceMs': d['pressure']['calmSinceMs'], 'elevatedSeenMs': d['pressure'].get('elevatedSeenMs'),
+            'stallOverMs': d['pressure'].get('stallOverMs'), 'waitReadMs': d['pressure'].get('waitReadMs'),
             'freeMb': d['freeMb'], 'marginMb': d['marginMb'],
             'owedMb': d['owedMb'], 'reservedMb': d['reservedMb'], 'costMb': d['costMb']}

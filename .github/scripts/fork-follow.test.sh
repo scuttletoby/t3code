@@ -68,6 +68,10 @@ case "$method $path" in
   "GET repos/me/t3code/actions/runs/"*"/attempts/"*"/jobs?"*)
     [[ "$path" == *"/runs/77/attempts/2/jobs?"* ]] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
     body="$(cat "$api/jobs.json")" ;;
+  "GET repos/me/t3code/contents/apps/web/src/components/settings/settingsSearch.ts?ref="*)
+    body="$(jq -n --arg text '{id: "new-choice", to: "/settings/general"}, {id: "known", to: "/settings/general"}' '{content: ($text | @base64)}')" ;;
+  "GET repos/me/t3code/contents/apps/web/src/components/settings/fork/subjects/rows.json?ref="*)
+    body="$(jq -n --arg text '{"general":{"look":["known"]}}' '{content: ($text | @base64)}')" ;;
   "GET repos/me/t3code/contents/.github/workflows?ref="*) body="$(cat "$api/files.json")" ;;
   "GET repos/me/t3code/environments/fork-push")
     [[ -f "$api/environment.json" ]] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
@@ -2076,6 +2080,12 @@ for end in abandoned failure; do
   check "report: a release that published though a macOS job got no runner (result $end), and main moved -> no failure" \
     eval '! failed_run && has "moved to" "$root/summary.md" && has "v0.1.10-fork.2 \*\*published\*\*" "$root/summary.md"'
 done
+echo true > "$root/api/has_issues"
+report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=success ADVANCE_RESULT=success \
+  BASE_TAG=v0.1.10 PREVIOUS_HEAD="$prev" CANDIDATE="$cand"
+check "report: a new setting gets one follow-up issue without failing the release" \
+  eval '! failed_run && has "issue create.*Give new settings a subject" "$root/api/calls" && has "general#new-choice" "$root/summary.md" && hasnt "general#known" "$root/summary.md"'
+echo false > "$root/api/has_issues"
 report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=abandoned LANDED_RESULT=success RELEASE_PUBLISHED=false ADVANCE_RESULT=skipped \
   BASE_TAG=v0.1.10 PREVIOUS_HEAD="$prev" CANDIDATE="$(git -C "$root/work" rev-parse HEAD~1)"
 check "report: an abandoned release that published nothing fails the run" eval 'failed_run && has "none published" "$root/summary.md"'

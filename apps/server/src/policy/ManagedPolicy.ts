@@ -26,6 +26,7 @@ import {
 } from "@t3tools/shared/managedPolicyFile";
 
 import { telemetryChannel } from "../config.ts";
+import { type ProtectedRecord, protectedRecordOf } from "../fork/protectedRecord.ts"; // Fork
 import * as ManagedLimits from "./managedLimits.ts";
 import * as ManagedProviders from "./managedProviders.ts";
 import * as ManagedSettings from "./managedSettings.ts";
@@ -40,6 +41,8 @@ export class ManagedPolicy extends Context.Service<
     readonly providers: ManagedProviders.ManagedProviders;
     /** What clients are told; absent when no policy applies. */
     readonly summary: ManagedPolicySummary | undefined;
+    /** Fork: the protected projects (fork/protectedRecord.ts). */
+    readonly protectedProjects?: ProtectedRecord | undefined;
   }
 >()("t3/policy/ManagedPolicy") {}
 
@@ -72,6 +75,8 @@ export function deniedBy(
   policy: Pick<ManagedPolicy["Service"], "document">,
   capability: "webhookTasks" | "telemetry" | "previewTunnel" | "worktreeLayoutCommands",
 ): string | undefined {
+  // Fork: no usage events and no relay traces while a protected project is recorded.
+  if (capability === "telemetry" && protectedRecordOf(policy).kind !== "none") return "T3 Code";
   return policy.document?.limits?.[capability] === false ? policy.document.organization : undefined;
 }
 

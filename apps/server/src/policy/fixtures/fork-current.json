@@ -2,6 +2,10 @@
   "schemaVersion": 1,
   "organization": "Example Corp",
   "settings": {
+    "accountFailover": {
+      "value": false,
+      "locked": true
+    },
     "accountOrder": {
       "value": [],
       "locked": true
@@ -60,6 +64,10 @@
       "value": true,
       "locked": true
     },
+    "checkoutCleanupCommand": {
+      "value": [],
+      "locked": true
+    },
     "childPullRequestWatch": {
       "value": false,
       "locked": true
@@ -108,6 +116,10 @@
     },
     "limitResumeChildMaxAge": {
       "value": 86400000,
+      "locked": true
+    },
+    "limitResumesPerAccount": {
+      "value": 3,
       "locked": true
     },
     "mcpCarriedProfiles": {
@@ -165,6 +177,10 @@
         "idleMinutes": 90,
         "maxHours": 6
       },
+      "locked": true
+    },
+    "proactiveDelegation": {
+      "value": false,
       "locked": true
     },
     "removedBuiltInProviderInstances": {

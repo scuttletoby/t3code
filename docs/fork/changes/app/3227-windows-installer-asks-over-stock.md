@@ -1,0 +1,5 @@
+- Change: The Windows installer asks before it replaces stock T3 Code or uses threads and settings already on the computer, names the installed version and the data folder, and changes nothing on Cancel. A silent install over stock stops with exit code 3. Installing or updating over a fork build asks nothing. `apps/desktop/resources/forkInstaller.nsh`, one seam in `installer.nsh`.
+- Why: The fork shares stock's app id, install folder and data folder: it replaced the app without a word and then could not open the threads of a newer stock version.
+- Setting: none
+- Default: always
+- PR: [#3227](https://github.com/scuttletoby/t3code/issues/3227)

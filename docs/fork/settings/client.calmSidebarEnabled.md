@@ -1,12 +1,11 @@
 # `client.calmSidebarEnabled`
 
-Default: `false`, which leaves the machine as upstream's. Decided in [#139](https://github.com/scuttletoby/t3code/issues/139).
+Default: `true`, which differs from upstream's. Decided in [#3249](https://github.com/scuttletoby/t3code/issues/3249).
 
 Turns on the calm sidebar on this device: the threads in `server.threadRoles` go to the top, and the
 other top-level threads fold into one closed group with a count of those waiting for you
-([#139](https://github.com/scuttletoby/t3code/issues/139)). Off (the default): upstream's sidebar.
-It is a client setting, so each device chooses: calm on a phone, the full list on a desktop. A
-client settings file without it reads as off. Switch it in **Settings → Fork → Calm sidebar**.
+([#139](https://github.com/scuttletoby/t3code/issues/139)). Turn it off to use the standard sidebar.
+It is a client setting, so each device chooses: calm on a phone, the full list on a desktop. Existing devices keep their previous setting. Switch it in **Settings → Fork → Calm sidebar**.
 
 On the web, with it on:
 

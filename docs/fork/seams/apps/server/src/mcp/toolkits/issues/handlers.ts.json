@@ -1,0 +1,9 @@
+{
+  "why": "#2616: Refuse agent links and edits on read-only GitHub targets while allowing repositories tracked by Git across projects.",
+  "added": [
+    "import { guardIssueTarget } from \"../../../fork/issueRepos.ts\";",
+    "yield* guardIssueTarget(target, \"comment\");",
+    "yield* guardIssueTarget(target, \"setState\");",
+    "yield* guardIssueTarget(target, \"link\");"
+  ]
+}

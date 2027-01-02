@@ -1,0 +1,8 @@
+{
+  "why": "#3239: Show the English subject navigation, scope and rows at the original settings addresses.",
+  "added": [
+    "import { projectScopeOnly } from \"./fork/subjects/selection\";",
+    "if (environments.length < 2 && !scope.search.machine && scope.scope.kind !== \"unavailable\")",
+    "return projectScopeOnly(scope.groups.length, project, hasCheckouts && checkout);"
+  ]
+}

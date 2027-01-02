@@ -11,7 +11,7 @@ import type * as Electron from "electron";
 import { vi } from "vite-plus/test";
 
 // The repository a fork's build names, set before the modules under test read it.
-vi.hoisted(() => vi.stubGlobal("__T3CODE_RELEASE_REPOSITORY__", "fork-owner/t3code"));
+vi.hoisted(() => vi.stubGlobal("__T3CODE_RELEASE_REPOSITORY__", "scuttletoby/t3code"));
 
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
@@ -62,7 +62,7 @@ it.effect("a Nightly choice saved by stock T3 Code neither stops updates nor get
   }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
 );
 
-it.effect("an app that cannot start opens this fork's releases, not stock T3 Code's", () =>
+it.effect("an app that cannot start opens the fork installer page", () =>
   Effect.gen(function* () {
     const opened = yield* Deferred.make<string>();
     const shown = yield* Deferred.make<void>();
@@ -120,6 +120,9 @@ it.effect("an app that cannot start opens this fork's releases, not stock T3 Cod
     });
     yield* Deferred.await(shown);
     navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/releases");
-    assert.equal(yield* Deferred.await(opened), "https://github.com/fork-owner/t3code/releases");
+    assert.equal(
+      yield* Deferred.await(opened),
+      "https://github.com/scuttletoby/t3code/blob/main/docs/fork/download.md",
+    );
   }).pipe(Effect.scoped, Effect.provide(DesktopState.layer)),
 );

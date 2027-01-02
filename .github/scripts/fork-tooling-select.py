@@ -135,6 +135,7 @@ FIXTURES = (
     ('fork-ci/actions/docs-scope/docs-scope.test.py', 'glob:docs/**', 'a glob of its fixture registry'),
     ('fork-ci/actions/job-changed/job-changed.test.py', 'docs/README.md', 'a file of its temporary repository'),
     ('fork-kit/cleaner/tests/worktrees.test.py', 'README.md', 'a file of its temporary worktrees'),
+    ('fork-kit/gardener/tests/checks.test.py', '.t3code/issues.json', 'a file of its temporary project'),
     ('fork-kit/gardener/tests/checks.test.py', '.github/nightly-audit.json', 'a file of its temporary repository'),
     ('fork-kit/gardener/tests/report.test.py', '.gitignore', 'a file of its temporary repository'),
     ('fork-kit/gardener/tests/run.test.py', 'AGENTS.md', 'a file of its temporary repository'),

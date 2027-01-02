@@ -1,4 +1,8 @@
-import { type ManagedPolicySummary, ServerSettings } from "@t3tools/contracts";
+import {
+  DEFAULT_MODEL_POLICY,
+  type ManagedPolicySummary,
+  ServerSettings,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -377,8 +381,21 @@ describe("ModelPolicySettings", () => {
     await expect
       .element(screen.getByRole("combobox", { name: "Models agents may use: mode" }))
       .toMatchTextContent("Enforce");
-    await userEvent.click(screen.getByRole("button", { name: "Reset model policy to default" }));
-    expect(state.update.mock.calls[0]![0]).toEqual({ modelPolicy: { mode: "off", allow: [] } });
+    const reset = screen.getByRole("button", { name: "Reset model policy to default" });
+    await userEvent.click(reset);
+    expect(state.update.mock.calls[0]![0]).toEqual({ modelPolicy: DEFAULT_MODEL_POLICY });
+
+    state.settings = decodeServerSettings({});
+    await screen.rerender(<ModelPolicySettings />);
+    const mode = screen.getByRole("combobox", { name: "Models agents may use: mode" });
+    await expect.element(mode).toMatchTextContent("Advise");
+    await expect.element(reset).not.toBeInTheDocument();
+
+    state.settings = decodeServerSettings({ modelPolicy: { mode: "off", allow: [] } });
+    await screen.rerender(<ModelPolicySettings />);
+    await expect.element(mode).toMatchTextContent("Off");
+    await userEvent.click(reset);
+    expect(state.update.mock.calls[1]![0]).toEqual({ modelPolicy: DEFAULT_MODEL_POLICY });
   });
 
   it("edits an unreadable value from its own rows, and saves only with a mode the person chose", async () => {

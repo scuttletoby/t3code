@@ -26,7 +26,7 @@ For each day (a run belongs to the UTC day it was created), then a `total` row:
 | cancelled / failed share | of the day's completed runs (skipped runs included); failed = `failure`, `timed_out`, `startup_failure`      |
 | queue wait               | job `created_at -> started_at`: n, p50, p90 (nearest rank), max, per runner label set (`self-hosted,build`)  |
 | never reached a runner   | jobs with no runner: cancelled while queued (not in the wait numbers), or still queued now                   |
-| runs without jobs        | runs whose jobs were not read because the run stopped early (see below)                                      |
+| runs without jobs        | runs whose jobs could not be verified or were not read before a stop                                         |
 | jobs without queue time  | jobs read in a batch (`--jobs batch`): their hours count, their queue wait is not known                      |
 
 Skipped jobs count nowhere; skipped runs count as runs but cost no request. `--json` prints the same numbers as one
@@ -89,16 +89,20 @@ Two choices to keep in mind when comparing before and after:
   asked for twice. If the cache could not be written (a read-only folder, a full disk), the result says so (in the
   first line, and `cache_write_failed` in `--json`) and a stop does not say to run again: the pages that failed were not saved, so it
   would ask for them again. Fix the cache folder first.
-- **Cache.** A jobs page is saved when the run and all its jobs are completed, keyed by run id and attempt (a re-run
-  is a new attempt, so a new page). A runs-list page is saved when every run in it is completed and the day ended over
-  an hour ago, and is reused for 12 hours (a later re-run changes it). One check decides both what is saved and what
+- **Cache.** A jobs page is saved when the run is completed and all its jobs are final, keyed by run id and attempt (a
+  re-run is a new attempt, so a new page). A job is final when its status is `completed`, or when it has a conclusion
+  and an end time (GitHub can leave the status of a finished job at `in_progress` for good). GitHub never finishes
+  some job records: a job that is still not final 24 hours after its run was completed is saved as `result_unknown`,
+  with no time or result made up, and is not asked for again. `jobs_result_unknown` counts these jobs; they do not
+  make the run incomplete. In the first 24 hours such a page is not saved and is read again. A runs-list page is saved
+  when every run in it is completed and the day ended over an hour ago, and is reused for 12 hours (a later re-run changes it). One check decides both what is saved and what
   is read back: a page that would be refused when read is never written, but fetched and counted live on each run,
   like an unfinished page (GitHub has not been seen to send one; were its `total_count` ever ahead of its list, the
   empty last page would be one such page: a request more each run, the numbers still right). Writes are a `.part-` file then a rename, so a run
   killed mid-write leaves no half page under a name that is read. A file that is broken (bad JSON, nested too deep, a
   bad date, a body that is not an object, or a field missing or of the wrong type, such as `total_count` as text or a
   page without its runs or jobs; a list emptied while `total_count` is above 0; or a run or job in it that is not
-  completed or lacks a field the counting reads: a job without `created_at`, `labels`, `runner_name`, `status` or
+  final or lacks a field the counting reads: a job without `created_at`, `labels`, `runner_name`, `status` or
   `conclusion`, a job without a `created_at` date, or a job that ran (reached a runner, not skipped) without both a
   `started_at` and a `completed_at` date), saved for another page or in another cache format (an older or newer
   version of this tool) is fetched again: never a crash, and never counted as no runs, no jobs, 0 seconds or no queue
@@ -115,7 +119,7 @@ Two choices to keep in mind when comparing before and after:
   locale (a BOM is fine in the config file).
 - Exit codes: 0 complete, 2 bad arguments (also a config file that is not JSON or not of the shape above) or an API
   error (404, no access, network down after retries, an outage of repeated 5xx or too many runs with 5xx, an
-  answer with a field missing or of the wrong type), 3 incomplete (budget or isolated run 5xx).
+  answer with a field missing or of the wrong type), 3 incomplete (budget, inconsistent pages or isolated run 5xx).
   A bad file or answer is one line on stderr, not a traceback. An incomplete run also says so in one line on stderr
   (`ci-demand: OWNER/REPO INCOMPLETE (exit 3): <why>; N runs without jobs`), with `--json` too. A caller that goes on
   after exit 3 (the scorecard still runs on what was saved) must still report it, never turn it into a success.
@@ -207,6 +211,9 @@ gh api --paginate "repos/OWNER/REPO/issues/N/timeline?per_page=100" |
   `ci.runner_minutes`) with a run whose newest attempt has not all its jobs saved, or whose saved jobs are of a newer
   attempt than its saved list page (re-run in between; `runs_without_jobs`); such a run is never `green`. So does a
   `wake`, `review` or quality event that was never seen, unless `recorded` says the project records it.
+- **Result unknown.** A job GitHub never finished is no gap: `ci.jobs_result_unknown` counts these jobs, runner
+  minutes hold the time of the other jobs only, and its run is never `green`, as its end is not known. If a later page
+  has the job's end, only that one counts.
 - **Before and after a rollout:** the last 7 active days before it, and the first 7 after it up to the next rollout.
   A day is active when a change or a quality event has a row on it; a day with the rollout in its middle is on neither
   side. Only changes with the same area, risk and size are compared, with the earlier ones weighted to the later mix.
@@ -340,3 +347,62 @@ General: the command, its counting rules and its cache. Project: only the reposi
 in the project's own config file), the `ciDemand.scorecard` facts, and where the caller keeps the cache, the exported
 rows and the snapshots (private, off the repository), and the `export` patterns. The examples here, as in
 [fleet-route](../fleet-route/README.md), call that file `.github/fleet.json`; the name is the project's choice.
+
+## Keep CI history in the measurement ledger
+
+Run the following from the checked, pinned action directory with the matching Gardener library.
+Pin `history.py` alongside the readers. The ordinary single-file commands still work without Gardener.
+Use one private ledger outside the checkout, the same cache and share file as the export, and the same
+single-writer lock. Replace the existing demand and scorecard calls with these two commands.
+
+```bash
+reader=(python3 -IB history.py --lib "$GARDENER/lib" --ledger "$LEDGER")
+# Once on migration. Repeat after restoring older cache files. No API reads.
+"${reader[@]}" seed --config "$CONFIG" --cache "$CACHE"
+# On each collection, after exporting the change timelines.
+"${reader[@]}" demand --config "$CONFIG" --cache "$CACHE" --days 3 --share-file "$SHARE" --json
+# Keep the existing export.py step here. Run the scorecard even after a budget stop.
+"${reader[@]}" scorecard --config "$CONFIG" --archive "$ARCHIVE" --cache "$CACHE" --state "$SNAPSHOTS"
+```
+
+A completed run can share a page with a run waiting for days. The ordinary cache refuses that page.
+The ledger keeps its membership and completed neighbours, leaves the day open and checks it again
+after it ages out of the normal window. A short HTTP 200 page, duplicate IDs, inconsistent totals,
+an unsplittable search cap or unsettled jobs on a run completed less than 24 hours ago leave a gap for that day or
+run. After that the jobs are saved as `result_unknown` (see Cache above), which also clears a gap an older version left.
+The reader reports the reason, continues with other items and exits 3. When pages disagree, it
+refreshes cached pages once and reuses live answers. Request and rate limits still stop the read.
+Each scorecard covers the whole history through that date. Count a missing interval once across
+snapshots. The affected UTC dates are in `ci.intervals`. Older snapshots without `final` reopen if they
+recorded missing pages.
+
+- `demand --days` reads the requested lists and jobs first, then retries up to three older open days
+  using the same API client, request cap, reserve and shared rate limits. Each pass resumes after the
+  last attempted day and wraps around. Only the requested days enter its printed totals.
+  Use `--since DAY --until DAY` to target a known interval. Forward late workflow events through
+  `demand --run ID` with the same config, cache and share. An unobserved rerun outside the refreshed
+  dates requires an event or an explicit reread.
+- `ci_page` holds compressed field projections by repository and API key. Run and job IDs, attempt,
+  SHA, workflow, timestamps, outcomes, labels and a runner-present flag survive cache removal.
+  Step contents, job output and runner names are discarded. The ledger commits before cache replacement.
+  The scorecard deduplicates jobs across attempts and prefers REST details over batch fields.
+- `ci_delivery` joins runs to merged, released and verified changes using the exported events.
+  `hour` stores day buckets at UTC midnight, including queue and execution histograms, retries, jobs
+  cancelled or never started, unknown result, pool and queue counts. `api` buckets count demand requests
+  and observed API costs by resource. A smaller bucket cannot replace a fuller one.
+- `ci_day` records list and job coverage. `ci_transition` keeps changes including repair. `ci_gap`
+  keeps a failed read visible over older receipts until a successful read clears it. `ci_cursor`
+  stores the repair and enrichment positions for each repository. For a day
+  confirmed lost at the source use `lost --config "$CONFIG" --day YYYY-MM-DD` on the same reader.
+  This stops automatic retries and leaves the gap visible. An explicit successful repair closes it.
+  Empty, corrupted and older unsupported inputs do not certify zero activity.
+- Batch-only jobs lack pool and queue data. To fill them separately run
+  `"${reader[@]}" enrich --config "$CONFIG" --cache "$CACHE" --share-file "$SHARE" --max-requests 200`.
+  This uses REST job pages only, resumes from saved pages and never repeats the list or GraphQL pass.
+  Repeat after a budget stop and rebuild the scorecard. An inconsistent run remains open and the next
+  pass starts after it. Coverage of IDs alone cannot prove these fields.
+- Feed the existing dispatcher journal with
+  `journalctl --user -t fork-github -o json | "${reader[@]}" fleet --host "$HOST"`.
+  Overlapping exports deduplicate by a hash of the journal cursor. Counts include dispatcher and
+  schedule-kick API responses, free 304s, successful heartbeat writes and stopped dispatcher passes.
+  Older journals lack the heartbeat route and stopped-pass marker. Silence cannot prove zero errors.

@@ -1,0 +1,12 @@
+{
+  "why": "#3227: hide the update selector on the single fork track in desktop and hosted settings. Load the narrow About row styles. #3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable.",
+  "added": [
+    "import { deviceExtraDefaults, changedDeviceExtras } from \"./fork/deviceRestore\";",
+    "import { forkDownloadUrl } from \"@t3tools/shared/forkReleases\";",
+    "import \"./fork/about.css\";",
+    "...changedDeviceExtras(settings),",
+    "...deviceExtraDefaults,",
+    "hidden={forkDownloadUrl !== null}",
+    "hidden={forkDownloadUrl !== null}"
+  ]
+}

@@ -2464,6 +2464,7 @@ export function threadShellFromProjection(
   }
   const latestUserMessage = userMessages[0] ?? null;
   const pendingBackgroundTasks = derivePendingBackgroundWork({
+    backgroundOwner: projection.thread,
     latestRun,
     providerThreads: projection.providerThreads,
     turnItems: projection.turnItems,
@@ -7274,6 +7275,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND CASE WHEN json_valid(item.payload_json)
                     THEN (item.type = 'user_message' AND json_extract(item.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer'))
                       OR (item.type = 'notification' AND json_extract(item.payload_json, '$.source.kind') = 'system' AND json_extract(item.payload_json, '$.source.launchedThreadId') IS NOT NULL)
+                      OR (item.type = 'notification' AND json_extract(item.payload_json, '$.source.kind') = 'delegated_task' AND json_extract(item.payload_json, '$.outcome') <> 'updated')
                     ELSE 0 END
               `;
             case "delegated-completions":
@@ -13043,6 +13045,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   pendingRuntimeRequest: null,
                   pendingGuestMessageCount: pendingGuestMessageCount(thread.guestShare),
                   pendingBackgroundTasks: derivePendingBackgroundWork({
+                    backgroundOwner: thread,
                     latestRun:
                       latestRunId === null || status === "idle"
                         ? null
@@ -13291,6 +13294,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               };
         const pendingBackgroundTasks = [
           ...derivePendingBackgroundWork({
+            backgroundOwner: thread,
             latestRun: latestRunForBackground,
             providerThreads,
             turnItems: pendingTurnItems,

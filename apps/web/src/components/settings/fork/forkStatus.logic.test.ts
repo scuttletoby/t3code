@@ -20,16 +20,17 @@ describe("forkFeatureStatuses", () => {
       "Plan usage pacing: On: advise",
       "Account order: Off",
       "Limit on running agents: On",
-      "Stop finished sub-agents: Off",
-      "Watch sub-agents' pull requests (settings file only): Off",
-      "Report a sub-agent's usage limit once (settings file only): Off",
+      "Stop finished sub-agents: On",
+      "Watch sub-agents' pull requests (settings file only): On",
+      "Clean up finished checkouts (settings file only): Off",
+      "Report a sub-agent's usage limit once (settings file only): On",
       "Agent waits: On",
       "Watch pull requests with auto-merge: Off",
-      "Models agents may use: Off",
-      "Fresh session instead of compaction: Off",
+      "Models agents may use: On: advise",
+      "Fresh session instead of compaction: On",
       "Review rules: Off",
       "Playtest sessions: Off",
-      "Automatic updates: Off",
+      "Automatic updates: On",
       "Tell local programs what is running (settings file only): Off",
     ]);
   });
@@ -47,6 +48,7 @@ describe("forkFeatureStatuses", () => {
         activityProbe: true,
         stopFinishedChildren: { enabled: true },
         childPullRequestWatch: true,
+        checkoutCleanupCommand: ["/opt/cleanup"],
         armedSweep: { mode: "dry" },
         limitReportOnce: true,
         handoff: { mode: "compact", threads: { "thread-1": "handoff", "thread-2": "compact" } },
@@ -58,6 +60,7 @@ describe("forkFeatureStatuses", () => {
       "Limit on running agents: On",
       "Stop finished sub-agents: On",
       "Watch sub-agents' pull requests (settings file only): On",
+      "Clean up finished checkouts (settings file only): On",
       "Report a sub-agent's usage limit once (settings file only): On",
       "Agent waits: On",
       "Watch pull requests with auto-merge: On: dry (lists, wakes no thread)",
@@ -73,6 +76,7 @@ describe("forkFeatureStatuses", () => {
   it("counts a project's override as the fork report does, and a project reads its own value", () => {
     const settings = fromFile({
       reviewRules: { preset: "off" },
+      handoff: { mode: "off" },
       projectSettingsOverrides: {
         "project-1": { handoff: { mode: "handoff" }, reviewRules: { preset: "recommended" } },
         "project-2": { handoff: { mode: "compact", threads: { "thread-9": "handoff" } } },

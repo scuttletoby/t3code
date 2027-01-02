@@ -12,6 +12,8 @@ export interface StepRecord {
   readonly id: string;
   readonly threadId: string;
   readonly step: string;
+  readonly link?: string;
+  readonly code?: string;
   readonly why: string;
   readonly createdAt: number;
   readonly state: StepState;
@@ -19,7 +21,7 @@ export interface StepRecord {
   readonly settledAt: number | null;
 }
 
-export const STEP_MAX = 300;
+export const STEP_MAX = 80;
 export const WHY_MAX = 300;
 /** More open steps than this on one machine is not a person's to-do list: a new one is refused. */
 export const MAX_OPEN = 20;
@@ -32,16 +34,20 @@ export const KEEP_SETTLED_MS = 7 * 24 * 60 * 60 * 1000;
 const oneLine = (text: string): string =>
   text.replace(/[\s\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim();
 
-/** A line cut to at most `max` characters. */
-const capLine = (line: string, max: number): string => {
-  const chars = Array.from(line);
-  return chars.length <= max
-    ? line
-    : `${chars
-        .slice(0, max - 1)
-        .join("")
-        .trimEnd()}…`;
-};
+function safeStepLink(link: string): boolean {
+  if (!URL.canParse(link)) return false;
+  const url = new URL(link);
+  return url.protocol === "https:" && !url.username && !url.password;
+}
+
+export const stepFields = ({ link, code }: Pick<StepRecord, "link" | "code">) => ({
+  ...(link === undefined ? {} : { link }),
+  ...(code === undefined ? {} : { code }),
+});
+
+/** Shell status describes the latest run. Stopping a run leaves the chat and its requests open. */
+export const inactiveThread = (thread: { archivedAt: unknown; deletedAt: unknown }) =>
+  thread.archivedAt != null || thread.deletedAt != null;
 
 /** Drops settled steps older than {@link KEEP_SETTLED_MS}; open ones always stay. */
 const pruneSteps = (records: ReadonlyArray<StepRecord>, now: number): ReadonlyArray<StepRecord> =>
@@ -68,6 +74,8 @@ export const recordStep = (
   input: {
     readonly threadId: string;
     readonly step: string;
+    readonly link?: string;
+    readonly code?: string;
     readonly why: string;
     readonly now: number;
     readonly newId: string;
@@ -76,18 +84,37 @@ export const recordStep = (
   const stepLine = oneLine(input.step);
   if (stepLine === "") return { type: "refused", reason: "the step is empty" };
   const whyLine = oneLine(input.why);
-  // Checked whole, before the cap: a cut token is still part of a secret.
-  if (redactTokenShapes(stepLine) !== stepLine || redactTokenShapes(whyLine) !== whyLine) {
+
+  if (
+    [stepLine, whyLine, input.link ?? "", input.code ?? ""].some(
+      (value) => redactTokenShapes(value) !== value,
+    )
+  ) {
     return {
       type: "refused",
       reason:
-        "the step or its why looks like it holds a token or key; never put a secret in a step, ask for it with request_secret",
+        "a step field looks like it holds a token or key; never put a secret in a step, ask for it with request_secret",
     };
   }
-  const step = capLine(stepLine, STEP_MAX);
+  if (Array.from(stepLine).length > STEP_MAX || Array.from(whyLine).length > WHY_MAX)
+    return {
+      type: "refused",
+      reason: `use a title up to ${STEP_MAX} characters and a reason up to ${WHY_MAX}. Put the link and code or command in their own fields`,
+    };
+  if (input.link !== undefined && !safeStepLink(input.link))
+    return { type: "refused", reason: "use an HTTPS link without credentials" };
+  if (input.code !== undefined && (!input.code.trim() || /[\p{Cf}]/u.test(input.code)))
+    return { type: "refused", reason: "give a visible command or code" };
+  const step = stepLine;
   const kept = pruneSteps(records, input.now);
   const open = kept.filter((record) => record.state === "open");
-  const same = open.find((record) => record.threadId === input.threadId && record.step === step);
+  const same = open.find(
+    (record) =>
+      record.threadId === input.threadId &&
+      record.step === step &&
+      record.link === input.link &&
+      record.code === input.code,
+  );
   if (same !== undefined) return { type: "already", record: same };
   if (open.filter((record) => record.threadId === input.threadId).length >= MAX_OPEN_PER_THREAD) {
     return {
@@ -102,7 +129,8 @@ export const recordStep = (
     id: input.newId,
     threadId: input.threadId,
     step,
-    why: capLine(whyLine, WHY_MAX),
+    why: whyLine,
+    ...stepFields(input),
     createdAt: input.now,
     state: "open",
     settledAt: null,
@@ -161,15 +189,21 @@ export const ownStep = (
 export const openStepsForPage = (
   records: ReadonlyArray<StepRecord>,
   titleOf: (threadId: string) => string | null,
+  projectOf: (threadId: string) => string | undefined = () => undefined,
 ): ReadonlyArray<NeedsYouStep> =>
   records
     .filter((record) => record.state === "open")
     .toSorted((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
-    .map((record) => ({
-      id: record.id,
-      step: record.step,
-      why: record.why,
-      threadId: record.threadId as NeedsYouStep["threadId"],
-      threadTitle: titleOf(record.threadId),
-      createdAt: record.createdAt,
-    }));
+    .map((record) => {
+      const project = projectOf(record.threadId);
+      return {
+        id: record.id,
+        step: record.step,
+        ...stepFields(record),
+        why: record.why,
+        threadId: record.threadId as NeedsYouStep["threadId"],
+        threadTitle: titleOf(record.threadId),
+        ...(project === undefined ? {} : { project }),
+        createdAt: record.createdAt,
+      };
+    });

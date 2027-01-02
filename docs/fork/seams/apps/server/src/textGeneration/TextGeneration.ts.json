@@ -1,0 +1,10 @@
+{
+  "why": "Every title, branch name, commit, pull request, guide and dictation text passes through generate(); its first step is the fork's protectedText (fork/protectedText.ts), which answers for a protected project from its picked account or without a model, before any fallback to another account. With no protected project recorded it answers nothing and upstream goes on.",
+  "added": [
+    "import { protectedText } from \"../fork/protectedText.ts\"; // Fork",
+    "// Fork: a protected project's text goes to its picked account only, or is made without a model.",
+    "const services = { registry, serverSettings, installationGate };",
+    "const kept = yield* protectedText(services, operation, selection, projectId, invoke);",
+    "if (kept !== undefined) return kept.text;"
+  ]
+}

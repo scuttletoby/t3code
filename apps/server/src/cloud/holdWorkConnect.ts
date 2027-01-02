@@ -14,6 +14,8 @@ import * as Schema from "effect/Schema";
 import * as ServerConfig from "../config.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
+import { isServerOwnershipHeld } from "../serverOwnership.ts";
+import { ConnectOwnerMismatch, requireConnectOwner } from "./forkConnectOwner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as CloudLink from "./CloudLink.ts";
@@ -241,6 +243,10 @@ export const refuseCliOnHeldCopy = Effect.fn("HoldWorkConnect.refuseCliOnHeldCop
   if (Option.isSome(running) && running.value.workHeld === true) {
     return yield* new HeldCopyRefusedError({ markerPath: null });
   }
+  if (Option.isSome(running)) return yield* requireConnectOwner(running.value.forkConnect);
+  // A server can hold the home before publishing its runtime file.
+  if (isServerOwnershipHeld(config.serverRuntimeStatePath))
+    return yield* new ConnectOwnerMismatch();
 });
 
 export class HeldCopyRefusedError extends Schema.TaggedError<HeldCopyRefusedError>()(

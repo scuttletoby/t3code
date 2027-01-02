@@ -1,7 +1,16 @@
 """Read one Codex instance's T3 usage. Linked environments can run this reader over stdin/stdout."""
+import sys
+import time
+
+# A timeout can kill ssh before any JSON comes back. Flush each checkpoint before
+# the work starts, including the imports. Never put paths or request data here.
+if __name__ == '__main__':
+    _started = time.monotonic()
+    print('usage-stage imports 0', file=sys.stderr, flush=True)
+
 import argparse
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import hashlib
 import json
 import math
@@ -9,7 +18,6 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
-import sys
 
 DEFAULT_COOLDOWN_HOURS = 4
 FUTURE_SKEW_S = 60
@@ -20,6 +28,14 @@ CONFIG_KEYS = ('unsupportedCooldownHours', 'stateDatabase', 'remoteCodexUsage',
                'usageReadingsDir', 'remoteAntigravityUsage', 'pacing', 'usagePacing')
 METER_KEYS = ('unsupportedCooldownHours', 'maxUsedPercentByAccount', 'maxUsedPercent', 'maxAgeMinutes',
               'pacing', 'usagePacing')
+READER_TIMEOUT_S = 5
+STAGES = ('imports', 'request', 'instance', 'directory', 'cache', 'database', 'query', 'reply', 'done')
+
+
+def _stage(name):
+    if __name__ == '__main__':
+        elapsed = round((time.monotonic() - _started) * 1000)
+        print(f'usage-stage {name} {elapsed}', file=sys.stderr, flush=True)
 
 
 def valid_instance_id(value):
@@ -198,8 +214,10 @@ def last_limit_stop(database, instance, since, now):
     # and partial index predicate as T3's getLimitRecoveryCandidates, including stops without resetAt.
     # Linked hosts and the caller can differ slightly. Include recent stops within that skew.
     latest = now + timedelta(seconds=FUTURE_SKEW_S)
+    _stage('database')
     uri = Path(database).expanduser().resolve().as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+        _stage('query')
         return db.execute("""
             SELECT run.completed_at
             FROM orchestration_v2_projection_turn_items item
@@ -305,11 +323,13 @@ def account_readings(cfg, now, home=Path('~/.t3')):
     """This machine's valid Codex readings whose account is known. A file that cannot be used is left out."""
     readings = []
     try:
+        _stage('directory')
         paths = sorted(cache_dir(cfg, home).glob('*.json'))
     except (OSError, TypeError, ValueError, RuntimeError):
         return readings
     for path in paths:
         try:
+            _stage('cache')
             snapshot = json.loads(path.read_text(encoding='utf-8'))
             account, usage = account_of(snapshot), snapshot['usageLimits']
             if account and valid_instance_id(path.stem) and not reading_fault(path.stem, usage, now):
@@ -324,6 +344,7 @@ def local_problem(cfg, instance, now, home=Path('~/.t3')):
     if not valid_instance_id(instance):
         return 'invalid Codex provider instance id'
     try:
+        _stage('instance')
         raw = json.loads((cache_dir(cfg, home) / (instance + '.json')).read_text(encoding='utf-8'))
         usage = raw['usageLimits'] if isinstance(raw, dict) else None
         if not isinstance(usage, dict):
@@ -358,26 +379,92 @@ def _checked_readings(readings, now):
             and r['account'] and not reading_fault(r['instanceId'], r, now)]
 
 
-def usage_answer(cfg, env, instance, now):
+def _reader_progress(stderr):
+    """Use only complete, bounded checkpoints. Older commands and relays may send none."""
+    previous, at, longest, slow = None, 0, 0, None
+    for line in stderr.rpartition('\n')[0].splitlines():
+        match = re.fullmatch(r'usage-stage ([a-z]+) ([0-9]{1,6})', line)
+        if not match or match[1] not in STAGES or int(match[2]) < at:
+            continue
+        elapsed = int(match[2])
+        if previous and elapsed - at > longest:
+            longest, slow = elapsed - at, previous
+        previous, at = match[1], elapsed
+    if not previous:
+        return ''
+    detail = f', slowest {slow} {longest} ms' if slow else ''
+    return f', reader {at} ms to {previous}{detail}'
+
+
+def _last_error(stderr):
+    # Only emit fixed phrases. Even a single word of arbitrary stderr can be a
+    # hostname or credential. SSH often prefixes or suffixes these with an address.
+    line = stderr.rstrip().split('\n')[-1].lower()
+    if not line or line.startswith('usage-stage '):
+        return ''
+    for reason in ('Connection timed out during banner exchange', 'Connection timed out',
+                   'Connection reset', 'Connection refused', 'Connection closed', 'Broken pipe',
+                   'Could not resolve hostname', 'No route to host', 'Network is unreachable',
+                   'Host key verification failed', 'Permission denied', 'No such file or directory',
+                   'database is locked', 'unable to open database file', 'Traceback', 'SyntaxError',
+                   'ModuleNotFoundError'):
+        if reason.lower() in line:
+            return f': {reason}'
+    return ': stderr redacted'
+
+
+def remote_answer(provider, command, request, log=None):
+    """Shared linked usage protocol. A failed command always holds, including a partial reply."""
+    started = time.monotonic()
+    stderr = b''
+    try:
+        result = subprocess.run(command, input=json.dumps(request).encode(), capture_output=True,
+                                timeout=READER_TIMEOUT_S, check=True)
+        stderr = result.stderr
+        answer = json.loads(result.stdout)
+        hold = answer['hold']
+        if hold is None or (isinstance(hold, str) and hold):
+            elapsed = time.monotonic() - started
+            if log and elapsed >= 2:
+                progress = _reader_progress(stderr.decode(errors='replace'))
+                log(f'{provider} usage reader took {elapsed:.3f} s{progress}')
+            return answer
+        reason = 'bad answer'
+    except subprocess.TimeoutExpired as exc:
+        stderr = exc.stderr or b''
+        reason = f'timeout after {READER_TIMEOUT_S:.1f} s'
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr or b''
+        program = 'ssh' if Path(command[0]).name.lower() in ('ssh', 'ssh.exe') else 'reader'
+        reason = f'{program} exit {exc.returncode}' + _last_error(stderr.decode(errors='replace'))
+    except OSError as exc:
+        reason = f'could not start reader (errno {exc.errno})'
+    except subprocess.SubprocessError:
+        reason = 'reader process failed'
+    except (ValueError, RecursionError):
+        reason = 'bad JSON'
+    except (KeyError, TypeError):
+        reason = 'bad answer'
+    elapsed = time.monotonic() - started
+    progress = _reader_progress(stderr.decode(errors='replace'))
+    return {'hold': f'{provider} usage reader did not return a reading: {reason} (elapsed {elapsed:.3f} s{progress})'}
+
+
+def usage_answer(cfg, env, instance, now, log=None):
     """(hold, account readings) of one machine. A reader installed before `readings` existed gives none."""
     if not env or env == cfg.get('localEnvironmentId'):
         return local_problem(cfg, instance, now), account_readings(cfg, now)
-    try:
-        command = (cfg.get('remoteCodexUsage') or {}).get(env)
-        if command is None:
-            return f'no Codex usage reader for environment {env}', []
-        if not isinstance(command, list) or not command or not all(isinstance(arg, str) and arg for arg in command):
-            return f'invalid Codex usage reader for environment {env}', []
-        request = {'instanceId': instance, 'now': now.isoformat(), 'usage': {key: cfg.get(key) for key in METER_KEYS}}
-        answer = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, timeout=5,
-                                check=True)
-        answer = json.loads(answer.stdout)
-        hold = answer['hold']
-        if hold is None or (isinstance(hold, str) and hold):
-            return hold, _checked_readings(answer.get('readings'), now)
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
-        pass
-    return f'Codex usage reader for environment {env} did not return a reading for {instance}', []
+    readers = cfg.get('remoteCodexUsage') or {}
+    if not isinstance(readers, dict):
+        return 'invalid Codex usage readers', []
+    command = readers.get(env)
+    if command is None:
+        return f'no Codex usage reader for environment {env}', []
+    if not isinstance(command, list) or not command or not all(isinstance(arg, str) and arg for arg in command):
+        return f'invalid Codex usage reader for environment {env}', []
+    request = {'instanceId': instance, 'now': now.isoformat(), 'usage': {key: cfg.get(key) for key in METER_KEYS}}
+    answer = remote_answer('Codex', command, request, log)
+    return answer['hold'], _checked_readings(answer.get('readings'), now)
 
 
 def usage_problem(cfg, env, instance, now):
@@ -389,11 +476,12 @@ class SharedUsage:
     """Usage answers for one pass, where the newest valid reading of an account decides on every machine that uses it.
     Keeps nothing on disk. Each other machine is asked at most once, also when it does not answer."""
 
-    def __init__(self):
+    def __init__(self, log=None):
+        self.log = log
         self.readings = {}   # environment (None: this machine) -> its account readings
 
     def _ask(self, cfg, env, instance, now):
-        hold, self.readings[env] = usage_answer(cfg, env, instance, now)
+        hold, self.readings[env] = usage_answer(cfg, env, instance, now, self.log)
         return hold
 
     def problem(self, cfg, env, instance, now):
@@ -415,10 +503,14 @@ class SharedUsage:
 
 
 if __name__ == '__main__':
+    _stage('request')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--t3-home', default='~/.t3', type=Path)
     args = parser.parse_args()
     request = json.load(sys.stdin)
     usage_cfg, at = {k: request['usage'].get(k) for k in METER_KEYS}, read_time(request['now'])
-    print(json.dumps({'hold': local_problem(usage_cfg, request['instanceId'], at, args.t3_home),
-                      'readings': account_readings(usage_cfg, at, args.t3_home)}))
+    hold = local_problem(usage_cfg, request['instanceId'], at, args.t3_home)
+    readings = account_readings(usage_cfg, at, args.t3_home)
+    _stage('reply')
+    print(json.dumps({'hold': hold, 'readings': readings}), flush=True)
+    _stage('done')

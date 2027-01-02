@@ -3,7 +3,6 @@
  * thread: upstream's secret or link card, upstream's approval buttons, or (a question, whose form
  * is that thread's composer) a button to open the thread. Nothing shows until that thread has it.
  */
-/* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
 import {
   isAtomCommandInterrupted,
@@ -11,6 +10,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
+import { T, useGT } from "gt-react";
 import { type FormEvent, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -28,7 +28,7 @@ import { LinkRequestCard } from "../../chat/LinkRequestCard";
 import { SecretRequestCard } from "../../chat/SecretRequestCard";
 import { Button } from "../../ui/button";
 import { markNeedsYouStepDone } from "../ownerQuestions/needsYouStepsApi";
-import { doneNotSaved } from "../ownerQuestions/needsYouSteps.logic";
+import { doneSaved } from "../ownerQuestions/needsYouSteps.logic";
 import { type AnswerHere, answerCardItem } from "./promptMirrorAnswer.logic";
 
 const NO_ITEMS: ReadonlyArray<ThreadStructureVisibleTurnItem> = [];
@@ -89,7 +89,7 @@ function OpenThreadButton({
         })
       }
     >
-      Open its thread
+      <T>Open its thread</T>
     </Button>
   );
 }
@@ -105,6 +105,7 @@ function StepDoneAnswer({
   readonly answer: AnswerHere;
   readonly opensThread: boolean;
 }) {
+  const gt = useGT();
   const [state, setState] = useState<"idle" | "saving" | "saved">("idle");
   const [error, setError] = useState<string | null>(null);
   return (
@@ -120,18 +121,24 @@ function StepDoneAnswer({
             setError(null);
             markNeedsYouStepDone(answer.threadRef.environmentId, answer.promptId).then(
               (done) => {
-                const issue = doneNotSaved(done);
-                setError(issue === null ? null : `Not saved: ${issue}.`);
-                setState(issue === null ? "saved" : "idle");
+                const saved = doneSaved(done);
+                setError(
+                  saved ? null : gt`That machine could not read or write its list of steps.`,
+                );
+                setState(saved ? "saved" : "idle");
               },
               (cause: unknown) => {
-                setError(cause instanceof Error ? cause.message : "Done was not saved.");
+                setError(cause instanceof Error ? cause.message : gt`Done was not saved.`);
                 setState("idle");
               },
             );
           }}
         >
-          {state === "saved" ? "Marked done" : "Mark step done"}
+          {state === "saved" ? (
+            <T>Marked done</T>
+          ) : (
+            <T context="button: a person did this step">Done</T>
+          )}
         </Button>
       </div>
       {error !== null ? (
@@ -145,6 +152,7 @@ function StepDoneAnswer({
 
 /** An approval, answered with upstream's own buttons, sent to the asking machine and thread. */
 function ApprovalAnswer({ answer }: { readonly answer: AnswerHere }) {
+  const gt = useGT();
   const { threadRef } = answer;
   const canRespond = useEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope);
   const respond = useAtomCommand(threadEnvironment.respondToApproval, { reportFailure: false });
@@ -176,7 +184,9 @@ function ApprovalAnswer({ answer }: { readonly answer: AnswerHere }) {
             if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
               const failure = squashAtomCommandFailure(result);
               setError(
-                failure instanceof Error ? failure.message : "Failed to submit approval decision.",
+                failure instanceof Error
+                  ? failure.message
+                  : gt`Failed to submit approval decision.`,
               );
             }
             setResponding(false);

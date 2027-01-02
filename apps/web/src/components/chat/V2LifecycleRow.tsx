@@ -1,3 +1,4 @@
+import * as Linked from "../fork/remoteChild/ForkRemoteChildLook";
 import { T, Var, msg, useGT, useMessages, type Msg } from "gt-react";
 import { textDirection } from "~/textDirection";
 import { runStopReasonLabel } from "@t3tools/client-runtime/contract-labels";
@@ -362,6 +363,10 @@ export function EnvironmentSubagentAvatar({
     (providers) =>
       providers.find((provider) => provider.instanceId === providerInstanceId)?.iconUrl,
   );
+  const forkLive = providerDriver
+    ? { driver: providerDriver, instanceId: providerInstanceId, displayName, accentColor }
+    : undefined;
+  const forkAccount = Linked.useAccount(environmentId, remote, providerInstanceId, forkLive);
   return (
     <SubagentAvatar
       {...props}
@@ -371,6 +376,7 @@ export function EnvironmentSubagentAvatar({
       accentColor={accentColor}
       showBadge={showBadge}
       anyInstanceBadge={anyInstanceBadge}
+      {...Linked.avatar(forkAccount)}
     />
   );
 }
@@ -756,6 +762,8 @@ function SubagentTimelineTooltip(
   const childProject = useProject(
     child && childRef ? scopeProjectRef(childRef.environmentId, child.projectId) : null,
   );
+  const forkLive = providers.find((entry) => entry.instanceId === providerInstanceId);
+  const forkAccount = Linked.useAccount(environmentId, props.remote, providerInstanceId, forkLive);
   return (
     <SubagentTooltipContent
       title={formatSubagentDisplayTitle(child?.title ?? props.title)}
@@ -766,6 +774,8 @@ function SubagentTimelineTooltip(
       provider={providers.find((provider) => provider.instanceId === providerInstanceId)}
       providers={providers}
       driver={props.remote === undefined ? props.driver : undefined}
+      remoteAccount={forkAccount}
+      {...(forkAccount && { driver: forkAccount.driver })}
       elapsed={props.elapsed}
       status={props.status}
       result={props.result}

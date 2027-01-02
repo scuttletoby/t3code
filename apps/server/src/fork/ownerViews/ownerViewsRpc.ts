@@ -25,6 +25,7 @@ import type {
   RoleQuestionsRead,
   ThreadId,
   UpdatePause,
+  WaitingFacts,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -38,6 +39,10 @@ import * as Stream from "effect/Stream";
  * not here (`null`), answers `unavailable`.
  */
 export interface OwnerViewParts {
+  readonly agentMemory: Effect.Effect<{
+    readonly takenBytes: number;
+    readonly floorBytes: number;
+  } | null>;
   readonly mirror: (threadId: ThreadId) => Effect.Effect<PromptMirror | null | "failed">;
   readonly index: Effect.Effect<PromptIndex | "failed">;
   readonly steps: Effect.Effect<NeedsYouSteps>;
@@ -55,6 +60,7 @@ export interface OwnerViewParts {
   readonly drain: Effect.Effect<MachineDrainAnswer>;
   readonly undrain: Effect.Effect<MachineUndrainAnswer>;
   readonly newestBuild: Effect.Effect<NewestBuildRead>;
+  readonly waitingFacts: Effect.Effect<WaitingFacts>;
   readonly updatePause: Stream.Stream<UpdatePause | null>;
   readonly endUpdatePause: (raisedAt: string) => Effect.Effect<EndUpdatePauseAnswer>;
 }
@@ -113,6 +119,14 @@ const orUnavailable = (read: Effect.Effect<ForkOwnerReadAnswer>) =>
 export const read = (input: ForkOwnerReadInput): Effect.Effect<ForkOwnerReadAnswer> =>
   Effect.flatMap(partsNow, (parts) => {
     switch (input.view) {
+      case "agentMemory":
+        return parts.agentMemory === undefined
+          ? Effect.succeed(unavailableRead("not_run"))
+          : orUnavailable(
+              Effect.map(parts.agentMemory, (sample): ForkOwnerReadAnswer =>
+                sample === null ? unavailableRead("failed") : { view: "agentMemory", ...sample },
+              ),
+            );
       case "mirror":
         return parts.mirror === undefined
           ? Effect.succeed(unavailableRead("not_run"))
@@ -171,6 +185,12 @@ export const read = (input: ForkOwnerReadInput): Effect.Effect<ForkOwnerReadAnsw
         return parts.newestBuild === undefined
           ? Effect.succeed(unavailableRead("not_run"))
           : orUnavailable(Effect.map(parts.newestBuild, (read) => ({ view: "newestBuild", read })));
+      case "waitingFacts":
+        return parts.waitingFacts === undefined
+          ? Effect.succeed(unavailableRead("not_run"))
+          : orUnavailable(
+              Effect.map(parts.waitingFacts, (facts) => ({ view: "waitingFacts", facts })),
+            );
     }
   });
 

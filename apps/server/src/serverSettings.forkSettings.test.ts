@@ -125,16 +125,25 @@ const without = (file: Record<string, unknown>, ...keys: ReadonlyArray<string>) 
   Object.fromEntries(Object.entries(file).filter(([key]) => !keys.includes(key)));
 
 const UPGRADED = {
+  assistant: { enabled: true },
+  continueThreadsAfterServerUpdate: true,
   defaultRuntimeMode: "full-access",
   activityProbe: true,
   reviewRules: { preset: "recommended" },
-  handoff: { roles: "handoff", source: "agent" },
+  handoff: { mode: "off", roles: "handoff", source: "agent" },
+  autoResumeLimitedThreads: false,
+  autoUpdateProviders: false,
+  accountFailover: false,
+  childPullRequestWatch: false,
+  limitReportOnce: false,
+  modelPolicy: { mode: "off", allow: [] },
+  placement: { mode: "off" },
+  stopFinishedChildren: { enabled: false },
 };
 
 /** FULL_FILE as saved sparsely with current defaults. */
 const SAVED_FULL_FILE: Record<string, unknown> = {
   ...UPGRADED,
-  automaticUpdates: true,
   automaticUpdatesQuietCommand: "/usr/local/bin/quiet-check",
   enableAgentBrowserAccess: false,
   usagePacing: {
@@ -142,7 +151,7 @@ const SAVED_FULL_FILE: Record<string, unknown> = {
     "codex-b": { reservePercent: 5, burnFirst: false, noLimits: true },
   },
   usagePacingLowerEffort: { high: "medium", xhigh: "high" },
-  waitFor: { maxPerThread: 7, prSweepSeconds: 60 },
+  waitFor: { enabled: true, maxPerThread: 7, prSweepSeconds: 60 },
   waitChecks: {
     "ci-green": savedCheck(["/bin/true"], { maxArgs: 1 }),
     "build-done": savedCheck(["/bin/true"], { intervalSeconds: 60 }),
@@ -181,8 +190,9 @@ const CASES: ReadonlyArray<{
     patch: { waitFor: { enabled: false }, usagePacing: { "claude-a": { reservePercent: 10 } } },
     file: {
       ...UPGRADED,
-      usagePacing: { "claude-a": { reservePercent: 10, burnFirst: false, noLimits: false } },
       waitFor: { enabled: false },
+      automaticUpdates: false,
+      usagePacing: { "claude-a": { reservePercent: 10, burnFirst: false, noLimits: false } },
       idleCompaction: "onReturn",
       providerDisplayNamesMigrated: true,
     },
@@ -193,7 +203,6 @@ const CASES: ReadonlyArray<{
     patch: { usagePacingGate: "enforce" },
     file: {
       ...UPGRADED,
-      automaticUpdates: true,
       automaticUpdatesQuietCommand: "/usr/local/bin/quiet-check",
       usagePacingGate: "enforce",
       idleCompaction: "onReturn",
@@ -211,7 +220,8 @@ const CASES: ReadonlyArray<{
       headlessUsageRefreshInterval: 0,
     },
     file: {
-      ...without(SAVED_FULL_FILE, "automaticUpdates", "automaticUpdatesQuietCommand"),
+      ...without(SAVED_FULL_FILE, "automaticUpdatesQuietCommand"),
+      automaticUpdates: false,
       usagePacingGate: "enforce",
       usagePacingLowerEffort: { high: "low" },
       waitChecks: { "only-one": savedCheck(["/bin/false"]) },
@@ -223,7 +233,7 @@ const CASES: ReadonlyArray<{
     patch: { waitFor: { maxPerThread: 9 }, agentSlots: { maxPerAccount: { "claude-a": 3 } } },
     file: {
       ...SAVED_FULL_FILE,
-      waitFor: { maxPerThread: 9, prSweepSeconds: 60 },
+      waitFor: { enabled: true, maxPerThread: 9, prSweepSeconds: 60 },
       agentSlots: {
         enabled: true,
         maxPerMachine: 4,
@@ -597,8 +607,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork handoff set
       );
       assert.strictEqual(settings.waitFor.maxPerThread, 7);
       yield* service.updateSettings(decodePatch({ enableAgentBrowserAccess: true }));
-      // Keeping the empty block prevents the role default from coming back on reload.
-      assert.deepStrictEqual(((yield* readFile) as Record<string, unknown>).handoff, {});
+      // The explicit off mode also keeps role threads off on reload.
+      assert.deepStrictEqual(((yield* readFile) as Record<string, unknown>).handoff, {
+        mode: "off",
+      });
       assert.strictEqual((yield* service.getSettings).handoff.source, "none");
     }).pipe(Effect.provide(layerServerSettings())),
   );
@@ -1193,9 +1205,26 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork model polic
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
-  it.effect("writes nothing for modelPolicy when the file never had it", () =>
+  it.effect("a saved list identical to the examples stays custom until reset", () =>
     Effect.gen(function* () {
-      const file = yield* loadThenPatch({}, { enableAgentBrowserAccess: false });
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const custom = { mode: "advise", allow: DEFAULT_MODEL_POLICY.allow };
+      yield* service.getSettings;
+      yield* service.updateSettings(decodePatch({ modelPolicy: custom }));
+      assert.deepStrictEqual(((yield* readFile) as Record<string, unknown>).modelPolicy, custom);
+      assert.deepStrictEqual((yield* service.getSettings).modelPolicy, custom);
+      yield* service.updateSettings(decodePatch({ modelPolicy: DEFAULT_MODEL_POLICY }));
+      assert.isFalse("modelPolicy" in ((yield* readFile) as Record<string, unknown>));
+      assert.deepStrictEqual((yield* service.getSettings).modelPolicy, DEFAULT_MODEL_POLICY);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("writes nothing for modelPolicy on a fresh install when it stays at its default", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      yield* service.getSettings;
+      yield* service.updateSettings(decodePatch({ enableAgentBrowserAccess: false }));
+      const file = yield* readFile;
       assert.isFalse("modelPolicy" in (file as Record<string, unknown>));
     }).pipe(Effect.provide(layerServerSettings())),
   );
@@ -1260,16 +1289,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork model polic
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
-  it.effect("old and missing state: a failing file with no policy, or no file, is off", () =>
+  it.effect("a failing file without a policy keeps advice off", () =>
     Effect.gen(function* () {
       assert.deepStrictEqual(
         yield* loadPolicy(JSON.stringify({ enableAgentBrowserAccess: "yes" })),
-        DEFAULT_MODEL_POLICY,
+        { mode: "off", allow: [] },
       );
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
-  it.effect("missing state: no settings file at all is off", () =>
+  it.effect("a fresh install starts with model advice", () =>
     Effect.gen(function* () {
       assert.deepStrictEqual(yield* loadPolicy(undefined), DEFAULT_MODEL_POLICY);
     }).pipe(Effect.provide(layerServerSettings())),

@@ -329,7 +329,11 @@
       "default": "./src/state/revisionedQuery.ts"
     },
     "./state/thread-roles": "./src/state/threadRoles.ts",
+    "./fork/agent-memory": "./src/fork/agentMemory.ts",
+    "./fork/limit-turn": "./src/fork/limitTurn.ts",
     "./fork/mcp-profile-pick": "./src/fork/mcpProfilePick.ts",
+    "./fork/remote-task": "./src/fork/remoteTask.ts",
+    "./fork/task-permissions": "./src/fork/scheduledTaskPermissions.ts",
     "./fork/update-pause": "./src/fork/updatePause.ts",
     "./state/auth": {
       "types": "./src/state/auth.ts",

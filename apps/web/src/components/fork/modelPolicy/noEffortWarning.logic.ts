@@ -1,6 +1,6 @@
 /**
  * Fork (model policy): the warning for a thread whose next turn names no effort while the
- * model policy is on. The thread then runs the driver's default level, which no row may allow.
+ * policy checks effort. The thread then runs the driver's default level, which no row may allow.
  * The server checks only picks that agents send; a pick made in the composer never reaches that
  * check, so the composer says it instead.
  */
@@ -73,17 +73,18 @@ function hasEffortControl(provider: CatalogProvider, selection: Selection): bool
 }
 
 /**
- * The warning, or `null`: only while the policy's mode is `advise` or `enforce`, for the first
+ * The warning, or `null`: only for an effort policy (cost advice accepts provider defaults), for the first
  * selection the next turn sends (one, or each model of a fan-out) whose model has an effort
  * control in the catalog and that names no effort, read with `modelPolicyPickEfforts` as the
  * server reads a pick.
  */
 export function noEffortWarning(input: {
   readonly mode: ModelPolicyMode;
+  readonly costAdviceOnly?: true;
   readonly selections: ReadonlyArray<Selection>;
   readonly providers: ReadonlyArray<CatalogProvider>;
 }): NoEffortWarning | null {
-  if (input.mode === "off") return null;
+  if (input.mode === "off" || (input.mode === "advise" && input.costAdviceOnly)) return null;
   for (const selection of input.selections) {
     const provider = input.providers.find(
       (candidate) => candidate.instanceId === selection.instanceId,

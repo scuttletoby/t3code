@@ -1,0 +1,16 @@
+{
+  "why": "#3227: Offer local setup on capable machines, explain the registry, and keep bulk setup off the first screen.",
+  "added": [
+    "import { AddAgent, RegistryAccount } from \"../fork/firstStart/AgentAccount\";",
+    "import { LocalModelOffer, localDriver, localSlot } from \"../settings/fork/LocalModel\";",
+    "if (readyCount === 0) action = null;",
+    "const offerLocal =",
+    "canSetUp &&",
+    "isManagedDriverAllowed(managedPolicy, localDriver) &&",
+    "!settings?.providerInstances[localSlot.instanceId];",
+    "if (state === \"disabled\" && !provider.installed)",
+    "return <AddAgent name={name} disabled={!canSetUp} add={() => void turnOn(provider, false)} />;",
+    "{offerLocal && <LocalModelOffer key={environmentId} environmentId={environmentId} />}",
+    "<RegistryAccount />"
+  ]
+}

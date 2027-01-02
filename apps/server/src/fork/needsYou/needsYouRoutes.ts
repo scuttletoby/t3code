@@ -10,6 +10,7 @@ import {
   NEEDS_YOU_STEPS_PATH,
   type NeedsYouStepDoneAnswer,
   type NeedsYouSteps,
+  type ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -22,8 +23,9 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as OwnerViews from "../ownerViews/ownerViewsRpc.ts";
+import { makeProjectTitles, noProjectTitles, type ProjectTitles } from "../projectTitles.ts";
 import { makeNeedsYouStore, type NeedsYouStore } from "./needsYouStore.ts";
-import { openStepsForPage, settleStep } from "./needsYouSteps.ts";
+import { inactiveThread, openStepsForPage, settleStep } from "./needsYouSteps.ts";
 
 const noStore = { headers: { "cache-control": "no-store" } };
 const decodeDoneBody = Schema.decodeUnknownOption(
@@ -48,12 +50,15 @@ const authorize = Effect.fn("fork.needsYou.authorize")(function* (
 });
 
 /**
- * A thread's title now; `null` when it is gone or its read failed, a defect included: one broken
- * thread read must not turn the whole list into a 500.
+ * Omit a gone or archived chat (undefined). A failed read keeps the step with no title (null).
  */
 const titleOf = (threads: Threads, threadId: string) =>
   threads.getThreadShell(ThreadId.make(threadId)).pipe(
-    Effect.map((shell) => (shell === null || shell.deletedAt !== null ? null : shell.title)),
+    Effect.map((shell): { title: string; projectId: ProjectId } | undefined =>
+      shell === null || inactiveThread(shell)
+        ? undefined
+        : { title: shell.title, projectId: shell.projectId },
+    ),
     Effect.orElseSucceed(() => null),
     Effect.catchDefect(() => Effect.succeed(null)),
   );
@@ -62,6 +67,7 @@ const titleOf = (threads: Threads, threadId: string) =>
 export const listSteps = Effect.fn("fork.needsYou.listSteps")(function* (
   store: Pick<NeedsYouStore, "read">,
   threads: Threads,
+  projectTitles: ProjectTitles = noProjectTitles,
 ) {
   const loaded = yield* store.read;
   if (!loaded.ok) return { state: "unreadable", issue: loaded.issue } satisfies NeedsYouSteps;
@@ -76,9 +82,17 @@ export const listSteps = Effect.fn("fork.needsYou.listSteps")(function* (
       },
     ),
   );
+  const projects = yield* projectTitles([...titles.values()].flatMap((t) => t?.projectId ?? []));
   return {
     state: "read",
-    steps: openStepsForPage(open, (id) => titles.get(id) ?? null),
+    steps: openStepsForPage(
+      open.filter((record) => titles.get(record.threadId) !== undefined),
+      (id) => titles.get(id)?.title ?? null,
+      (id) => {
+        const thread = titles.get(id);
+        return thread ? projects.get(thread.projectId) : undefined;
+      },
+    ),
   } satisfies NeedsYouSteps;
 });
 
@@ -138,9 +152,10 @@ export const layer = Layer.unwrap(
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const threads = yield* ThreadManagement.ThreadManagementService;
     const store = yield* makeNeedsYouStore;
+    const projectTitles = yield* makeProjectTitles;
     // The same reads and Done for fork.ownerRead / fork.ownerAct (fork issue 2269).
     yield* OwnerViews.register({
-      steps: listSteps(store, threads),
+      steps: listSteps(store, threads, projectTitles),
       stepDone: (id) => markDone(store, id),
     });
     return Layer.mergeAll(

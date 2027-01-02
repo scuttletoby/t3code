@@ -83,6 +83,8 @@ spike between two looks is not seen). Only a cgroup that names the container's i
 none), never the scope itself, a part of it or a folder above it. No note, one that cannot be read, a container
 without the label, a job that ended (its container is then outside every job, in MemAvailable only) or Docker
 missing or down: nothing is credited, the safe side (memory is never counted as free when it is not).
+A `--hold` job's containers outlive it (servers it starts and leaves running), so they must not carry that label:
+heavy would remove them. `--hold --containers LABEL=VALUE` names them instead: counted, never removed (#2467).
 
 Settings: the optional "queue" object in the machine file's "heavy" section (fork-kit/common/README.md); without
 the file or the key, the defaults below hold. Standard library only.
@@ -152,6 +154,7 @@ private_folders = kit_load.load('heavy_folders', 'lib/heavy_folders.py', __file_
 hist = kit_load.load('heavy_history', 'lib/heavy_history.py', __file__)     # the log files, kept by age (#2850)
 # #2732: a cgroup's use read the one way every reader reads it (capacity_readings.cgroup_held)
 cgroup_held = kit_load.load('capacity_readings', 'lib/capacity_readings.py', __file__).cgroup_held
+slice_path = kit_load.load('heavy_delegation', 'lib/heavy_delegation.py', __file__).slice_path
 
 
 def _at_least(low, high=None):
@@ -419,6 +422,17 @@ class Box:
         if not self.slice_cg:
             return None
         return self.cg_root + self.slice_cg + ('/' + scope if scope else '')
+
+    def for_slice(self, name):
+        """Read a sibling queue's scopes and container notes only under the same known manager."""
+        if name == self.slice_name:
+            return self
+        suffix = '/' + slice_path(self.slice_name)
+        if not self.slice_cg.endswith(suffix) or not name.endswith('.slice'):
+            return None
+        group = self.slice_cg[:-len(suffix)] + '/' + slice_path(name)
+        return Box(name, group, None, cg_root=self.cg_root, queue_root=os.path.dirname(self.queue_dir),
+                   state_dir=self.state_dir)
 
     def facts(self, cfg):
         top = self.folder()
@@ -694,7 +708,8 @@ def container_cgroups(queue_dir, scope, own=None):
     """The cgroups (below the cgroup root) of the containers the job in `scope` labelled, as its heavy noted them
     (note_containers); [] without a note or with one that cannot be read. own: the scope's own cgroup; a noted
     cgroup that is it, a part of it or a folder above it is left out (counted already, or more than the job), and
-    so is one inside another noted cgroup (counted with that one)."""
+    so is one inside another noted cgroup (counted with that one). A hold's named containers (#2467) another job's
+    note has too are left out of this one's: each container counts for one job, whoever reads."""
     if not (isinstance(scope, str) and SCOPE_NAME_RE.match(scope)):
         return []
     data = queue_note(note_path(queue_dir, scope))
@@ -705,19 +720,50 @@ def container_cgroups(queue_dir, scope, own=None):
              and not {'.', '..'} & set(p.split('/'))}
     if own is not None:
         paths = {p for p in paths if not (p == own or p.startswith(own + '/') or own.startswith(p + '/'))}
+    if paths and data.get('hold') is True:
+        paths -= _noted_before(queue_dir, scope)
     return sorted(p for p in paths if not any(p.startswith(q + '/') for q in paths))
 
 
-def note_containers(box, scope, cgroups):
-    """Note the cgroups of the running containers the job in `scope` labelled (bin/heavy ContainerWatch), whole by
-    rename, so a reader never sees half a note; none: the note goes. Notes of heavies that are gone go too."""
+def _noted_before(queue_dir, scope):
+    """The cgroups in the notes that go before the hold's in `scope`: every labelled job's (its peak needs them), and
+    those of the holds whose scope name sorts first (two holds can name the same label)."""
+    out = set()
+    try:
+        names = os.listdir(queue_dir)
+    except OSError:
+        return out
+    for name in names:
+        m = NOTE_RE.match(name)
+        if not m or m.group(1) == scope:
+            continue
+        data = queue_note(os.path.join(queue_dir, name))
+        if (data.get('hold') is not True or m.group(1) < scope) and isinstance(data.get('cgroups'), list):
+            out.update(p for p in data['cgroups'] if isinstance(p, str))
+    return out
+
+
+def hold_note(ticket):
+    """#2467: what is wrong with an admitted --hold ticket (its data) that names no containers, or None."""
+    if ticket.get('hold') is not True or ticket.get('containers'):
+        return None
+    return (f'{_printable(ticket.get("kind"), 40)} holds {ticket.get("mb")} MB for work outside its job and names no '
+            'containers: what that work uses is counted a second time. If it runs in containers, start it with '
+            'heavy --hold --containers LABEL=VALUE (Compose: com.docker.compose.project=NAME)')
+
+
+def note_containers(box, scope, cgroups, hold=False):
+    """Note the cgroups of the running containers the job in `scope` labelled, or (hold) named with --containers
+    (bin/heavy ContainerWatch), whole by rename, so a reader never sees half a note; none: the note goes. Notes of
+    heavies that are gone go too."""
     if not cgroups:
         forget_containers(box, scope)
         return
     d = queue_folder(box.queue_dir)
     _drop_stale_notes(d)
     _replace(note_path(d, scope), json.dumps({'v': VERSION, 'scope': scope, 'pid': os.getpid(),
-                                               'cgroups': sorted(cgroups)}, sort_keys=True))
+                                               'cgroups': sorted(cgroups), **({'hold': True} if hold else {})},
+                                              sort_keys=True))
 
 
 def forget_containers(box, scope):
@@ -752,6 +798,13 @@ class Ticket:
         self.name, self.data, self.fd, self.note = name, data, fd, note
         m = TICKET_RE.match(name)
         self.seq = int(m.group(1))
+
+    def before(self, other):
+        """Only one queue's sequence numbers share a counter. Across queues require a strict arrival order."""
+        if self.slice_name == other.slice_name:
+            return self.seq < other.seq
+        a, b = self.data.get('sinceMono'), other.data.get('sinceMono')
+        return type(a) in (int, float) and type(b) in (int, float) and 0 <= a < b < math.inf
 
     @property
     def origin(self):
@@ -983,17 +1036,18 @@ class Queue:
 
     def given_back(self, admitted):
         """#2742: at most what the end of the admitted jobs gives back to the machine: each its reservation, or its use
-        (with its containers) when that is more."""
+        (with its containers) when that is more. A hold's containers run on after it (#2467): only the rest."""
         back = 0
         for t in admitted:
             scope = t.data.get('scope')
-            back += max(t.mb * MB, (self.box.scope_used(scope) or 0) + self.box.containers_used(scope))
+            used, outside = self.box.scope_used(scope) or 0, self.box.containers_used(scope)
+            back += max(t.mb * MB - outside, used) if t.data.get('hold') is True else max(t.mb * MB, used + outside)
         return back
 
     def passes(self, t, admitted, mine, spare=None):
         """#2850, mode real: whether a later job that takes `mine` bytes may start past reserved ticket t without
-        delaying it. A job that queued before t is a predecessor even if it started while t waited. Sequence
-        numbers rise under the queue lock while t is live. Later arrivals can never join the set of predecessors.
+        delaying it. A job that queued before t is a predecessor even if it started while t waited.
+        Later arrivals can never join the set of predecessors.
         The bound: t still fits once every other admitted job has ended, with its
         passers and me still running: by the queue's figures (spare: the room t leaves once every admitted job has
         ended; None: not known, so not checked) and by the capacity rule's (what t was found short of, capShortMb, and
@@ -1010,7 +1064,7 @@ class Queue:
         # A predecessor starting after a capacity quote did not contribute to its shortfall. Never count
         # its exit against that quote. Older tickets without a quote time keep the arrival cutoff.
         cutoff = (at if type(at) in (int, float) else since) if type(short) is int and short > 0 else None
-        before = [o for o in admitted if o.seq < t.seq and o.note is None
+        before = [o for o in admitted if o.note is None and o.before(t)
                   and type(o.data.get('admittedAt')) in (int, float)
                   and (cutoff is None or o.data['admittedAt'] < cutoff)]
         passers = [o for o in admitted if o not in before]
@@ -1020,7 +1074,7 @@ class Queue:
             # passers admitted after t's last figure (or with no time to tell) are not in it yet: their charge too
             late = sum(o.mb * MB for o in passers if not (type(at) in (int, float) and type(
                 o.data.get('admittedAt')) in (int, float) and o.data['admittedAt'] < at))
-            return self.given_back(before) >= short * MB + late + mine
+            return self.release_of(before, t.slice_name) >= short * MB + late + mine
         return t.data.get('hookNo') is not True and spare is not None
 
     def short_covered(self, t, back):
@@ -1056,6 +1110,7 @@ class Queue:
             except OSError:
                 pass
         t = Ticket(name, data, fd)
+        t.slice_name = self.box.slice_name
         self.write(t)
         return t
 
@@ -1133,18 +1188,35 @@ class Queue:
             _replace(os.path.join(self.box.queue_dir, 'stops.json'), raw)
             self.out(f'{me.kind} requests a restart of ' + ', '.join(t.kind for t in chosen))
 
-    def use_of(self, admitted, readings=None):
+    def release_of(self, admitted, waiter_slice=None):
+        """Credit only measured use and debt still charged. A passer still costs its full reservation."""
+        if not self.cfg.get('modeReal'):
+            return self.given_back(admitted)
+        return sum(self.use_of(admitted, verified=True, waiter_slice=waiter_slice))
+
+    def use_of(self, admitted, readings=None, verified=False, waiter_slice=None):
         """(owed, used, outside): for the admitted jobs, the part of their reservations not used yet, what their
-        scopes use now, and what their labelled containers use now (outside the slice: #2698)."""
+        scopes use now, and what their labelled containers use now (outside the slice: #2698), which comes back when
+        they end: not a hold's, which run on (#2467)."""
         owed = used_now = outside_now = 0
         for t in admitted:
-            used = self.box.scope_used(t.data.get('scope')) or 0
-            outside = self.box.containers_used(t.data.get('scope'))
+            scope = t.data.get('scope')
+            box = self.box.for_slice(t.slice_name) if verified else self.box
+            if verified and (box is None or not isinstance(scope, str) or not SCOPE_NAME_RE.match(scope)):
+                continue
+            measured = box.scope_used(scope)
+            if verified and measured is None:
+                continue
+            used = measured or 0
+            outside = box.containers_used(scope)
             if readings is not None:
                 readings.append((t, used, used + outside))
-            owed += self.still_owed(t, used, outside)
+            # Facts charges this user's unused bookings only in the asking slice. Across slices
+            # the measured bytes still come back, but the waiter never paid the debt.
+            if not verified or t.slice_name == (waiter_slice or self.box.slice_name):
+                owed += self.still_owed(t, measured, outside)
             used_now += used
-            outside_now += outside
+            outside_now += 0 if t.data.get('hold') is True else outside
         return owed, used_now, outside_now
 
     def owed(self, admitted):
@@ -1179,6 +1251,8 @@ class Queue:
     def still_owed(self, t, used, outside):
         """The bytes admitted job t still holds of its reservation: what it has not used yet; in mode real (modeReal,
         #2850) at most what it can still grow by its measured history (job_owes), as in the capacity rule."""
+        if used is None:       # admitted before scope creation: no basis for a growth prediction
+            return max(0, t.mb * MB - outside)
         debt = max(0, t.mb * MB - used - outside)
         if not debt or not self.cfg.get('modeReal'):
             return debt
@@ -1279,6 +1353,10 @@ class Queue:
             c, spec = class_of(cfg, t.kind)
             return bool(c and spec.get('maxJobs', 0) and taken.get(c, 0) >= spec['maxJobs'])
 
+        def shares_capped_class(t):
+            c, spec = class_of(cfg, t.kind)
+            return c and spec.get('maxJobs') and c == class_of(cfg, me.kind)[0]
+
         def alone_fits(t, shares):
             """A job larger than the budget: nothing else admitted or ahead of it, the slice near empty, and the
             machine has the whole budget free."""
@@ -1318,8 +1396,8 @@ class Queue:
                     taken[c] = taken.get(c, 0) + 1  # ahead: it takes a place of its class
                 continue
             aged = self.aged(t)
-            if aged and trial is None and t.mb * MB <= budget and holding_helps(t, shares) \
-                    and self.passes(t, admitted, need(me) + shares, room_after - need(t)):
+            if (aged and trial is None and t.mb * MB <= budget and not shares_capped_class(t)
+                    and holding_helps(t, shares) and self.passes(t, admitted, need(me) + shares, room_after - need(t))):
                 continue            # #2850: me fits now and takes no room t gets once the jobs before it end
             if aged and holding_helps(t, shares):
                 if trial is None:
@@ -1329,14 +1407,13 @@ class Queue:
                     return False, f'{t.kind} ({t.mb} MB) {aged}; nothing passes it', fig
                 # A second walk for tiny jobs only. Keep assigning all earlier shares and class places.
                 # No credit for those shares, other slices, or a previous pass when proving room.
-                c, spec = class_of(cfg, t.kind)
                 if (t.origin in RESERVED or need(t) + TINY_CHARGE_MB * MB > room_after
-                        or (c and spec.get('maxJobs') and c == class_of(cfg, me.kind)[0])):
+                        or shares_capped_class(t)):
                     return False, 'reservation needs its room or class', fig
                 if refused:
                     short = t.data.get('capShortMb')
                     if (type(short) is not int or short <= 0 or t.data.get('tinyBudget') is not True
-                            or (short + TINY_CHARGE_MB) * MB > self.given_back(admitted)):
+                            or (short + TINY_CHARGE_MB) * MB > self.release_of(admitted)):
                         return False, 'reservation needs its capacity', fig
                 trial.append(t)
         if trial is not None:
@@ -1453,20 +1530,50 @@ class Queue:
             return False
         if any(queue_note(self.credit(t.name)).get('id') != t.ticketId for t in held):
             return False
+        if self.cfg.get('capacityCheck', True) and self.capacity is None:
+            return False
         if self.capacity is not None:
-            # No extra machine checks in log mode: they can set the shared NOT OK hold. Use the
-            # refusing job's latest budget quote, charge the full ceiling and check actual cost at start.
-            if not any(t.data.get('tinyRoom') is True for t in held):
-                return False
+            # A slice-blocked job may never have asked the capacity rule. Only on mode may
+            # fetch its price. A log proposal needs a real budget quote for every waiter.
+            prices, quoted = [], {}
+            end = self.monotonic() + LEVEL_SECONDS  # one facts timeout across all speculative prices
+            for t in held:
+                if t.data.get('hookNo') is True:
+                    if t.data.get('tinyRoom') is not True:
+                        return False
+                    price = t.data.get('tinyCost')
+                elif self.tiny == 'on':
+                    try:
+                        key = (t.kind, t.mb, t.data.get('step'))
+                        if key not in quoted:
+                            remaining = end - self.monotonic()
+                            if remaining <= 0:
+                                return False
+                            quoted[key] = self.capacity.price(*key, timeout=remaining)
+                        price = quoted[key]
+                    except (
+                        AttributeError,
+                        ImportError,
+                        KeyError,
+                        OSError,
+                        TypeError,
+                        ValueError,
+                        subprocess.SubprocessError,
+                    ):  # no read-only price available
+                        return False
+                else:
+                    return False
+                if type(price) is not int or price <= 0:
+                    return False
+                prices.append(max(price, t.mb))
             if self.tiny == 'on':
                 ok, _, level = self.ask_capacity(me.kind, me.mb, me.data.get('step'))
                 cost, free = self.memory.get('costMb'), self.memory.get('freeMb')
                 if (not ok or level[0] != 'ok' or type(cost) is not int or not 0 < cost <= TINY_CHARGE_MB
                         or type(free) is not int or free < TINY_CHARGE_MB):
                     return False
-                back = self.given_back([t for t in live if t.state != 'waiting']) // MB
-                if any(type(t.data.get('tinyCost', 0)) is not int
-                       or t.data.get('tinyCost', 0) + TINY_CHARGE_MB > free + back for t in held):
+                back = self.release_of([t for t in live if t.state != 'waiting']) // MB
+                if max(prices) + TINY_CHARGE_MB > free + back:
                     return False
         # Under the normal queue lock, before admission. A crash or partial write can only lose a pass.
         try:
@@ -1565,7 +1672,7 @@ class Queue:
     # ----- waiting -----
 
     def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None, alert=None,
-              origin=None, restart=False, hold=False):
+              origin=None, restart=False, hold=False, containers=None):
         """Wait until the job fits; returns its held Ticket. Raises GaveUp after wait_s (or after stall_s without
         improvement in queue position or available room by at least STALL_ROOM_MB), Stopped on INT/TERM/HUP.
         The stop signals stay blocked the whole time and are only taken in pause(), so no signal can land between
@@ -1609,6 +1716,8 @@ class Queue:
                         t.data.update(state='admitted', admittedAt=self.now())
                         if hold:
                             t.data['hold'] = True
+                            if containers:      # #2467: the label its containers carry (bin/heavy --containers)
+                                t.data['containers'] = containers
                         if restart and not origin and restartable(self.cfg, kind, cmd):
                             t.data['restartable'] = True
                         self.write(t)
@@ -1983,7 +2092,9 @@ def live_tickets(d, prune):
             raw = os.read(fd, 65536)
         finally:
             os.close(fd)
-        out.append(_parse(name, raw))
+        ticket = _parse(name, raw)
+        ticket.slice_name = os.path.basename(d)    # queue identity comes from the folder, even for old tickets
+        out.append(ticket)
     out.sort(key=lambda t: t.seq)
     return out
 
@@ -2437,7 +2548,9 @@ def status(queue, rule=None):
                          'pid': t.data.get('pid'), 'passed': passed,             # #2742
                          'reserved': queue.aged(t) if waiting else None,
                          'usedMb': None if used is None else _mb(used), 'since': t.data.get('since'),
-                         'containersMb': None if outside is None else _mb(outside), 'note': t.note})
+                         'containersMb': None if outside is None else _mb(outside),
+                         'containers': t.data.get('containers'),                 # #2467: a hold's, by label
+                         'note': t.note or (hold_note(t.data) if t.state != 'waiting' else None)})
     room = facts['budget'] - facts['used'] - owed
     if facts['avail'] is not None:
         room = min(room, facts['avail'] - queue.cfg['vmReserveMb'] * MB - owed)
@@ -2546,7 +2659,8 @@ def queue_main(queue, argv, rule=None):
                 print(f'    its capacity check gives an error, not an answer: {r["checkError"]}')
         else:
             using = '' if r['usedMb'] is None else f'  using {r["usedMb"]} MB' + \
-                (f' ({r["containersMb"]} in its containers)' if r['containersMb'] else '')
+                (f' ({r["containersMb"]} in its containers)' if r['containersMb'] else
+                 f' (no container with {_printable(r["containers"], 200)} started since)' if r['containers'] else '')
             print(f'  running     {r["kind"]:<16} {r["mb"]:>6} MB  pid {r["pid"]}  for {age}{using}{origin}')
         if r['olderKit']:
             print(f'    runs {r["olderKit"]}, not the one installed now')

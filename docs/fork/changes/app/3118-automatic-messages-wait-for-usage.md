@@ -1,0 +1,5 @@
+- Change: Automatic messages, scheduled runs and webhook deliveries wait while their account is out of usage, and the thread says which account and until when.
+- Why: They started turns that the provider refused within seconds, and could replace a run that was waiting to resume.
+- Setting: none
+- Default: always
+- PR: [#3358](https://github.com/scuttletoby/t3code/pull/3358)

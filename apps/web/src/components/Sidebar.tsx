@@ -3728,6 +3728,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     hasEnvironmentFilter,
     scopeGroups.length,
     projectGroups.length,
+    boringSidebarEnabled ? 0 : scopedProjectGroups.length, // Fork: global New thread
   );
   const handleNewThreadClick = (event?: ReactMouseEvent) => {
     const scopedProjectRef = resolveScopedNewThreadProjectRef({
@@ -3821,6 +3822,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               newThreadShortcutLabel={newThreadShortcutLabel}
               newThreadInProjectShortcutLabel={newThreadInProjectShortcutLabel}
               showNewThreadInProjectHint={!canReuseCurrentProject}
+              {...(projects.length === 0 && {
+                newThreadDisabled: false,
+                showNewThreadInProjectHint: false,
+              })} // Fork: New can add the first project.
               searchInputRef={threadSearchInputRef}
               searchQuery={threadSearchQuery}
               onSearchQueryChange={changeThreadSearch}

@@ -1,5 +1,11 @@
+import * as navigation from "@react-navigation/native";
+import * as entities from "../../state/entities";
+import * as Routes from "./SettingsScheduledTasksRouteScreen";
+import { ScheduledTaskModelPickerRouteScreen } from "./ScheduledTaskPickerScreens";
+import { ThreadSettingsPickerScreen } from "../threads/ThreadSettingsSheet";
 import { RegistryContext } from "@effect/atom-react";
 import {
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
@@ -23,6 +29,13 @@ const { Children, mocks } = vi.hoisted(() => ({
     } | null,
   },
 }));
+vi.mock("../../native/NativeScrollViewMarker", () => ({}));
+vi.mock("../../components/ui/SelectionRow", () => ({}));
+vi.mock("../../components/ui/useBarInset", () => ({}));
+vi.mock("@legendapp/list/react-native", () => ({}));
+vi.mock("expo-haptics", () => ({}));
+vi.mock("../threads/NewTaskContextPickerScreens", () => ({}));
+vi.mock("../threads/ThreadSettingsSheet", () => ({ ThreadSettingsPickerScreen: vi.fn() }));
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
   View: Children,
@@ -34,6 +47,7 @@ vi.mock("react-native", () => ({
 vi.mock("@react-navigation/native", () => ({
   useNavigation: () => ({ isFocused: () => false }),
   usePreventRemove: () => {},
+  useFocusEffect: () => {},
 }));
 vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
 vi.mock("@expo/ui/community/datetime-picker", () => ({
@@ -128,6 +142,7 @@ vi.mock("./settings-environment-filter", () => ({
 }));
 vi.mock("../../lib/modelOptions", () => ({
   buildModelOptions: () => [],
+  groupByProvider: () => [],
   resolveDefaultableModelSelection: () => null,
   resolveNewTaskModelSelection: () => null,
 }));
@@ -209,6 +224,7 @@ beforeEach(() => {
   );
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   act(() => root.unmount());
   appAtomRegistry.set(scheduledTaskEditorSessionAtom, null);
 });
@@ -219,6 +235,33 @@ function button(label: string) {
   if (!element) throw new Error(`Missing button: ${label}`);
   return element;
 }
+it.each(["approval-required", "auto-accept-edits"])(
+  "shows a template as Supervised on the phone and saves %s",
+  async (expected) => {
+    const model = mocks.tasks[0]!.modelSelection;
+    mocks.tasks = [];
+    const nav = { navigate: vi.fn(), isFocused: () => false };
+    vi.spyOn(navigation, "useNavigation").mockReturnValue(nav as never);
+    const environment = { capabilities: {}, platform: { machine: "server" } };
+    const config = { settings: DEFAULT_SERVER_SETTINGS, providers: [], environment };
+    vi.spyOn(entities, "useEnvironmentServerConfig").mockReturnValue(config as never);
+    const Scope = RegistryContext.Provider;
+    const show = (screen: ReactNode) =>
+      act(() => root.render(<Scope value={appAtomRegistry}>{screen}</Scope>));
+    show(<Routes.SettingsScheduledTasksRouteScreen />);
+    act(() => button("Use template").click());
+    show(<ScheduledTaskModelPickerRouteScreen />);
+    const picker = vi.mocked(ThreadSettingsPickerScreen).mock.lastCall![0];
+    expect(picker.taskMode).toBe("approval-required");
+    act(() => picker.onSelectModel({ selection: model } as never));
+    if (expected !== "approval-required")
+      act(() => picker.onUpdateRuntimeMode("auto-accept-edits"));
+    show(<Routes.SettingsScheduledTaskNewRouteScreen />);
+    await act(async () => button("Create task").click());
+    expect(mocks.upsert.mock.lastCall?.[0].input.runtimeMode).toBe(expected);
+  }, // Exercise the real template, picker and save routes.
+); // The native sheet is mocked at its props.
+
 describe("scheduled task batched edits", () => {
   it("submits the selected interval when saved before React commits", async () => {
     await act(async () => {

@@ -30,6 +30,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 
+import * as ForkLinkCards from "../fork/linkCards.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -119,6 +120,7 @@ const make = Effect.gen(function* () {
     commandId: CommandId,
     wake?: LinkRequestWake,
     answeringTurnItemIds?: ReadonlyArray<TurnItemId>,
+    protectedIds?: ReadonlyArray<TurnItemId>,
   ) =>
     threadManagement.dispatch({
       type: "link_request.record",
@@ -135,6 +137,7 @@ const make = Effect.gen(function* () {
       ...outcome,
       ...(wake === undefined ? {} : { wake }),
       ...(answeringTurnItemIds === undefined ? {} : { answeringTurnItemIds }),
+      ...ForkLinkCards.protect(answeringTurnItemIds, protectedIds),
     });
 
   const linkedOutcome = (linked: PeerLink): LinkRequestOutcome => ({
@@ -152,6 +155,16 @@ const make = Effect.gen(function* () {
   // machine, but not one already being answered (its key is in answerLocks);
   // an answer that starts after that reads the ended card and links nothing.
   const lifecycleLocks = yield* KeyedLock.make<ThreadId>();
+
+  const links = peerLinks.disabled === undefined ? peerLinks.linkCards : undefined;
+  const cards = yield* ForkLinkCards.makeRequests(
+    links,
+    lifecycleLocks,
+    answerLocks,
+    threadManagement,
+    record,
+    linkedOutcome,
+  ); // Fork: observe saved links under the same locks as answers.
 
   /**
    * Closes a card still waiting when its agent retries naming a machine linked
@@ -172,12 +185,14 @@ const make = Effect.gen(function* () {
           ) {
             return;
           }
+          if (!links || (yield* links.find(card))?.environmentId !== linked.environmentId) return;
           yield* record(
             { ...card, runId: card.runId, nodeId: card.nodeId },
             linkedOutcome(linked),
             CommandId.make(`link-request:${card.id}:linked-on-retry`),
             undefined,
             yield* answerLocks.activeKeys,
+            yield* cards.protectedIds(card, linkedOutcome(linked)),
           );
         }),
       ),
@@ -202,6 +217,9 @@ const make = Effect.gen(function* () {
           code: "orchestration_error",
           message: `Unable to read the link request: ${errorMessage(error)}`,
         });
+      const ownId = (key: string) => cardId(threadId, scope.requestNamespace, key);
+      const handled = yield* cards.handle(threadId, input, ownId, resultOf, unreadable);
+      if (handled) return handled;
       if (input.url !== undefined && input.environmentId !== undefined) {
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
@@ -212,6 +230,7 @@ const make = Effect.gen(function* () {
       // A machine already linked needs no card: the agent can use it now.
       if (input.environmentId !== undefined) {
         const linked = yield* usableLink(input.environmentId).pipe(
+          Effect.map(Option.filter((link) => ForkLinkCards.covers(link, input))),
           Effect.mapError(
             (error) =>
               new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message }),
@@ -292,6 +311,9 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
+      // A link may have committed between the first lookup and recording the card.
+      const raced = yield* cards.reconcile(threadId, turnItemId).pipe(Effect.mapError(unreadable));
+      if (raced) return ForkLinkCards.linkedResult(raced);
       return pendingResult(turnItemId);
     },
     Effect.withSpan("PeerLinkRequests.request"),
@@ -381,6 +403,7 @@ const make = Effect.gen(function* () {
               failure: "This request is from before an update. Ask for the link again.",
             }
           : yield* answerOutcome(input.answer);
+      const protectedIds = yield* cards.protectedIds(card, outcome, input.answer);
       // If Stop closed the card while linking, the card keeps that; the link
       // itself stands and Settings lists it.
       yield* lifecycleLocks.withLock(
@@ -395,14 +418,17 @@ const make = Effect.gen(function* () {
               ...outcomeNotice(card, outcome),
             },
             answering,
+            protectedIds,
           ),
         ).pipe(
           Effect.mapError((cause) => new PeerLinkRequestError({ reason: "record_failed", cause })),
         ),
       );
+      if (outcome.linkStatus === "linked") yield* cards.sweep;
     },
     (effect, input) =>
       effect.pipe(
+        Effect.provideService(ForkLinkCards.answeringCard, true),
         (effect) => answerLocks.withLock(input.turnItemId, effect),
         Effect.withSpan("PeerLinkRequests.answer"),
       ),

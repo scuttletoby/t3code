@@ -208,6 +208,7 @@ it("rejects a picked POSIX folder whose name ends in a space instead of adding i
       id: ProjectId.make("demo"),
       environmentId,
       title: "demo",
+      projectIcon: { kind: "emoji", emoji: "📁" },
       workspaceRoot: "/workspace/demo",
       defaultModelSelection: null,
       scripts: [],
@@ -220,6 +221,16 @@ it("rejects a picked POSIX folder whose name ends in a space instead of adding i
     pickFolder: async () => "/workspace/demo ",
   });
   await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  await act(() => openCommandPalette({ open: "new-thread-in" }));
+  await expect.element(page.getByText("New project", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("Local folder", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("Git URL", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("GitHub repository", { exact: true })).toBeVisible();
+  expect(scopes.openDraft).toHaveBeenCalledTimes(0);
+  await page.getByText("demo", { exact: true }).click();
+  const demoRef = scopeProjectRef(environmentId, ProjectId.make("demo"));
+  await vi.waitFor(() => expect(scopes.openDraft).toHaveBeenCalledWith(demoRef));
+  scopes.openDraft.mockClear(); // The invalid folder below must not open another draft.
   using toast = vi.spyOn(toastManager, "add");
   await act(() => openCommandPalette({ open: "add-project" }));
   await page.getByText("Local folder", { exact: true }).click();

@@ -120,7 +120,7 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                starts a run, #1858, owner 12-19), and a push starts changes and fork_ci_result, named
                fork-ci-result.
   pr-checks-nightly  pull requests and head runs check seams. The light lane takes the merge commit's
-               list and checks upstream approvals here. The other lanes use the base list and Fork checks.
+               list, checks upstream approvals and selects release checks by path. The other lanes use the base list and Fork checks.
                The nightly audit runs Fork tests full.
   light-owner  the light lane is the owner's only (owner 12-18, a public repository): fork-light-lane.py says
                light only when the author and the head's pusher are the owner or a bot of
@@ -228,7 +228,7 @@ HOME_ID = "1455037189"
 HOME = f"github.repository_id == '{HOME_ID}'"
 OWN_BRANCH = "(!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)"
 PR_GUARD = f"({HOME} && {OWN_BRANCH})"
-# Lints, upstream compares and the separate fork-checks steps skip on the owner's light runs.
+# Fleet lint, upstream compares and separate fork-checks steps skip on light runs.
 NOT_LIGHT = "needs.changes.outputs.light != 'true'"
 # The owner's own pull request (owner 12-18, a public repository): fork-light-lane.py (light-owner below) said its author
 # and its head's pusher are the owner or one of the owner's App bots.
@@ -5075,6 +5075,9 @@ MAY_SKIP = {
     "fork-kit/heavy/tests/install.test.py": [
         "Install.test_a_rollback_with_a_real_older_installer_rolls_t3_capacity_back_too",
         "Install.test_older_installers_install_and_uninstall_keep_the_hosts_t3_capacity"],
+    # This schedule exercises native Windows archive behavior.
+    "fork-kit/offsite-backup/tests/originals.test.py": [
+        "Archive.test_windows_items_first_seen_by_check"],
     # Needs a btrfs disk and an unprivileged user (root passes the delete's permission check either way); CI's
     # hosted runner has no btrfs disk. It runs on btrfs hosts.
     "fork-kit/checkout-cleanup/tests/cleanup.test.py": [
@@ -6787,7 +6790,7 @@ for label, edit in {
     check(f"head-run-scope: {label} fails", caught)
 
 # --- pr-checks-nightly (owner 12-18) -------------------------------------------------------------
-# These steps skip on light pull requests and their head runs. Fork tests full still runs them on main.
+# Without fork workflow edits these steps skip on light runs. Fork tests full runs them on main.
 NIGHTLY_STEPS = {"workflows": ["Lint fork workflows (actionlint)", "Lint the fleet launcher (shellcheck)",
                                "Compare upstream's test jobs with the recorded copy",
                                "Compare upstream's setup-ci-deps with the fork's copy"]}
@@ -6892,7 +6895,7 @@ def pr_nightly_problems(tests, full, audit):
 
 AUDIT_TEXT = AUDIT_FILE.read_text() if AUDIT_FILE.exists() else ""
 problems = pr_nightly_problems(real.get("fork-tests.yml", {}), real.get(FULL_FILE, {}), AUDIT_TEXT)
-check("pr-checks-nightly: the lints and upstream compares skip on the owner's pull request and its head runs, run on "
+check("pr-checks-nightly: without workflow edits the lints and upstream compares skip on the owner's pull request and its head runs, run on "
       "another author's, on a push, in Fork tests full's call (run by the nightly audit) and every other run; the fork "
       "script tests still run on a pull "
       "request", not problems, "; ".join(problems))
@@ -6902,12 +6905,74 @@ def _nightly_step(wf, name):
     return next(st for st in wf["jobs"]["workflows"]["steps"] if st.get("name") == name)
 
 
+def light_release_checks(tests):
+    """Run the workflow's path selection and schema gate on real merge deltas, including shipped SQL."""
+    steps = tests["jobs"]["workflows"]["steps"]
+    select = next((st for st in steps if st.get("id") == "release_paths"), None)
+    schema = next((st for st in steps if "node .github/scripts/fork-schema-check.cjs" in st.get("run", "")), None)
+    lint = _nightly_step(tests, NIGHTLY_STEPS["workflows"][0])
+    if not select or not schema or any(st.get("continue-on-error") for st in (select, schema, lint)):
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = pathlib.Path(tmp)
+        scripts = folder / ".github/scripts"
+        scripts.mkdir(parents=True)
+        for name in ("fork-schema-check.cjs", "fork-git-retry.sh"):
+            shutil.copyfile(scripts_dir / name, scripts / name)
+
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *args],
+                           cwd=tmp, check=True, capture_output=True)
+
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "base")
+        output = folder / "out"
+        env = {"PATH": os.environ["PATH"], "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)}
+
+        def run(step):
+            return subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], env=env, cwd=tmp, capture_output=True)
+
+        for path, want_schema, want_lint in [
+            ("docs/notes.md", False, False), (".github/workflows/fork-example.yml", False, True),
+            ("apps/server/src/receipt.test.ts", False, False), (".github/workflows/example.yml", False, False),
+            ("packages/shared/src/receipt.ts", True, False), ("apps/server/package.json", True, False),
+            ("pnpm-workspace.yaml", True, False), ("patches/example.patch", True, False),
+        ]:
+            file = folder / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("CREATE TABLE receipts(id INT)")
+            git("add", path)
+            git("commit", "-qm", "change")
+            output.write_text("")
+            if run(select).returncode:
+                return False
+            outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+            for _, ctx, _, light in NIGHTLY_RUNS:
+                if not light:
+                    continue
+                context = with_light(tests, copy.deepcopy(ctx))
+                context["steps"]["release_paths"] = {"outputs": outputs}
+                for step, expected in ((select, True), (schema, want_schema), (lint, want_lint)):
+                    if bool(gh_eval(expression(step.get("if", "success()")), {**context, "status": "success"})) != expected:
+                        return False
+            if want_schema and path.endswith(".ts"):
+                result = run(schema)
+                if result.returncode != 1 or b"holds a schema statement" not in result.stderr:
+                    return False
+    return True
+
+
+check("pr-checks-nightly: light pull requests and head runs select release checks by path and block shipped DDL",
+      light_release_checks(real["fork-tests.yml"]))
+
+
 def _light_expr(wf, text):
     wf["jobs"]["changes"]["outputs"]["light"] = text
 
 
 for label, edit in {
-    "actionlint on a pull request again": lambda t, d: _nightly_step(t, NIGHTLY_STEPS["workflows"][0]).pop("if"),
+    "actionlint on an unrelated light pull request": lambda t, d: _nightly_step(t, NIGHTLY_STEPS["workflows"][0]).pop("if"),
     "the drift compare on the owner's pull request": lambda t, d: _nightly_step(
         t, NIGHTLY_STEPS["workflows"][2]).__setitem__("if", "${{ github.event_name != 'pull_request' }}"),
     "the setup-ci-deps compare skipped in the night run too": lambda t, d: _nightly_step(

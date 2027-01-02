@@ -407,6 +407,18 @@ class Kits(Base):
     def downloads(self):
         return [c for c in self.env.calls if c[0] in ('archive', 'raw')]
 
+    def test_kits_requires_root_before_loading_the_machine_file(self):
+        with mock.patch.object(align.os, 'geteuid', return_value=123), mock.patch.object(align, 'load') as load:
+            for args in (['kits'], ['kits', '--apply']):
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(align.main(args), 1)
+                self.assertIn('fork-align-kits.timer', err.getvalue())
+                self.assertIn('Agents must not run installers with sudo', err.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(align.main(['kits', '--help']), 0)
+            self.assertIn('fork-align-kits.timer', out.getvalue())
+            load.assert_not_called()
+
     def test_one_run_downloads_each_release_once_for_every_kit(self):
         """The fake GitHub refuses a second request. Neither of the two rollbacks needs a download."""
         for kit in ('cleaner', 'clock'):
@@ -688,6 +700,165 @@ class Kits(Base):
         self.assertEqual(self.boots(), [])
 
 
+class UserKits(Base):
+    """userKits: the release's real checkout-cleanup installer, run by a tick as this user in a temporary home."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['repos'] = []
+        self.addCleanup(os.umask, os.umask(0o022))
+        home = mock.patch.dict(os.environ, {'HOME': os.path.join(self.tmp, 'home')})
+        home.start()
+        self.addCleanup(home.stop)
+        self.settings = os.path.join(self.tmp, 'home', 'settings.json')
+        self.list_kit('checkout-cleanup', '--config', '~/settings.json')
+        self.good_settings()
+        self.copy = os.path.join(self.tmp, 'home', '.local', 'share', 'fork-kit', 'checkout-cleanup')
+        self.env.api = lambda path: self.env.calls.append(('api', path)) or (
+            self.env.branch if path == f'repos/{SRC}/branches/ci-release' else {'tag_name': 'v1.0.0'})
+        self.env.archive = self.archive
+        fake, self.installs, self.stop = self.env.run, [], False
+        self.text = {}                  # release -> what its files say when that is not its own sha
+        self.common = {}                # release -> what its common/user_kit.py ends with
+
+        def run(args, **kw):
+            if not args[3:4] or not args[3].endswith('-user-install'):
+                return fake(args, **kw)
+            self.installs.append(args[3].split('/fork-kit/')[0][-40:])        # <tmp>/fork-<sha>/fork-kit/...
+            if self.stop:
+                raise KeyboardInterrupt
+            return subprocess.run(args, cwd=kw['cwd'], capture_output=True, text=True)
+        self.env.run = run
+
+    def list_kit(self, name, *args):
+        self.cfg['userKits'] = align.parse({'source': SRC, 'userKits': [{'dir': name, 'args': list(args)}]},
+                                           'test')['userKits']
+
+    def good_settings(self):
+        roots = os.path.join(self.tmp, 'checkouts')
+        os.makedirs(os.path.dirname(self.settings), exist_ok=True)
+        os.makedirs(roots, exist_ok=True)
+        align.write_json(self.settings, {'version': 1, 'checkout-cleanup': {
+            'roots': [{'path': roots, 'depth': 1}], 't3Databases': []}})
+
+    def archive(self, repo, sha, path, mirror):
+        """Each release's checkout-cleanup names that release, or self.text's, in its last line; its tests and README
+        always differ."""
+        self.env.calls.append(('archive', sha))
+        with tarfile.open(path, 'w:gz') as t:
+            for part in ('checkout-cleanup/bin', 'common'):
+                t.add(os.path.join(os.path.dirname(KIT), part), f'fork-{sha}/fork-kit/{part}',
+                      filter=lambda m: None if 'tests' in m.name or '__pycache__' in m.name else m)
+            with open(os.path.join(os.path.dirname(KIT), 'checkout-cleanup', 'bin', 'checkout-cleanup'), 'rb') as f:
+                data = f.read() + f'# {self.text.get(sha, sha)}\n'.encode()
+            with open(os.path.join(os.path.dirname(KIT), 'common', 'user_kit.py'), 'rb') as f:
+                shared = f.read() + self.common.get(sha, '').encode()
+            for name, content in (('checkout-cleanup/bin/checkout-cleanup', data), ('common/user_kit.py', shared),
+                                  ('checkout-cleanup/README.md', sha.encode()),
+                                  ('checkout-cleanup/tests/a.test.py', sha.encode())):
+                info = tarfile.TarInfo(f'fork-{sha}/fork-kit/{name}')
+                info.size = len(content)
+                t.addfile(info, io.BytesIO(content))
+
+    def release(self, n):
+        self.env.latest, self.env.tip = n, SHA[n]
+        self.env.branch = {'protected': True, 'commit': {'sha': SHA[n]}}
+
+    def installed(self):
+        with open(os.path.join(self.copy, 'bin', 'checkout-cleanup')) as f:
+            return f.read().splitlines()[-1].removeprefix('# ')
+
+    def kit(self, result):
+        self.assertEqual(result['errors'], [])
+        return result['userKits'][0]
+
+    def test_a_new_release_reaches_a_listed_kit_in_one_tick_and_runs_once(self):
+        self.release(7)
+        self.assertEqual(self.kit(self.tick())['status'], 'current')      # not there yet: installed
+        self.release(8)
+        self.assertEqual((self.kit(self.tick())['status'], self.installed()), ('current', SHA[8]))
+        calls = len(self.env.calls)
+        self.assertEqual(self.kit(self.tick())['sha'], SHA[8])
+        self.assertEqual(self.installs, [SHA[7], SHA[8]])
+        self.assertNotIn('archive', [c[0] for c in self.env.calls[calls:]])
+        self.assertNotIn(f'repos/{SRC}/branches/ci-release', [c[1] for c in self.env.calls[calls:]])
+        self.assertEqual(sorted(os.listdir(os.path.dirname(self.copy))), ['checkout-cleanup'])
+        # old or empty state, and a copy that is gone: installed once more
+        os.unlink(os.path.join(self.tmp, 'state', 'cache.json'))
+        self.tick()
+        shutil.rmtree(self.copy)
+        self.tick()
+        self.tick()
+        self.assertEqual((self.installs[2:], self.installed()), ([SHA[8], SHA[8]], SHA[8]))
+
+    def test_a_release_that_changes_nothing_in_the_kit_installs_nothing(self):
+        self.release(6)
+        self.tick()
+        self.text = {SHA[n]: SHA[6] for n in (7, 8, 9)}
+        self.release(7)
+        kit = self.kit(self.tick())
+        self.assertEqual((kit['status'], kit['sha'], self.installs), ('current', SHA[7], [SHA[6]]))
+        self.common = {SHA[n]: '# changed\n' for n in (8, 9)}        # a shared file the installer uses
+        self.release(8)
+        self.tick()
+        self.assertEqual(self.installs, [SHA[6], SHA[8]])
+        with open(os.path.join(self.copy, 'bin', 'checkout-cleanup'), 'a') as f:
+            f.write('# by hand\n')                                   # not the copy that install left
+        self.release(9)
+        self.tick()
+        self.assertEqual((self.installs, self.installed()), ([SHA[6], SHA[8], SHA[9]], SHA[6]))
+
+    def test_refused_settings_keep_the_old_copy_and_are_reported_once(self):
+        self.release(7)
+        self.tick()
+        self.release(8)
+        with open(self.settings, 'w') as f:
+            f.write('{"version": 1}')
+        codes = []
+        for _ in range(2):
+            with mock.patch.object(align, 'load', return_value=self.cfg), \
+                    mock.patch.object(align, 'Env', return_value=self.env), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                codes.append(align.main(['tick']))
+            self.assertIn('was not installed: checkout-cleanup-user-install: the new copy refused', out.getvalue())
+        self.assertEqual((codes, self.installs, self.installed()), ([2, 0], [SHA[7], SHA[8]], SHA[7]))
+        self.assertEqual([f['id'] for f in self.findings()], ['align.user-kit-failed'])
+        self.release(9)
+        self.text = {SHA[9]: SHA[8]}         # the same files as the release that failed: tried again all the same
+        self.good_settings()
+        self.assertEqual((self.kit(self.tick())['status'], self.installed()), ('current', SHA[8]))
+        self.assertEqual(self.findings(), [])
+
+    def test_an_install_stopped_half_way_is_done_again(self):
+        self.release(7)
+        self.tick()
+        self.release(8)
+        self.stop = True
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.assertEqual(self.installed(), SHA[7])
+        self.stop = False
+        self.assertEqual((self.kit(self.tick())['status'], self.installed()), ('current', SHA[8]))
+
+    def test_only_the_protected_tip_runs_never_as_root_or_on_hold(self):
+        self.env.branch = {'protected': False, 'commit': {'sha': SHA[8]}}
+        self.assertIn('not the protected ci-release tip', self.tick()['errors'][0])
+        self.env.branch = {'protected': True, 'commit': {'sha': SHA[7]}}     # the API is a release behind git
+        self.assertEqual(self.kit(self.tick())['status'], 'behind')
+        self.env.branch['commit']['sha'], self.env.tip = SHA[8], SHA[7]      # the tag is there before the branch
+        self.assertEqual(self.kit(self.tick())['status'], 'behind')
+        self.env.tip = SHA[8]
+        with mock.patch.object(align.os, 'geteuid', return_value=0):
+            self.assertIn('root installs no kit of a user', self.tick()['errors'][0])
+        self.cfg['holds'] = [{'what': 'kit:checkout-cleanup', 'until': day(3), 'why': 'x'}]
+        self.assertEqual(self.kit(self.tick())['status'], 'held')
+        self.cfg['holds'] = []
+        self.assertEqual(self.kit(align.run(self.cfg, self.env, now=NOW))['status'], 'behind')   # check only reads
+        self.assertEqual(self.installs, [])
+        self.list_kit('no-such-kit')
+        self.assertIn('ci/v8 has no fork-kit/no-such-kit/', self.kit(self.tick())['error'])
+
+
 class Mirror(unittest.TestCase):
     """The real Env.archive and Env.keep: git fetches a release into a mirror from a local stand-in for GitHub."""
 
@@ -766,6 +937,8 @@ class Config(unittest.TestCase):
                           ({'source': SRC, 'holds': [{'what': APP, 'why': 'x'}]}, '"until" is missing'),
                           ({'source': SRC, 'kits': [{'dir': 'heavy', 'args': ['--sha']}]}, 'set by fork-align'),
                           ({'source': SRC, 'repos': [{'repo': APP}, {'repo': APP}]}, 'given twice'),
+                          ({'source': SRC, 'userKits': [{'dir': 'gh-cache'}] * 2}, 'given twice'),
+                          ({'source': SRC, 'userKits': [{'dir': 'gh-cache', 'args': ['--uninstall']}]}, 'not uninstall'),
                           ({'source': 'nope'}, 'OWNER/NAME')):
             with self.subTest(text=text):
                 with self.assertRaises(align.MachineFileError) as e:

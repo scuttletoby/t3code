@@ -4,6 +4,7 @@
  */
 import { assert, describe, it } from "@effect/vitest";
 import {
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
@@ -11,8 +12,15 @@ import {
   type UsagePacingInstanceSettings,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 
-import { accountStateOf, describeSkipped, orderCandidateIds } from "./accountOrder.ts";
+import {
+  accountStateOf,
+  describeSkipped,
+  effectiveOrder,
+  moveByOrder,
+  orderCandidateIds,
+} from "./accountOrder.ts";
 import { DEFAULT_PACING, paceInstance } from "./UsagePacer.ts";
 
 const CLAUDE = ProviderDriverKind.make("claudeAgent");
@@ -153,5 +161,123 @@ describe("orderCandidateIds", () => {
       SECOND,
     ];
     assert.deepStrictEqual(orderCandidateIds({ order, current, providers }), [THIRD, SECOND]);
+  });
+});
+
+describe("automatic account failover (effectiveOrder)", () => {
+  const PROJECT = ProjectId.make("project-1");
+
+  it("does nothing with a single account or two instances of the same login", () => {
+    const one = [
+      provider(MAIN, [weekly(100)]),
+      provider(ProviderInstanceId.make("codex"), [weekly(10)], { driver: CODEX }),
+    ];
+    assert.isUndefined(
+      effectiveOrder(
+        { accountFailover: true, accountOrder: [], projectSettingsOverrides: {} },
+        PROJECT,
+        one,
+      ),
+    );
+    const sameLogin = [
+      provider(MAIN, [weekly(100)], { email: "same@example.com" }),
+      provider(SECOND, [weekly(100)], { email: "same@example.com" }),
+    ];
+    assert.isUndefined(
+      effectiveOrder(
+        { accountFailover: true, accountOrder: [], projectSettingsOverrides: {} },
+        PROJECT,
+        sameLogin,
+      ),
+    );
+  });
+
+  it.effect(
+    "moves automatically once a second account of the same provider exists, skipping noLimits accounts",
+    () =>
+      Effect.gen(function* () {
+        const apiKey = ProviderInstanceId.make("claude_api");
+        const providers = [
+          provider(MAIN, [weekly(100)]),
+          provider(apiKey, [weekly(100)]),
+          provider(SECOND, [weekly(10)]),
+        ];
+        const resolved = effectiveOrder(
+          { accountFailover: true, accountOrder: [], projectSettingsOverrides: {} },
+          PROJECT,
+          providers,
+        );
+        assert.deepStrictEqual(resolved, { order: [MAIN, apiKey, SECOND], automatic: true });
+
+        const paces = new Map([
+          [
+            MAIN,
+            paceInstance({
+              instanceId: MAIN,
+              provider: providers[0]!,
+              history: [],
+              pacing: DEFAULT_PACING,
+              nowMs: NOW_MS,
+              staleAfterMs: 30 * MINUTE,
+            }),
+          ],
+          [
+            apiKey,
+            paceInstance({
+              instanceId: apiKey,
+              provider: providers[1]!,
+              history: [],
+              pacing: { ...DEFAULT_PACING, noLimits: true },
+              nowMs: NOW_MS,
+              staleAfterMs: 30 * MINUTE,
+            }),
+          ],
+          [
+            SECOND,
+            paceInstance({
+              instanceId: SECOND,
+              provider: providers[2]!,
+              history: [],
+              pacing: DEFAULT_PACING,
+              nowMs: NOW_MS,
+              staleAfterMs: 30 * MINUTE,
+            }),
+          ],
+        ]);
+        const moved = yield* moveByOrder({
+          order: resolved!.order,
+          automatic: resolved!.automatic,
+          from: MAIN,
+          providers,
+          paceOf: (id) => Effect.succeed(paces.get(id)),
+          targetOn: (id) => Effect.succeed({ target: id }),
+          work: "this task",
+        });
+        // Skips pay-per-use noLimits account and moves automatically to SECOND.
+        assert.strictEqual(moved?.target, SECOND);
+        assert.include(moved?.note, "claude_api");
+      }),
+  );
+
+  it("stays off when accountFailover is false or a project explicitly sets an empty order", () => {
+    const providers = [provider(MAIN, [weekly(100)]), provider(SECOND, [weekly(10)])];
+    assert.isUndefined(
+      effectiveOrder(
+        { accountFailover: false, accountOrder: [], projectSettingsOverrides: {} },
+        PROJECT,
+        providers,
+      ),
+    );
+    assert.isUndefined(
+      effectiveOrder(
+        {
+          accountFailover: true,
+          accountOrder: [],
+          projectSettingsOverrides: { [PROJECT]: { accountOrder: [] } },
+        },
+        PROJECT,
+        providers,
+      ),
+    );
   });
 });

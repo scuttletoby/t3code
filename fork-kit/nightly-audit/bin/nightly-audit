@@ -168,7 +168,6 @@ def check_project(raw, where):
     out.setdefault('groupLines', 1500)
     out.setdefault('areaDepth', 1)
     out.setdefault('maxAttempts', 2)
-    out.setdefault('secondSeatJobKind', 'audit-second')
     out.setdefault('lens', {})
     out.setdefault('writer', {})
     return out
@@ -418,6 +417,9 @@ def parse_report(body, item_id, target):
                 out[key] = [v.strip() for v in value.split('; ') if v.strip()]
     if 'blocker' not in raw or 'major' not in raw:
         return None
+    reviewer = re.search(r'\breviewer:\s*([^\s,·]+)', head, re.I)
+    if reviewer:
+        out['model'] = reviewer[1]
     out['raw'] = raw
     return out
 
@@ -448,6 +450,7 @@ class Audit:
     def __init__(self, host, gh=None, now=None, out=sys.stdout, dry=False):
         self.host, self.now, self.out, self.dry = host, now or now_utc(), out, dry
         self.gh = gh or GitHub(host['gh'])
+        self.filler = [expand(x) if x.startswith('~') else x for x in host['slotFiller']]
         self.state_dir = expand(host['stateDir'])
         self.authors = None
         self.refused = False            # an item was refused in this run: the run ends as failed
@@ -540,8 +543,6 @@ class Audit:
                 return
         night = window_night(window_cfg['window'], self.now)
         if night and night != st['lastNight'] and (cur is None or cur['night'] != night):
-            if cur is not None:
-                self.supersede(p, st, cur, night)
             cur = self.start(p, st, night)
         if cur is not None and cur['state'] == 'open':
             if not st.get('commentsSince'):     # a writer can post even if this first tick stops before late()
@@ -550,9 +551,52 @@ class Audit:
             self.advance(p, st, cur)
         self.late(p, st)
 
+    def model_settings(self, p, cfg):
+        """Resolve host overrides once, before replacing the old night or dispatching anything."""
+        keys = ('firstSeatJobKind', 'secondSeatJobKind', 'writerJobKind')
+        cfg.update({k: p[k] for k in keys if k in p})
+        if not any(k in cfg for k in keys):
+            return {}
+        result = subprocess.run(self.filler + ['tier-families', '-'], input=json.dumps(p.get('item', {})),
+                                capture_output=True, text=True, timeout=60)
+        if result.returncode:
+            raise Problem(f'slot-filler tier-families failed: {result.stderr.strip()[:300]}')
+        try:
+            tiers = json.loads(result.stdout)
+        except ValueError:
+            raise Problem('slot-filler tier-families returned invalid JSON') from None
+        if 'firstSeatJobKind' in cfg:
+            cfg.setdefault('secondSeatJobKind', 'audit-second')
+        for key in keys:
+            if key in cfg and (not isinstance(cfg[key], str) or cfg[key] not in tiers):
+                raise Problem(f'{key}: unknown jobKind "{cfg[key]}" (check slot-filler modelTiers)')
+        if 'secondSeatJobKind' not in cfg:
+            return {}
+        first = tiers[cfg['firstSeatJobKind']] if 'firstSeatJobKind' in cfg else ['claude']
+        second = tiers[cfg['secondSeatJobKind']]
+        if not first or not second:
+            return {}  # add reports the seat with no configured account
+        if None in first + second:
+            raise Problem('critical reviewers need known model families in slot-filler modelTiers')
+        # Reserve a different family even when the two tiers overlap and either seat starts first.
+        for family in first:
+            if any(other != family for other in second):
+                return {'reviewFamily': family, 'excludeFirst': [f for f in first if f != family and f in second]}
+        return {'singleFamily': first[0]}
+
+    @staticmethod
+    def select_tier(item, kind):
+        # Shared host fields may pin a provider. The tier owns all launch settings for this seat.
+        for key in ('provider', 'account', 'model', 'effort', 'tier'):
+            item.pop(key, None)
+        item['jobKind'] = kind
+
     def start(self, p, st, night):
         head = self.head(p, p.get('branch', 'main'))
         cfg = self.project_config(p, head)
+        pair = self.model_settings(p, cfg) if cfg is not None else {}
+        if st['current'] is not None:
+            self.supersede(p, st, st['current'], night)
         st['lastNight'] = night
         if cfg is None:
             self.save(p, st)
@@ -594,8 +638,12 @@ class Audit:
                               'lines': c['lines'], 'critical': any(critical(f, cfg) for f in c['files']),
                               'area': area_of(c['files'], cfg['areas'], cfg['areaDepth'])})
         groups, cur['deferred'] = make_groups(units, cfg)
+        for group in groups:
+            if group['critical']:
+                group.update(pair)
         cur['units'] = dict(kept['units'], **{u['key']: u for u in units})
         cur['groups'] = kept['groups'] + groups
+        cur['work'] = [job for g in kept['groups'] for job in g.get('jobs', [])]
         cur['suitesNeeded'], cur['lensesNeeded'] = need_suites, need_lenses
         if not need_suites and not cur['groups']:
             cur['state'] = 'done'
@@ -714,7 +762,15 @@ class Audit:
             except Refused as e:                    # the red's writer: the lenses go on, the next tick tries again
                 self.not_queued(p, e)
         self.queue_lenses(p, st, cur)
-        if not self.collect(p, st, cur):
+        collected = self.collect(p, st, cur)
+        cur['unread'] = [i for g in cur['groups'] for i in g['items'] if i not in g.get('reports', {})]
+        body = self.issue_body(p, cur)
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        if not self.dry and digest != cur.get('issueDigest'):
+            self.gh.api(f'repos/{p["repo"]}/issues/{cur["issue"]}', 'PATCH', {'body': body})
+            cur['issueDigest'] = digest
+            self.save(p, st)
+        if not collected:
             return
         # a refused group is tried again until the window ends; then the night ends without it (finish)
         over = window_night(cur['config']['window'], self.now) != cur['night']
@@ -740,17 +796,36 @@ class Audit:
             return 0
         self.ensure_label(p, LABEL, 'Nightly audit of what the fast lane merged')
         rng = f'{((cur.get("gap") or [cur["base"]])[0] or "-")[:7]}..{cur["target"][:7]}'
+        title = f'Nightly audit {cur["night"]}: {rng}'
+        got = self.gh.api(f'repos/{p["repo"]}/issues', 'POST', {'title': title, 'body': self.issue_body(p, cur),
+                                                                 'labels': self.labels(cur, LABEL)})
+        self.log(p['name'], f'night {cur["night"]}: report issue #{got["number"]}')
+        return got['number']
+
+    def issue_body(self, p, cur):
+        token = self.token(p, cur)
+        rng = f'{((cur.get("gap") or [cur["base"]])[0] or "-")[:7]}..{cur["target"][:7]}'
         lines = [token, f'Nightly audit of `{p["repo"]}` {cur["config"]["branch"]}, night {cur["night"]}: {rng}.',
                  '', f'Target: {cur["target"]}' + (' (full baseline from auditFrom: no usable last audited commit)'
                                                    if cur['baseline'] else '')]
         if cur.get('gap'):
             lines += ['', f'Also {cur["gap"][0][:12]}..{cur["gap"][1][:12]}: merged after auditFrom, never covered by '
                           'a night (units earlier nights reported are left out).']
-        lines += ['', 'Changes reviewed (one lens group each; critical ones get two independent reviewers):']
+        lines += ['', 'Changes in scope (one lens group each, two reviewers for critical groups):']
         for g in cur['groups']:
             names = ', '.join(f'#{cur["units"][k]["pr"]}' if cur['units'][k]['pr'] else cur['units'][k]['sha'][:7]
                               for k in g['units'])
+            launches = g.get('launches', {})
+            models = [f'{i[-1]} {data(launches.get(i, {}).get("model") or r.get("model"))}'
+                      for i, r in sorted(g.get('reports', {}).items())
+                      if launches.get(i, {}).get('model') or r.get('model')]
+            families = [launches.get(i, {}).get('family') for i in g.get('reports', {})]
+            same = g.get('singleFamily')
+            if len(families) == 2 and all(families):
+                same = families[0] if families[0] == families[1] else None
             lines.append(f'- `{g["key"]}` {"critical" if g["critical"] else "normal"}: {names}'
+                         + (' — ' + ', '.join(models) if models else '')
+                         + (f' — both reviewers from one family ({same})' if same else '')
                          + (f' (its lenses report on #{g["issue"]})' if g.get('kept') else ''))
         if cur.get('deferred'):
             lines.append('- deferred to the next night (over `maxGroups`): ' + ', '.join(
@@ -761,11 +836,9 @@ class Audit:
             lines.append('Full suites: ' + ', '.join(s['workflow'] for s in cur['config']['suites']))
         lines += ['', 'Lens reports are posted below as comments; the tool turns findings into fix writers or '
                       'decision issues and closes this issue when the night is clean.']
-        title = f'Nightly audit {cur["night"]}: {rng}'
-        got = self.gh.api(f'repos/{p["repo"]}/issues', 'POST', {'title': title, 'body': '\n'.join(lines),
-                                                                 'labels': self.labels(cur, LABEL)})
-        self.log(p['name'], f'night {cur["night"]}: report issue #{got["number"]}')
-        return got['number']
+        if cur.get('unread'):
+            lines += ['', 'Unread: ' + ', '.join(f'`{i}`' for i in cur['unread'])]
+        return '\n'.join(lines)
 
     def ensure_label(self, p, name, description):
         if self.gh.api(f'repos/{p["repo"]}/labels/{name.replace(":", "%3A")}', ok404=True) is None:
@@ -902,11 +975,19 @@ class Audit:
                 lens = cur['config']['lens']
                 item = {'id': iid, 'title': f'Nightly audit lens {p["name"]} {g["key"]}'[:120], 'kind': 'lens',
                         'brief': path, 'priority': lens.get('priority', 3), 'role': 'review'}
+                cfg = cur['config']
                 if seat == 0:
                     item.update(model=LENS_MODEL, effort=LENS_EFFORT)
                 else:
-                    item['jobKind'] = cur['config']['secondSeatJobKind']
+                    item['jobKind'] = 'audit-second'
                 item.update(p.get('item', {}))
+                kind = cfg.get('secondSeatJobKind' if seat else 'firstSeatJobKind')
+                if kind:
+                    self.select_tier(item, kind)
+                if seat and g.get('reviewFamily'):
+                    item['otherReviewerFamily'] = g['reviewFamily']
+                if not seat and g.get('excludeFirst'):
+                    item['excludeFamilies'] = g['excludeFirst']
                 try:
                     self.add_item(p, item)
                 except Refused as e:
@@ -965,12 +1046,12 @@ class Audit:
         if self.dry:
             self.log(p['name'], f'would queue {item["id"]}')
             return
+        item.setdefault('ownerChoices', {'type': 'none', 'reason': 'Review or repair existing work.'})
         fd, path = tempfile.mkstemp(prefix='item-', suffix='.json')
         with os.fdopen(fd, 'w') as f:
             json.dump(item, f)
         try:
-            done = subprocess.run([expand(x) if x.startswith('~') else x for x in self.host['slotFiller']]
-                                  + ['--json', 'add', path], capture_output=True, text=True, timeout=600)
+            done = subprocess.run(self.filler + ['--json', 'add', path], capture_output=True, text=True, timeout=600)
         finally:
             os.unlink(path)
         try:
@@ -1041,9 +1122,7 @@ class Audit:
                 *(['cause: <the root-cause answers, by PR>'] if cause else []), 'blocker: none', 'major: none',
                 'minor: none',
                 'decision: none', '```', '',
-                'The reviewer field is the launch setting: copy it as given' + (', with your model id in place of '
-                '`<your model id>`' if seat else '') + '. Your effort was set at launch and you cannot see it, so '
-                'never name an effort of your own (a guess reads as a launch that broke the model policy).',
+                'Use the model id supplied at launch for the reviewer field. Never guess your effort.',
                 'Each finding replaces `none`: `<file:line> <what is wrong> -> <the fix>`, findings on one line split '
                 'by "; ". `decision:` is only for what needs the owner\'s choice (direction, cost, accepting a risk); '
                 'everything else goes on blocker/major/minor and is fixed automatically.',
@@ -1052,9 +1131,10 @@ class Audit:
 
     @staticmethod
     def reviewer(cfg, seat):
-        if seat == 0:
-            return f'{LENS_MODEL} {LENS_EFFORT} (launch setting)'
-        return f'<your model id>, effort set by the {cfg["secondSeatJobKind"]} job kind (launch setting)'
+        kind = cfg.get('secondSeatJobKind', 'audit-second') if seat else cfg.get('firstSeatJobKind')
+        if kind:
+            return f'<your model id>, effort set by the {kind} job kind (launch setting)'
+        return f'{LENS_MODEL} {LENS_EFFORT} (launch setting)'
 
     def collect(self, p, st, cur):
         """Reads every report on the issues of the night's queued groups, each tick, also once a group is done: a
@@ -1065,6 +1145,18 @@ class Audit:
         if not groups or not cur['issue']:      # issue 0: a plan, which makes no issue
             return True
         authors, comments, ok = self.report_authors(p), {}, True
+        ids = [i for g in groups for i in g['items'] if i not in g.get('reports', {}) or i not in g.get('launches', {})]
+        if ids:
+            result = subprocess.run(self.filler + ['audit-reviewers'], input=json.dumps(ids),
+                                    capture_output=True, text=True, timeout=60)
+            if result.returncode:
+                raise Problem(f'slot-filler audit-reviewers failed: {result.stderr.strip()[:300]}')
+            try:
+                launches = json.loads(result.stdout)
+            except ValueError:
+                raise Problem('slot-filler audit-reviewers returned invalid JSON') from None
+            for g in groups:
+                g.setdefault('launches', {}).update({i: launches[i] for i in g['items'] if i in launches})
         for g in groups:
             issue = g.get('issue') or cur['issue']
             if issue not in comments:
@@ -1108,6 +1200,11 @@ class Audit:
         for iid in g['items']:
             r = parse_report(body, iid, g.get('target') or rec['target'])
             if r:
+                launch = g.get('launches', {}).get(iid, {})
+                # The failed child can still post, even after the night was archived.
+                if launch.get('waiting') or (launch.get('retry') and (
+                        r.get('model') != launch.get('model') or iid in g['reports'])):
+                    return False
                 r.update(url=url, item=iid)
                 edited = url in g['read']
                 g['reports'].setdefault(iid, r)     # its first report: the seat counts as reported
@@ -1130,10 +1227,12 @@ class Audit:
         return False
 
     def settle(self, p, st, rec, g):
-        """Work from the group's reports. The open night waits until every seat reported, then marks the group done
-        (its units reported); after that, and for an ended night's group, only findings not given yet make work."""
+        """An open group gives blockers immediately. All other work waits for its last seat."""
         is_open = rec is st.get('current') and rec.get('state') == 'open'
+        if g.get('pendingBlockers'):
+            self.work_from(p, st, rec, g, blockers_only=True)
         if is_open and not g.get('done') and not all(i in g['reports'] for i in g['items']):
+            self.work_from(p, st, rec, g, blockers_only=True)
             return
         self.work_from(p, st, rec, g)
         if is_open and not g.get('done') and not g.get('refused'):
@@ -1305,15 +1404,15 @@ class Audit:
             return
         self.log(p['name'], f'night {rec["night"]}: leftovers issue #{issue["number"]}')
 
-    def work_from(self, p, st, rec, g):
+    def work_from(self, p, st, rec, g, blockers_only=False):
         """The findings of every report read for the group become work once; one named again (by the same report or
         another reviewer's) is not new. New blockers or majors: one fix writer for the group (the new minors with
         them) at the fix priority, also when another job already took the earlier findings. New minors alone: the
         night's minors writer while the night is open, else a writer of their own at the writer priority. New
         decision lines: one decision issue per report. Writes nothing when nothing is new (a run again)."""
         given, new = set(g['given']), {k: [] for k in REPORT_KEYS}
-        for r in g['all']:
-            for k in REPORT_KEYS:
+        for r in g.get('pendingBlockers', g['all']):
+            for k in (('blocker',) if blockers_only else REPORT_KEYS):
                 for f in r.get(k) or []:
                     if fold(f) not in given:
                         given.add(fold(f))
@@ -1323,6 +1422,10 @@ class Audit:
         is_open = rec is st.get('current') and rec.get('state') == 'open'
         bad = new['blocker'] or new['major']
         if bad or (new['minor'] and not is_open):
+            if blockers_only and 'pendingBlockers' not in g:
+                # A stop after add may let another report arrive before the queue receipt is saved.
+                g['pendingBlockers'] = [dict(item=r['item'], url=r.get('url'), blocker=[f]) for r, f in new['blocker']]
+                self.save(p, st)
             base = g['items'][0][:-2]               # a kept group keeps the ids of the night that queued it
             wid = f'{base}-fix' + (f'-{len(g["jobs"]) + 1}' if g['jobs'] else '')
             w = rec['config']['writer']
@@ -1341,6 +1444,7 @@ class Audit:
             self.decision_issue(p, rec, g, token, r, [f for y, f in new['decision'] if y is r])
             if token not in rec['decisions']:
                 rec['decisions'].append(token)
+        g.pop('pendingBlockers', None)
         g['given'] = sorted(given)
         self.save(p, st)
 
@@ -1353,11 +1457,13 @@ class Audit:
         w = cur['config']['writer']
         item = {'id': wid, 'title': title[:120], 'kind': 'writer', 'brief': path,
                 'priority': w.get('priority', 5) if priority is None else priority,
-                'model': 'claude-opus-5-5', 'effort': 'high'}
+                'model': LENS_MODEL, 'effort': LENS_EFFORT}
         if w.get('capacityMb'):
             item['capacityMb'] = w['capacityMb']
         item.update(p.get('item', {}))
         item.update(p.get('writerItem', {}))
+        if cur['config'].get('writerJobKind'):
+            self.select_tier(item, cur['config']['writerJobKind'])
         self.add_item(p, item)
         cur['work'].append(wid)
         self.save(p, st)

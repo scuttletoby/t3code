@@ -1,5 +1,5 @@
 {
-  "why": "#2744: `runResultText` and `runsAfter` called `readTimeline`, which scanned forward from position 0 with `maxCharsPerItem: 20_000` and timed out on large failed threads. The fork's lines delegate both lookups to `apps/server/src/cli/forkThreadTimeline.ts`, which paginates newest-first with `beforePosition` and a small per-item cap, stops once items belong to strictly older runs, and falls back to upstream's `readTimeline` only on peers that do not support newest-first reads. Tested in `apps/server/src/cli/forkThreadTimeline.test.ts`. Drop this seam when upstream switches `runResultText` and `runsAfter` to newest-first pagination. #2788: Route only thread commands through forkThreadSession.ts for expiring credentials, read-only list/show and renewal during long waits. Remove when upstream covers killed commands and long waits. Tested in apps/server/src/cli/forkThreadTimeline.test.ts.",
+  "why": "#2744: `runResultText` and `runsAfter` called `readTimeline`, which scanned forward from position 0 with `maxCharsPerItem: 20_000` and timed out on large failed threads. The fork's lines delegate both lookups to `apps/server/src/cli/forkThreadTimeline.ts`, which paginates newest-first with `beforePosition` and a small per-item cap, stops once items belong to strictly older runs, and falls back to upstream's `readTimeline` only on peers that do not support newest-first reads. Tested in `apps/server/src/cli/forkThreadTimeline.test.ts`. Drop this seam when upstream switches `runResultText` and `runsAfter` to newest-first pagination. #2788: Route only thread commands through forkThreadSession.ts for expiring credentials, read-only list/show and renewal during long waits. Remove when upstream covers killed commands and long waits. Tested in apps/server/src/cli/forkThreadTimeline.test.ts. t3 thread send reads and prints that the server holds the message (cli/forkThreadSend.ts, #2778).",
   "added": [
     "import * as ForkTimeline from \"./forkThreadTimeline.ts\"; // Fork (newest-first timeline)",
     "const fast = yield* ForkTimeline.runResultText(tools, threadId, runId, type, readFullText);",
@@ -19,6 +19,10 @@
     "\"read-only\",",
     "\"full-access\",",
     "\"full-access\",",
-    "\"full-access\","
+    "\"full-access\",",
+    "import * as ForkThreadSend from \"./forkThreadSend.ts\";",
+    "const ThreadSendAnswer = ForkThreadSend.orHeld(OrchestratorMcpThreadSendResult); // Fork: held sends",
+    "const OrchestratorMcpThreadSendResult = ThreadSendAnswer; // Fork: or held by the server",
+    "if (sent.delivery === \"held\") return yield* ForkThreadSend.tellHeld(sent, flags); // Fork: no run yet"
   ]
 }

@@ -1,6 +1,6 @@
 """gh-apps wrapper (runs as the agent): stdin through the wrapper works, files are read as the agent, a fake git
 first in PATH is never run, zero apps fail with no fallback. python3 -I -B fork-kit/gh-apps/tests/wrapper.test.py"""
-import contextlib, io, os, stat, subprocess, sys, tempfile, unittest
+import contextlib, io, json, os, stat, subprocess, sys, tempfile, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kit_fixture as kf  # noqa: E402
@@ -36,6 +36,20 @@ class Wrapper(unittest.TestCase):
         cmd = wrapper.priv_command('demo', 'octo/demo', ['pr', 'list'])
         self.assertEqual(cmd, ['/usr/bin/sudo', '-n', '-u', 'ghrun', '--', '/usr/local/libexec/gh-apps/gh-as',
                                '--app', 'demo', '--repo', 'octo/demo', '--', 'gh', 'pr', 'list'])
+
+    def test_issue_alert_with_no_checkout_or_personal_login(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {}, clear=True):
+            code, err = self.call('--repo', 'octo/demo', 'gh', 'issue', 'comment', '42', '--body-file', '-')
+        self.assertEqual(code, 0, err)
+        (cmd, data), = self.launched
+        self.assertIsNone(data)     # the wrapper keeps the caller's stdin
+        proc = kf.drive(self.host, 'run', cmd[cmd.index(c.PRIV_AS) + 1:], stdin=b'alert text\n')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        sent = json.loads(proc.stdout)
+        self.assertEqual(sent['args'], ['issue', 'comment', '42', '--body-file', '-'])
+        self.assertEqual(sent['stdin'], 'alert text\n')
+        self.assertEqual(sent['env']['GH_REPO'], 'octo/demo')
 
     def test_file_flag_goes_on_stdin(self):
         body = os.path.join(self.work, 'body.md')

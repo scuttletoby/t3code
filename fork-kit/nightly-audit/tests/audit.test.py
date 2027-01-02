@@ -4,6 +4,7 @@ one behaviour the state question asks about: run again, stop half-way, old or em
   python3 -I -B fork-kit/nightly-audit/tests/audit.test.py
 """
 import base64, contextlib, io, json, os, shutil, subprocess, sys, tempfile, unittest
+from unittest.mock import patch
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 
@@ -25,6 +26,15 @@ installer = load('nightly_audit_install', 'nightly-audit-user-install')
 REPO = 'o/demo'
 FILLER = r'''
 import json, os, sys
+if sys.argv[1:] == ['audit-reviewers']:
+    path = os.path.join(os.environ['NA_TEST_QUEUE'], '..', 'launches')
+    launches = json.load(open(path)) if os.path.isfile(path) else {}
+    print(json.dumps({i: launches[i] for i in json.load(sys.stdin) if i in launches}))
+    sys.exit(0)
+if sys.argv[1:] == ['tier-families', '-']:
+    print(json.dumps({'audit-first': ['openai'], 'audit-second': ['google'], 'both': ['openai', 'google'],
+                      'audit-write': ['openai'], 'mixed': ['claude', 'google']}))
+    sys.exit(0)
 if sys.argv[1:3] != ['--json', 'add']:     # the real slot filler takes its options before the command
     sys.exit(2)
 item = json.load(open(sys.argv[-1]))
@@ -287,6 +297,183 @@ class Night(unittest.TestCase):
         self.assertEqual(self.state()['markers']['lastPassed'], new)
         self.assertEqual([i['state'] for i in self.gh.issues if 'nightly-audit: demo' in i['body']], ['closed'] * 2)
 
+    def host_kinds(self, **kinds):
+        host = na.load_host(self.host)
+        host['projects'][0] = {k: v for k, v in host['projects'][0].items() if not k.endswith('JobKind')}
+        host['projects'][0].update(kinds)
+        na.write_json(self.host, host)
+
+    def test_host_tiers_win_and_stay_for_the_open_night_after_removal(self):
+        self.gh.config.update(firstSeatJobKind='both', secondSeatJobKind='both', writerJobKind='both')
+        self.host_kinds(firstSeatJobKind='audit-first', secondSeatJobKind='audit-second', writerJobKind='audit-write')
+        self.commit('db/x', 'Schema (#1)')
+        self.tick()
+        a, b = self.queued()
+        self.host_kinds()
+        self.report(a, major='db/x:1 wrong -> right')
+        self.report(b)
+        self.tick()
+        jobs = [self.job(i)[0] for i in self.queued()]
+        self.assertEqual([it.get('jobKind') for it in jobs], ['audit-first', 'audit-second', 'audit-write'])
+        self.assertFalse(any('model' in it or 'effort' in it for it in jobs))
+        self.assertIn('reviewer: <your model id>', self.job(a)[1])
+
+    def test_an_open_legacy_night_keeps_its_queued_models_and_writer(self):
+        self.commit('app/x', 'App (#1)')
+        self.tick()
+        a, = self.queued()
+        queued = self.job(a)
+        self.host_kinds(firstSeatJobKind='audit-first', writerJobKind='audit-write')
+        self.report(a, major='app/x:1 wrong -> right')
+        self.tick()
+        self.assertEqual(self.job(a), queued)
+        self.assertEqual(self.job(self.queued()[1])[0]['model'], 'claude-opus-5-5')
+
+    def test_second_only_tier_excludes_the_default_first_reviewer(self):
+        self.host_kinds(secondSeatJobKind='mixed')
+        self.commit('db/x', 'Schema (#1)')
+        self.tick()
+        a, b = (self.job(i)[0] for i in self.queued())
+        self.assertEqual(a['model'], 'claude-opus-5-5')
+        self.assertEqual(b.get('otherReviewerFamily'), 'claude')
+
+    def test_critical_pair_reserves_the_only_second_family(self):
+        self.gh.config.update(firstSeatJobKind='both', secondSeatJobKind='audit-first')
+        self.commit('db/x', 'Schema (#1)')
+        self.tick()
+        a, b = (self.job(i)[0] for i in self.queued())
+        self.assertEqual(a.get('excludeFamilies'), ['openai'])
+        self.assertEqual(b.get('otherReviewerFamily'), 'google')
+
+    def test_critical_single_family_is_disclosed(self):
+        self.host_kinds(firstSeatJobKind='audit-first', secondSeatJobKind='audit-first')
+        self.commit('db/x', 'Schema (#1)')
+        self.tick()
+        self.assertEqual(len(self.queued()), 2)
+        self.assertIn('one family (openai)', self.gh.issues[0]['body'])
+
+    def critical_pair(self):
+        self.host_kinds(firstSeatJobKind='audit-first', secondSeatJobKind='both', writerJobKind='audit-write')
+        self.commit('db/x', 'Schema (#1)')
+        self.tick()
+        a, b = self.queued()
+        return a, b, a[:-1] + 'fix'
+
+    def test_half_reported_open_night_gives_only_the_blocker_before_settlement(self):
+        a, b, fix = self.critical_pair()
+        c = self.report(a, blocker='db/x:1 drops rows', major='db/x:2 slow', minor='db/x:3 typo', decision='rename?')
+        st = self.state()
+        group = st['current']['groups'][0]
+        group['reports'][a] = dict(na.parse_report(c['body'], a, self.gh.head), url=c['html_url'])
+        for key in ('read', 'all', 'jobs', 'given'):
+            group.pop(key, None)
+        na.write_json(self.state_file, st)
+        self.tick()
+        self.assertIn(fix, self.queued())
+        job, brief = self.job(fix)
+        self.assertEqual((job['jobKind'], job['priority']), ('audit-write', 8))
+        self.assertIn('drops rows', brief)
+        self.assertNotIn('slow', brief)
+        self.assertNotIn('typo', brief)
+        cur = self.state()['current']
+        self.assertFalse(cur['groups'][0].get('done'))
+        self.assertEqual((cur['minors'], cur['decisions'], cur['unread']), ([], [], [b]))
+        self.report(b, blocker='db/x:1  DROPS rows')
+        self.tick()
+        later = self.job(fix + '-2')[1]
+        self.assertIn('slow', later)
+        self.assertIn('typo', later)
+        self.assertIn(f'went to {fix} ', later)
+        self.assertNotIn('drops rows', later.lower())
+        self.assertEqual(self.state()['current']['decisions'], [a])
+
+    def test_reworded_blocker_goes_to_a_writer_who_knows_the_first_job(self):
+        a, b, fix = self.critical_pair()
+        self.report(b, blocker='db/x:1 drops rows')
+        self.tick()
+        self.report(a, blocker='db/x:1 deletes data')
+        self.tick()
+        self.assertEqual(self.state()['current']['work'], [fix, fix + '-2'])
+        self.assertIn(f'went to {fix} ', self.job(fix + '-2')[1])
+
+    def test_stopped_after_blocker_add_preserves_the_brief_when_the_other_seat_arrives(self):
+        a, b, fix = self.critical_pair()
+        self.report(a, blocker='db/x:1 drops rows', major='db/x:2 slow')
+        add = na.Audit.add_item
+
+        def stop(audit, project, item):
+            add(audit, project, item)
+            raise RuntimeError("stopped after add")
+
+        with patch.object(na.Audit, 'add_item', stop), self.assertRaisesRegex(RuntimeError, "stopped after add"):
+            self.tick()
+        queued = self.job(fix)
+        self.report(b)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.job(fix), queued)
+        self.assertEqual(self.state()['current']['work'], [fix, fix + '-2'])
+        self.assertIn('slow', self.job(fix + '-2')[1])
+
+    def test_a_failed_report_cannot_fill_a_seat_while_its_replacement_waits(self):
+        a, b, _ = self.critical_pair()
+        self.report(a)
+        self.report(b, blocker='db/x:9 late')
+        na.write_json(os.path.join(self.queue, '..', 'launches'), {b: dict(waiting=True)})
+        self.tick()
+        self.assertEqual(self.state()['current']['unread'], [b])
+        self.assertEqual(self.state()['current']['work'], [])
+
+    def test_replacement_reports_once_under_the_kept_seat_even_if_the_failed_lens_reports_late(self):
+        a, b, fix = self.critical_pair()
+        self.report(a, blocker='db/x:1 drops rows')
+        self.tick()
+        model = dict(model='gpt-6.3-astra', family='openai')
+        na.write_json(os.path.join(self.queue, '..', 'launches'), {a: model, b: dict(model, retry=True)})
+        self.tick('2026-12-20T01:05:00Z')
+        self.assertIn(f'Unread: `{b}`', self.gh.issues[-1]['body'])
+        self.assertIsNone(self.state()['markers']['lastAudited'])
+        c = self.report(b, issue=1, url='u/replacement')
+        c['body'] = c['body'].replace('opus high', 'gpt-6.3-astra')
+        self.gh.finish_runs('success')
+        self.tick('2026-12-20T01:15:00Z')
+        self.assertEqual(self.state()['markers']['lastAudited'], self.gh.head)
+        body = self.gh.issues[-1]['body']
+        self.assertIn('one family (openai)', body)
+        self.assertEqual(body.count('gpt-6.3-astra'), 2)
+        late = self.report(b, blocker='db/x:9 late', issue=1, read_at=self.gh.head, url='u/failed',
+                           when='2026-12-20T01:20:00Z')
+        late['body'] = late['body'].replace('opus high', 'gemini-4-neon')
+        self.tick('2026-12-20T01:25:00Z')
+        self.assertEqual([i for i in self.queued() if 'fix' in i], [fix])
+
+    def test_unreported_seats_stay_visible_after_the_window(self):
+        self.host_kinds(firstSeatJobKind='audit-first')
+        self.commit('db/x', 'Schema (#1)')
+        self.tick()
+        a, b = self.queued()
+        self.gh.finish_runs('success')
+        self.tick('2026-12-19T06:00:00Z')
+        self.assertIn(f'Unread: `{a}`, `{b}`', self.gh.issues[0]['body'])
+        self.assertIsNone(self.state()['markers']['lastAudited'])
+        self.report(a)
+        self.tick('2026-12-19T06:10:00Z')
+        self.assertIn(f'Unread: `{b}`', self.gh.issues[0]['body'])
+        self.report(b)
+        self.tick('2026-12-19T06:20:00Z')
+        self.assertNotIn('Unread:', self.gh.issues[0]['body'])
+        self.assertEqual(self.state()['markers']['lastAudited'], self.gh.head)
+
+    def test_unknown_kind_stops_before_any_work_or_marker(self):
+        self.commit('app/x', 'App (#1)')
+        self.host_kinds(writerJobKind='typo')
+        self.assertIn('unknown jobKind "typo"', self.tick(want=1))
+        self.assertEqual((self.queued(), self.gh.runs, self.gh.issues), ([], [], []))
+        self.assertFalse(any(self.state()['markers'].values()))
+        self.host_kinds(writerJobKind='audit-write')
+        self.tick()
+        self.assertEqual(len(self.queued()), 1)
+
     def test_writer_fields_override_shared_fields_only_for_writers(self):
         host = na.load_host(self.host)
         project = host['projects'][0]
@@ -299,6 +486,7 @@ class Night(unittest.TestCase):
         self.report(lens, major='app/a.py:1 wrong -> right')
         self.tick()
         review, fix = (self.job(i)[0] for i in self.queued())
+        self.assertEqual([i['ownerChoices']['type'] for i in (review, fix)], ['none', 'none'])
         self.assertNotIn('machines', review)
         self.assertEqual((review['priority'], fix['priority']), (4, 7))
         self.assertEqual((fix['repo'], fix['machines']), (REPO, ['build']))
@@ -892,18 +1080,39 @@ class Night(unittest.TestCase):
             self.assertTrue(g['lines'] <= 1500 or len(g['units']) == 1, g)
 
     def test_the_installer_starts_the_timer_and_takes_it_away(self):
-        home, calls = os.path.join(self.tmp, 'home'), []
+        home, calls, fail = os.path.join(self.tmp, 'home'), [], None
 
         def run(argv, **_):
             calls.append(argv)
-            return subprocess.CompletedProcess(argv, 0, '', '')
-        with contextlib.redirect_stdout(io.StringIO()):
-            installer.install(self.host, home, run, '/usr/bin')
-            installer.install(self.host, home, run, '/usr/bin')
+            if fail and fail in argv:
+                raise OSError(5, 'stopped')
+            return subprocess.CompletedProcess(argv, 3 if 'is-active' in argv else 0, '', '')
+
+        def install(path='/usr/bin'):
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                installer.install(self.host, home, run, path)
+            return out.getvalue()
         timer = os.path.join(home, '.config', 'systemd', 'user', 'fork-nightly-audit.timer')
+        for fail in ('daemon-reload', 'enable'):        # a first install that fails leaves nothing
+            with self.assertRaises(installer.Refused):
+                install()
+            self.assertFalse(os.path.exists(home))
+        fail = None
+        install()
+        self.assertIn(['systemctl', '--user', 'enable', '--now', 'fork-nightly-audit.timer'], calls)
         with open(timer) as f:
             self.assertIn('Persistent=true', f.read())
-        self.assertEqual(calls[-1][-1], 'fork-nightly-audit.timer')
+        # An update, also from a timer with another PATH, starts nothing: a timer that was turned off stays off.
+        self.assertIn('the timer is off, as it was', install('/other'))
+        self.assertFalse([c for c in calls if 'enable' in c or 'start' in c], calls)
+        with open(timer.replace('.timer', '.service')) as f:
+            self.assertIn('Environment="PATH=/usr/bin"', f.read())
+        # A first install that was stopped before the start is finished by the next one.
+        open(timer + installer.user_kit.FIRST, 'w').close()
+        install()
+        self.assertIn('enable', calls[-1])
+        self.assertEqual(sorted(os.listdir(os.path.dirname(timer))), ['fork-nightly-audit.service', os.path.basename(timer)])
         # The settings are checked by `status`, which reads no GitHub; a `plan` cost hundreds of calls (#2724).
         self.assertEqual(calls[0][4:6], ['status', '--config'])
         self.assertFalse([c for c in calls if 'plan' in c])

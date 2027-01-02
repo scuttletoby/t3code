@@ -1,3 +1,4 @@
+import { isForkRelease } from "@t3tools/shared/forkReleases";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -34,11 +35,13 @@ import {
   hostRequestFlags,
   requestHostEnrollment,
 } from "./connectRequest.ts";
+import * as Windows from "./forkWindowsHost.ts";
 import { resolveHostCliCommand } from "./invocation.ts";
 import * as CliService from "./service.ts";
 import { createUpdateProgress } from "./updateProgress.ts";
 
 export const UpConnectHooks = Context.Reference<{
+  readonly windows?: Windows.HostChecks;
   readonly hasCloudPublicConfig: boolean;
   readonly linkEnvironmentForConnect: typeof linkEnvironmentForConnect;
   readonly disconnectCloud: typeof disconnectCloud;
@@ -241,6 +244,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
   readonly lan: Option.Option<boolean>;
   readonly yes: boolean;
   readonly headless: boolean;
+  readonly alwaysOn?: boolean;
 }) {
   const { baseDir } = yield* ServerConfig.ServerConfig;
   const service = yield* BootService.BootService;
@@ -265,13 +269,18 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     });
   }
 
+  const checks = connectHooks.windows ?? Windows.hostChecks(waitForReachability);
+  if (flags.alwaysOn) flags = yield* Windows.prepareHost(flags, before, checks);
   const current = { connect: before.connect === true, lan: before.lan };
+  if (flags.alwaysOn && current.connect) current.connect = yield* checks.canResume;
   // A publish-only link is not "on", but a rollback must put it back.
   const priorPublishOnly =
     connectHooks.hasCloudPublicConfig &&
     (yield* CliState.readCliDesiredCloudLink) &&
     (yield* CliState.readCliDesiredLinkMode) === "publish_only";
   const plan = planRoutes({ ...before, installed: before.service.installed }, flags);
+  // Fork: neither accepting the defaults nor --yes should initiate sign-in.
+  if (isForkRelease && plan.ask.length > 0 && !current.connect) plan.routes.connect = false;
   const interactive = !flags.yes && interactiveTerminal();
   let routes = plan.routes;
   if (plan.ask.length > 0 && interactive) {
@@ -347,6 +356,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
   }
 
   if (routes.connect && !current.connect) {
+    if (flags.alwaysOn) yield* Windows.explainPublishing;
     const linked = yield* connectHooks.linkEnvironmentForConnect({
       headless: flags.headless,
       installRelayClient: true,
@@ -426,6 +436,8 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
           }),
           Effect.tapError(() => rollBack),
         );
+    if ("failed" in result && flags.alwaysOn)
+      return yield* Windows.failSetup(restoreServiceEnv, result.failed);
     if ("failed" in result && before.service.installed) {
       // The old service still runs, so a foreground server would clash with it.
       yield* restoreServiceEnv;
@@ -468,6 +480,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
       }
     }
   }
+  if (flags.alwaysOn) return yield* Windows.verifyHost(service, checks);
   if (started && routes.connect && !current.connect) yield* waitForReachability();
 
   const after = yield* readSetup();
@@ -481,7 +494,10 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
   );
 });
 
+const forkAccessHelp = "Keep current access without asking. A restart stops running agent turns.";
+
 export const upCommand = Command.make("up", {
+  alwaysOn: Windows.hostFlag,
   ...projectLocationFlags,
   connect: Flag.Boolean("connect").pipe(
     Flag.withDescription(
@@ -499,6 +515,7 @@ export const upCommand = Command.make("up", {
     Flag.withDescription(
       "Ask nothing. Keep the access settings; a new machine gets T3 Connect. A restart stops running agent turns.",
     ),
+    (flag) => (isForkRelease ? Flag.withDescription(flag, forkAccessHelp) : flag),
     Flag.withDefault(false),
   ),
   headless: headlessFlag,
@@ -569,6 +586,7 @@ const setupJson = (setup: Setup) =>
   JSON.stringify(
     {
       service: {
+        ...(setup.service.alwaysOn ? { alwaysOn: true } : {}),
         supported: setup.service.supported,
         installed: setup.service.installed,
         installedVersion: setup.service.installedVersion ?? null,

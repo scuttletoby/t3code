@@ -6,6 +6,7 @@
  */
 import {
   checkModelPolicyPick,
+  modelPolicyCostWarning,
   type ModelPolicy,
   modelPolicyAliasTargets,
   type ModelPolicyFix,
@@ -105,7 +106,8 @@ const fixText = (fix: ModelPolicyFix | undefined, route: PolicyRoute): string =>
   }
 };
 
-const SETTINGS_PLACE = "Settings → Fork → Models agents may use";
+const SETTINGS_PLACE =
+  "Settings → How agents work → Agent limits, model rules, waits & handoffs → Models agents may use";
 
 const textLength = (text: string) => Array.from(text).length;
 
@@ -181,6 +183,10 @@ export function answerPick(
           note: `Model policy (advise): the model policy in the settings file cannot be read, so this pick was not checked; it runs. A person fixes it in ${SETTINGS_PLACE}.`,
           warn: true,
         };
+  }
+  if (stance.mode === "advise" && policy.costAdviceOnly) {
+    const warning = modelPolicyCostWarning(pick);
+    return warning === undefined ? {} : { note: warning, warn: true };
   }
   if (pick.unreadable !== undefined) {
     return stance.mode === "enforce"

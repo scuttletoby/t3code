@@ -79,10 +79,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         const config = yield* ServerConfig.ServerConfig;
         const fs = yield* FileSystem.FileSystem;
         const persisted = JSON.parse(yield* fs.readFileString(config.settingsPath));
-        assert.isTrue(persisted.automaticUpdates);
         assert.equal(persisted.automaticUpdatesQuietCommand, "/usr/local/bin/quiet");
         assert.notProperty(persisted, "autoUpdateServer");
         assert.notProperty(persisted, "autoUpdateQuietCommand");
+        const reloaded = yield* service.getSettings;
+        assert.isTrue(reloaded.automaticUpdates);
       }).pipe(Effect.provide(layerServerSettings())),
     );
 
@@ -201,10 +202,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
       ),
     );
 
-    it.effect("stays off with no settings file", () =>
+    it.effect("defaults on with no settings file (fresh install)", () =>
       Effect.gen(function* () {
         const settings = yield* loadSettingsFile(undefined);
-        assert.isFalse(settings.automaticUpdates);
+        assert.isTrue(settings.automaticUpdates);
         assert.equal(settings.automaticUpdatesQuietCommand, "");
       }).pipe(Effect.provide(layerServerSettings())),
     );

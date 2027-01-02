@@ -96,7 +96,7 @@ const serve = (initial: StepsRead) =>
   });
 
 describe("needs-you step routes (#808 row 7)", () => {
-  it.effect("the list: read scope, open steps oldest first with titles, gone threads as null", () =>
+  it.effect("the list: read scope, open steps oldest first with titles, gone threads removed", () =>
     Effect.gen(function* () {
       const { client } = yield* serve({
         ok: true,
@@ -123,9 +123,31 @@ describe("needs-you step routes (#808 row 7)", () => {
       expect(body.state).toBe("read");
       expect(body.steps.map((s) => [s.id, s.threadTitle])).toEqual([
         ["early", null],
-        ["gone", null],
         ["late", "Build"],
       ]);
+    }),
+  );
+
+  it.effect("Waiting on you retains open steps after Stop and interrupted runs", () =>
+    Effect.gen(function* () {
+      const store = {
+        read: Effect.succeed<StepsRead>({ ok: true, records: [step("login", "thread:a", 1)] }),
+      };
+      for (const status of ["cancelled", "interrupted"] as const) {
+        const result = yield* listSteps(store, {
+          getThreadShell: () =>
+            Effect.succeed({
+              status,
+              title: "Build",
+              archivedAt: null,
+              deletedAt: null,
+            } as OrchestrationV2ThreadShell),
+        });
+        expect(result).toMatchObject({
+          state: "read",
+          steps: [{ id: "login", threadTitle: "Build" }],
+        });
+      }
     }),
   );
 

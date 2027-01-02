@@ -43,11 +43,11 @@ def default_file():
     return os.path.join(base, 'settings.json')
 
 
-def merge(current, wanted, prefix='', owned=None):
+def merge(current, wanted, prefix='', owned=None, whole=False):
     """The settings with every key of `wanted` in place. Objects merge key by key (keys `wanted` does not name
     are kept); a hook list (`hooks.<event>`) keeps its other entries and gains the wanted ones it lacks, and an
-    entry this kit added before (`owned`, {path: entries}) that the config no longer names is taken out; any
-    other value is set as given. Returns (merged, [key paths that change])."""
+    entry this kit added before (`owned`, {path: entries}) that the config no longer names is taken out (`whole`:
+    the list is set as given too); any other value is set as given. Returns (merged, [key paths that change])."""
     owned = owned or {}
     merged = dict(current)
     changed = []
@@ -55,9 +55,9 @@ def merge(current, wanted, prefix='', owned=None):
         path = f'{prefix}{key}'
         old = current.get(key)
         if isinstance(value, dict) and isinstance(old, dict):
-            merged[key], sub = merge(old, value, path + '.', owned)
+            merged[key], sub = merge(old, value, path + '.', owned, whole)
             changed += sub
-        elif prefix == 'hooks.' and isinstance(value, list) and isinstance(old, list):
+        elif not whole and prefix == 'hooks.' and isinstance(value, list) and isinstance(old, list):
             gone = [e for e in owned.get(path, []) if e not in value]
             new = [e for e in old if e not in gone] + [e for e in value if e not in old]
             if new != old:
@@ -87,6 +87,14 @@ def read_owned(real):
     except (OSError, ValueError):
         return {}
     return owned if isinstance(owned, dict) else {}
+
+
+def forget_owned(path, other):
+    """Remove the record when it holds an entry `other` knows as another kit's: that kit's installer once wrote the
+    file's whole lists into it, the user's own hooks too, and the next apply would take those out."""
+    real = os.path.realpath(path)
+    if any(other(e) for entries in read_owned(real).values() if isinstance(entries, list) for e in entries):
+        os.unlink(owned_path(real))
 
 
 def write_owned(real, owned, owner):
@@ -190,14 +198,17 @@ def sync_folder(folder):
 
 def apply_file(path, wanted, out):
     """`wanted`: the keys to merge in, or a function that makes them from the file's current settings (another kit
-    that adds to a list, which merge would replace)."""
+    with entries of its own in a hook list). Its hook lists are the whole new lists, so it can take entries out, and
+    they are not recorded as this kit's: the user's hooks are in them."""
     real = os.path.realpath(path)  # a linked settings.json stays a link: write the file it points to
     raw, current = read_settings(real)
-    wanted = wanted(current) if callable(wanted) else wanted
-    merged, changed = merge(current, wanted, owned=read_owned(real))
+    whole = callable(wanted)
+    wanted = wanted(current) if whole else wanted
+    record = {} if whole else hook_lists(wanted)
+    merged, changed = merge(current, wanted, owned=read_owned(real), whole=whole)
     if not changed:
-        if hook_lists(wanted) and raw is not None:
-            write_owned(real, hook_lists(wanted), owner_to_keep(os.stat(real), path))
+        if record and raw is not None:
+            write_owned(real, record, owner_to_keep(os.stat(real), path))
         print(f'{path}: in step', file=out)
         return
     folder = os.path.dirname(real)
@@ -236,8 +247,8 @@ def apply_file(path, wanted, out):
         except OSError:
             pass
         raise
-    if hook_lists(wanted):
-        write_owned(real, hook_lists(wanted), owner)
+    if record:
+        write_owned(real, record, owner)
     sync_folder(folder)
     for key in changed:
         print(f'{path}: set {key}', file=out)

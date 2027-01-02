@@ -16,7 +16,9 @@ const status = (over: Partial<MachineDrainStatus>): MachineDrainStatus => ({
 
 describe("machineDrainRowView", () => {
   it("offers Drain when open, Undrain while draining, and no button when not read", () => {
-    expect(machineDrainRowView(status({ draining: false, drain: null }))).toEqual({
+    const idle = status({ draining: false, drain: null });
+    expect(machineDrainRowView(idle, 0)).toBeNull();
+    expect(machineDrainRowView(idle, 1)).toEqual({
       text: "Not draining: new work may start here.",
       press: "drain",
     });
@@ -26,19 +28,21 @@ describe("machineDrainRowView", () => {
           { threadId: "t1", title: "Build", why: "tool call running: vp test", since: null },
         ],
       }),
+      0,
     );
-    expect(busy.press).toBe("undrain");
-    expect(busy.text).toContain("only Undrain ends it");
-    expect(busy.text).toContain("Not at a safe point yet: Build (tool call running: vp test).");
+    expect(busy?.press).toBe("undrain");
+    expect(busy?.text).toContain("only Undrain ends it");
+    expect(busy?.text).toContain("Not at a safe point yet: Build (tool call running: vp test).");
     const slept = machineDrainRowView(
       status({ drain: { by: "desktop", trigger: "sleep", since: SINCE }, drained: true }),
+      0,
     );
-    expect(slept.text).toContain("by its sleep; its wake ends it");
-    expect(slept.text).toContain("the machine may go");
-    expect(slept.press).toBe("undrain");
-    expect(machineDrainRowView(undefined).press).toBeNull();
-    expect(machineDrainRowView(null).press).toBeNull();
-    expect(machineDrainRowView("not_run").press).toBeNull();
+    expect(slept?.text).toContain("by its sleep; its wake ends it");
+    expect(slept?.text).toContain("the machine may go");
+    expect(slept?.press).toBe("undrain");
+    expect(machineDrainRowView(undefined, 1)?.press).toBeNull();
+    expect(machineDrainRowView(null, 1)?.press).toBeNull();
+    expect(machineDrainRowView("not_run", 1)?.press).toBeNull();
   });
 });
 

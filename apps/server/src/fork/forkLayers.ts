@@ -25,6 +25,7 @@ import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
+import * as AgentMemory from "./agentMemory.ts";
 import * as AgentSlotsCountFile from "./agentSlotsCountFile.ts";
 import * as ArmedSweep from "./armedSweep/ArmedSweepLayer.ts";
 import * as PrSteps from "./armedSweep/prStepsRoute.ts";
@@ -44,7 +45,9 @@ import * as ForkFeatures from "./forkFeatures.ts";
 import * as HandoffOwner from "./handoff/handoffOwner.ts";
 import * as HandoffRoutes from "./handoff/handoffRoutes.ts";
 import * as HandoffService from "./handoff/HandoffService.ts";
+import * as HeldMessages from "./heldMessages.ts";
 import * as OwnHandoffRead from "./handoff/ownHandoffRead.ts";
+import * as KernelFiles from "./kernelFiles.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LimitResumeAccount from "./limitResumeAccount.ts";
 import * as McpProfileSwitchCheckLayer from "./mcpProfileSwitchCheckLayer.ts";
@@ -52,6 +55,7 @@ import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
 import * as NoticeDigestShadow from "./noticeDigest/noticeDigestShadow.ts";
 import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
+import * as ProtectedAccountCheck from "./protectedAccountCheck.ts";
 import * as PullRequestHold from "./pullRequestHold.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
@@ -62,6 +66,7 @@ import * as PromptMirror from "./promptMirror.ts";
 import * as QueuedRunsAtReady from "./queuedRunsAtReady.ts";
 import * as RemoteTaskMachineLost from "./remoteTaskMachineLost.ts";
 import * as NeedsYouRoutes from "./needsYou/needsYouRoutes.ts";
+import * as WaitingFacts from "./waitingFacts.ts";
 import * as OwnerQuestionStore from "./ownerQuestionStore.ts";
 import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RoleQuestionRoutes from "./roleQuestionRoutes.ts";
@@ -75,6 +80,7 @@ import * as SteerIn from "./steerIn.ts";
 import * as TaskBudget from "./budgets/taskBudget.ts";
 import * as Supervisor from "./supervise/Supervisor.ts";
 import * as FinishedPullRequests from "./finishedPullRequests.ts";
+import * as SpentAccountHold from "./spentAccountHold.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as CacheKeepWarm from "./cacheKeepWarm.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
@@ -83,6 +89,13 @@ import * as MachineDrain from "./machineDrain.ts";
 import * as MachineRoom from "./machineRoom.ts";
 import * as UpdateBarrier from "./updateBarrier.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
+import * as WorktreesDisk from "./worktreesDisk.ts";
+
+/**
+ * What the host report reads through: its worktrees disk, and the kernel's small files without the
+ * thread pool. The server's other services above it in the chain get the same file system.
+ */
+export const hostReport = Layer.merge(WorktreesDisk.layer, KernelFiles.layer);
 
 /** Use the orchestrator's event sink and command lock for automatic PR unlinking. */
 export const finishedPullRequests = FinishedPullRequests.startup.pipe(
@@ -128,6 +141,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   // The one slot gate; its count is also written beside server-runtime.json for the agent-slots
   // hook (agentSlotsCountFile.ts, fork issue 849).
   AgentSlotsCountFile.layer.pipe(Layer.provideMerge(SlotGate.layer)),
+  // Messages that found no free slot, sent by the server once one is: /mcp and the filler's routes.
+  HeldMessages.layer,
   // A delegated child's end rewrites agent-ended.json there, which wakes the slot filler (issue 882).
   AgentSlotsCountFile.endedLayer,
   CheckoutCleanup.layer,
@@ -172,7 +187,7 @@ export const layerRuntimeServices = Layer.mergeAll(
   ),
   // fork.ownerRead / fork.ownerAct: each owner view's route layer registers its read and act here,
   // so /ws answers them with the same stores and locks (fork issue 2269).
-  OwnerViews.layer,
+  AgentMemory.layer.pipe(Layer.provideMerge(OwnerViews.layer)),
   // model-guard leaves the routes this marker names to this server (modelPolicyRoutesMarker.ts).
   ModelPolicyRoutesMarker.layer,
   // An orchestrator turn that names no effort: one notice in its thread (fork issue 876).
@@ -205,7 +220,8 @@ export const handoffThreadsSkipIdleCompaction = Layer.merge(
  * provider switch plan built there reads the switch check (fork/mcpProfileSwitchCheck.ts) too.
  */
 export const mcpProfileTurnCheck = Layer.merge(
-  McpProfileTurnCheck.layer,
+  // Nearest upstream's registry: a protected project's sessions, on its picked account only.
+  McpProfileTurnCheck.layer.pipe(Layer.provide(ProtectedAccountCheck.layer)),
   McpProfileSwitchCheckLayer.layer,
 );
 
@@ -226,10 +242,13 @@ export const layerRoutes = Layer.mergeAll(
     Effect.gen(function* () {
       yield* UsagePacer.UsagePacer;
       yield* SlotGate.SlotGate;
+      yield* HeldMessages.HeldMessages;
     }).pipe(Effect.withSpan("ForkLayers.mcpGatesPresent")),
   ),
-  // Off unless automaticUpdates is on; shares the Update button's ServerSelfUpdate in server.ts.
-  ServerAutoUpdate.layer.pipe(Layer.provide(layerUpdateBarrier)),
+  // Runs when nothing is busy and no updateCommand is set; shares ServerSelfUpdate in server.ts.
+  ServerAutoUpdate.layer.pipe(
+    Layer.provide(Layer.merge(layerUpdateBarrier, ProjectionStore.layer)),
+  ),
   // GET /api/fork/activity: 404 unless activityProbe is on; local programs on this machine only.
   ActivityProbe.layer,
   // GET /api/fork/update-barrier and POST .../raise, .../lift, .../ended: the update pause barrier (issue 886);
@@ -273,7 +292,7 @@ export const layerRoutes = Layer.mergeAll(
   LocalTaskPromptWakes.layer,
   // GET /api/fork/prompt-mirror: what a parent's open tasks wait on, here and on linked machines,
   // and the open prompts of every thread whose reading thread it is (the prompt index, issue 808).
-  PromptMirror.layer.pipe(Layer.provide(PromptIndex.layer)),
+  PromptMirror.layer.pipe(Layer.provide([PromptIndex.layer, SpentAccountHold.layer])),
   // GET /api/fork/prompt-index (the "Waiting on you" rows; a session) and
   // /api/fork/prompt-index-peer (a linked machine's index; its token only). One reader with the mirror.
   PromptIndex.layerRoutes.pipe(Layer.provide(PromptIndex.layer)),
@@ -282,6 +301,8 @@ export const layerRoutes = Layer.mergeAll(
   // GET /api/fork/needs-you-steps and POST .../done: steps only a person at this machine can take,
   // for the Waiting on you page; a signed-in session only.
   NeedsYouRoutes.layer,
+  // Since when things wait here and the daily check's flags, for that page (issue 3290).
+  WaitingFacts.layer,
   // GET /api/fork/role-questions and POST .../answer, .../dismiss: the answer card of a role
   // thread's kept questions (issue 808); a signed-in session only.
   RoleQuestionRoutes.layer.pipe(Layer.provide(OwnerQuestionStore.layer)),

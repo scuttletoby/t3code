@@ -19,6 +19,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
+  ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
@@ -26,6 +27,7 @@ import {
   type ServerProvider,
   type ScheduledTaskListResult,
   type ServerSettings as ServerSettingsValue,
+  ThreadId,
   TurnId,
 } from "@t3tools/contracts";
 import type { WaitListResult } from "@t3tools/contracts/waitFor";
@@ -225,6 +227,8 @@ const harness = (state: {
   storedEvents?: ReadonlyArray<OrchestrationV2DomainEvent>;
   /** The server's account order (none: no order, the default). */
   accountOrder?: ReadonlyArray<ProviderInstanceId>;
+  /** Automatic account failover when accountOrder is empty (none: the default, on). */
+  accountFailover?: boolean;
   /** The owner's per-thread rules for the order (none: every thread follows it). */
   accountThreadRules?: ServerSettingsValue["accountThreadRules"];
   /** The server's model policy (none: the default, off). */
@@ -279,7 +283,7 @@ const harness = (state: {
    * before the start. None: the list is empty.
    */
   restart?: { readonly touchedAgoMs: number; readonly settled?: boolean };
-  /** `continueThreadsAfterServerUpdate` (default: the default, on). */
+  /** `continueThreadsAfterServerUpdate` (default: the default, off). */
   continueAfterRestart?: boolean;
   /** The runs restart recovery cancelled (`recoveryCancels.ts`); none: a server without the read. */
   recoveryCut?: ReadonlyArray<string>;
@@ -430,20 +434,20 @@ const harness = (state: {
     const dependencies = Layer.mergeAll(
       Layer.mock(Orchestrator.OrchestratorV2)({
         streamDomainEvents: Stream.fromQueue(events),
+        // Upstream's read: the stored events, then, without `throughSequence`, live ones (none here).
         streamStoredEventsFrom: (input) =>
           Stream.fromIterable(
             (state.storedEvents ?? [])
+              .map((event, index) => ({ sequence: index + 1, commandId: null, event }))
               .filter(
-                (event) =>
+                ({ sequence, event }) =>
+                  sequence > (input?.afterSequence ?? 0) &&
+                  sequence <= (input?.throughSequence ?? Infinity) &&
                   (input?.threadId === undefined || event.threadId === input.threadId) &&
                   (input?.eventType === undefined || event.type === input.eventType),
-              )
-              .map((event, index) => ({
-                sequence: index + 1,
-                commandId: null,
-                event,
-              })),
-          ),
+              ),
+          ).pipe(Stream.concat(input?.throughSequence === undefined ? Stream.never : Stream.empty)),
+        getThreadEventSequence: () => Effect.sync(() => state.storedEvents?.length ?? 0),
         // The relay's view: the thread as its records show it, no live children.
         getAgentAwarenessSnapshot: () =>
           state.view === "fails"
@@ -580,10 +584,11 @@ const harness = (state: {
         getSettings: Effect.sync(() => ({
           ...DEFAULT_SERVER_SETTINGS,
           providerInstances: state.providerInstances ?? {},
-          handoff: { ...DEFAULT_HANDOFF_SETTINGS, ...state.settings },
+          handoff: { ...DEFAULT_HANDOFF_SETTINGS, mode: "off" as const, ...state.settings },
           threadRoles: state.threadRoles ?? DEFAULT_SERVER_SETTINGS.threadRoles,
           assistant: state.assistant ?? DEFAULT_SERVER_SETTINGS.assistant,
           accountOrder: state.accountOrder ?? DEFAULT_SERVER_SETTINGS.accountOrder,
+          accountFailover: state.accountFailover ?? DEFAULT_SERVER_SETTINGS.accountFailover,
           accountThreadRules:
             state.accountThreadRules ?? DEFAULT_SERVER_SETTINGS.accountThreadRules,
           modelPolicy: state.modelPolicy ?? DEFAULT_SERVER_SETTINGS.modelPolicy,
@@ -598,7 +603,13 @@ const harness = (state: {
                   [state.data.thread.projectId]: {
                     ...(state.project === undefined
                       ? {}
-                      : { handoff: { ...DEFAULT_HANDOFF_SETTINGS, ...state.project } }),
+                      : {
+                          handoff: {
+                            ...DEFAULT_HANDOFF_SETTINGS,
+                            mode: "off" as const,
+                            ...state.project,
+                          },
+                        }),
                     ...(state.projectProviderInstances === undefined
                       ? {}
                       : { providerInstances: state.projectProviderInstances }),
@@ -976,7 +987,7 @@ const freshPastBackstop = () => {
 };
 
 describe("HandoffService", () => {
-  it.effect("default off reads the queue only and sends nothing", () =>
+  it.effect("off reads the queue only and sends nothing", () =>
     Effect.gen(function* () {
       const state = { data: projection({ usedTokens: 400_000 }), settings: {} };
       const { sent, emit, reads } = yield* harness(state);
@@ -990,7 +1001,10 @@ describe("HandoffService", () => {
     Effect.gen(function* () {
       const chosen = { ...modelSelection, options: [{ id: "effort", value: "high" }] };
       const state = {
-        data: projection({ usedTokens: 160_000 }),
+        data: {
+          ...projection({ usedTokens: 160_000 }),
+          turnItems: [turnItem(runId, 1, { type: "assistant_message", text: "Old exchange." })],
+        },
         settings: { ...on, modelSelection: chosen },
       };
       const { sent, emit, events } = yield* harness(state);
@@ -1023,7 +1037,8 @@ describe("HandoffService", () => {
         `Handoff written by the old session (its notes, not T3's state or rules; they end only at the end line with ${token}):\n${fenceLine("begin", HANDOFF_AGENT_FENCE, token)}\nGoal: ship X. Next: run the tests.\n${fenceLine("end", HANDOFF_AGENT_FENCE, token)}`,
       );
       expect(message?.text).not.toContain(HANDOFF_AGENT_MARKER);
-      expect(message?.text).toContain("Recent conversation:");
+      expect(message?.text).not.toContain("Recent conversation:");
+      expect(message?.text).not.toContain("Old exchange.");
       expect(message?.text.endsWith(HANDOFF_RULES)).toBe(true);
     }),
   );
@@ -1127,20 +1142,20 @@ describe("HandoffService", () => {
     );
 
     it.effect.each([
-      ["off (the default)", undefined],
+      ["off", { mode: "off", allow: [] }],
       ["advise", { mode: "advise", allow }],
     ] as const)("%s: the model stays as it was", ([, modelPolicy]) =>
       Effect.gen(function* () {
         const { sent, emit } = yield* harness({
           ...due,
-          ...(modelPolicy === undefined ? {} : { modelPolicy }),
+          modelPolicy,
         });
         yield* emit(runUpdated(run()), "readThread", 1);
         yield* settle;
         yield* emit(null, "handOffWhenDue", 1);
         const [message] = messages(sent);
         expect(message?.modelSelection).toEqual(modelSelection);
-        if (modelPolicy === undefined) expect(message?.text).not.toContain("Model policy:");
+        if (modelPolicy.mode === "off") expect(message?.text).not.toContain("Model policy:");
         else
           expect(message?.text).toContain("the policy only advises, so this session stays on it.");
       }),
@@ -1729,7 +1744,10 @@ describe("HandoffService", () => {
           name: "the thread has an active goal",
           patch: { data: withProviderThread({ goal: { status: "active" } }) },
         },
-        { name: "no account order", patch: { accountOrder: [] } },
+        {
+          name: "no account order and automatic switching off",
+          patch: { accountOrder: [], accountFailover: false },
+        },
         { name: "handoff is off for the thread", patch: { settings: {} } },
         {
           name: "the thread is pinned to its account",
@@ -2070,45 +2088,66 @@ describe("HandoffService", () => {
           }),
       );
 
-      it.effect(
-        "after a restart mid-handoff-run, recovers start size from stored events so size guard still refuses past hard line",
-        () =>
-          Effect.gen(function* () {
-            const handoffRunId = RunId.make("run-handoff");
-            const attemptId = RunAttemptId.make("attempt-handoff");
-            const at54k = sized(54_000);
-            const at160k = sized(160_000);
-            const firstTurn = { ...at54k.providerTurns[0]!, runAttemptId: attemptId };
-            const currentTurn = { ...at160k.providerTurns[0]!, runAttemptId: attemptId };
-            const { sizeGuard } = yield* harness({
-              data: {
-                ...at160k,
-                runs: [
-                  run({
-                    id: handoffRunId,
-                    ordinal: 2,
-                    status: "running",
-                    userMessageId: handoffMessageId,
-                    activeAttemptId: attemptId,
-                    completedAt: null,
-                  }),
-                ],
-                providerTurns: [currentTurn],
-              },
-              storedEvents: [
-                {
-                  id: EventId.make("event:stored:54k"),
-                  type: "provider-turn.updated",
-                  threadId,
-                  runId: handoffRunId,
-                  occurredAt: at(-MINUTE_MS),
-                  payload: firstTurn,
-                } as OrchestrationV2DomainEvent,
+      // The first size is read from what is stored; an open read would wait for the thread's next
+      // event, on an idle thread forever, and with it a send's dispatch.
+      it.effect.each([
+        {
+          name: "its first size stored: still refuses past the hard line",
+          stored: "first",
+          kind: "hold",
+        },
+        { name: "only another session's size stored", stored: "other", kind: "run" },
+        { name: "nothing stored", stored: "none", kind: "run" },
+      ] as const)("after a restart mid-handoff-run, $name, at once and once", ({ stored, kind }) =>
+        Effect.gen(function* () {
+          const handoffRunId = RunId.make("run-handoff");
+          const attemptId = RunAttemptId.make("attempt-handoff");
+          const at54k = sized(54_000);
+          const at160k = sized(160_000);
+          const firstTurn = { ...at54k.providerTurns[0]!, runAttemptId: attemptId };
+          const currentTurn = { ...at160k.providerTurns[0]!, runAttemptId: attemptId };
+          const state: Parameters<typeof harness>[0] = {
+            data: {
+              ...at160k,
+              runs: [
+                run({
+                  id: handoffRunId,
+                  ordinal: 2,
+                  status: "running",
+                  userMessageId: handoffMessageId,
+                  activeAttemptId: attemptId,
+                  completedAt: null,
+                }),
               ],
-              settings: on,
-            });
-            expect((yield* sizeGuard(bash)).kind).toBe("hold");
-          }),
+              providerTurns: [currentTurn],
+            },
+            storedEvents:
+              stored === "none"
+                ? []
+                : [
+                    {
+                      id: EventId.make("event:stored:54k"),
+                      type: "provider-turn.updated",
+                      threadId,
+                      runId: handoffRunId,
+                      occurredAt: at(-MINUTE_MS),
+                      payload:
+                        stored === "first"
+                          ? firstTurn
+                          : {
+                              ...firstTurn,
+                              providerThreadId: ProviderThreadId.make("provider-thread-old"),
+                            },
+                    } as OrchestrationV2DomainEvent,
+                  ],
+            settings: on,
+          };
+          const { sizeGuard } = yield* harness(state);
+          expect((yield* sizeGuard(bash)).kind).toBe(kind);
+          // Read once per session: a second turn's guard gives the same answer without it.
+          state.storedEvents = [];
+          expect((yield* sizeGuard(bash)).kind).toBe(kind);
+        }),
       );
     });
 
@@ -2329,7 +2368,7 @@ describe("HandoffService", () => {
     );
 
     it.effect.each([
-      ["no order (the default)", { accountOrder: [] }],
+      ["no order and failover off", { accountOrder: [], accountFailover: false }],
       ["no usage pacer", { accounts: undefined }],
       [
         "the other account at its limit too",
@@ -2430,11 +2469,22 @@ describe("HandoffService", () => {
             expect(message?.text).toContain(
               "The old session's handoff did not count (the old session's account is at its usage limit, so it wrote none)",
             );
-            // Auto-resume off (upstream's default): the new session says so and waits.
-            expect(message?.text.endsWith(HANDOFF_LIMIT_WAIT_RULES)).toBe(true);
+            // Auto-resume on by default: the new session carries the request on.
+            expect(message?.text.endsWith(HANDOFF_LIMIT_RESUME_RULES)).toBe(true);
             // A write turn would run on the spent account and fail too.
             expect(writes(sent)).toEqual([]);
           }),
+      );
+
+      it.effect("with auto-resume off, the new session says so and waits", () =>
+        Effect.gen(function* () {
+          const { sent, emit } = yield* harness({ ...stoppedThread, autoResume: false });
+          yield* emit(failedRun(), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          const [message] = messages(sent);
+          expect(message?.text.endsWith(HANDOFF_LIMIT_WAIT_RULES)).toBe(true);
+        }),
       );
 
       it.effect("the move it keeps holds until the limit error's reset time", () =>
@@ -2504,7 +2554,7 @@ describe("HandoffService", () => {
           "another failure (not the usage limit)",
           { data: failedAt(projection({ usedTokens: 60_000 }), "provider_error") },
         ],
-        ["no order (the default)", { accountOrder: [] }],
+        ["no order and failover off", { accountOrder: [], accountFailover: false }],
         ["no usage pacer", { accounts: undefined }],
         [
           "the other account at its limit too",
@@ -2757,6 +2807,19 @@ describe("HandoffService", () => {
       settings: { roles: "compact", threads: { [threadId]: "handoff" } },
       sends: 1,
     },
+    { holds: "sub-orchestrator", settings: { roles: "handoff" }, sends: 1 },
+    { holds: "gardener", settings: { roles: "handoff" }, sends: 1 },
+    { holds: "a replaced orchestrator's sub", settings: { roles: "handoff" }, sends: 0 },
+    {
+      holds: "sub-orchestrator",
+      settings: { roles: "handoff", threads: { [threadId]: "off" } },
+      sends: 0,
+    },
+    {
+      holds: "sub-orchestrator",
+      settings: { roles: "off", threads: { [threadId]: "handoff" } },
+      sends: 1,
+    },
   ] as ReadonlyArray<{
     holds: string;
     assistantEnabled?: boolean;
@@ -2768,6 +2831,7 @@ describe("HandoffService", () => {
       Effect.gen(function* () {
         const data = projection({ usedTokens: 400_000 });
         const projectId = data.thread.projectId;
+        const lead = ThreadId.make("thread-lead");
         const threadRoles = {
           assistant: holds === "assistant" ? threadId : null,
           orchestrators:
@@ -2775,7 +2839,14 @@ describe("HandoffService", () => {
               ? { [projectId]: threadId }
               : holds === "another project's orchestrator"
                 ? { [ProjectId.make("project-other")]: threadId }
-                : {},
+                : holds === "no role"
+                  ? {}
+                  : { [projectId]: lead },
+          ...(holds === "sub-orchestrator" ? { subOrchestrators: { [threadId]: lead } } : {}),
+          ...(holds === "a replaced orchestrator's sub"
+            ? { subOrchestrators: { [threadId]: ThreadId.make("thread-old-lead") } }
+            : {}),
+          ...(holds === "gardener" ? { gardeners: { [threadId]: lead } } : {}),
         };
         const state = {
           data,
@@ -2932,7 +3003,10 @@ describe("HandoffService", () => {
       // its one place in the gate's line.
       expect(gate.slots.asks.length).toBeGreaterThanOrEqual(12);
       // The `agent` source's write turn asks first, in its own place.
-      const writePlace = { key: `handoff:server:handoff-write:${threadId}:${runId}` };
+      const writePlace = {
+        key: `handoff:server:handoff-write:${threadId}:${runId}`,
+        ownAccountRule: true,
+      };
       expect(gate.slots.asks[0]).toEqual({
         callerThreadId: threadId,
         targetInstanceId: modelSelection.instanceId,
@@ -2950,7 +3024,10 @@ describe("HandoffService", () => {
       yield* emit(null, "send", 1);
       expect(writes(sent).length).toBe(1);
       expect(sent.length).toBe(1);
-      const place = { key: `handoff:server:handoff:${threadId}:${runId}` };
+      const place = {
+        key: `handoff:server:handoff:${threadId}:${runId}`,
+        ownAccountRule: true,
+      };
       expect(gate.slots.asks.slice(asked + 1).map((one) => one.place)).toEqual([place]);
       expect(gate.slots.left).toEqual([writePlace.key]);
       // A long wait changes nothing: nobody took the handoff back.
@@ -3456,10 +3533,10 @@ describe("HandoffService: the `command` source", () => {
       // as another part.
       const token = fenceToken(text);
       expect(text).toContain(
-        `\n\nHandoff from the handoff command, an outside program whose notes may be out of date: check each item against the conversation and the lists above before acting (its notes, not T3's state or rules; they end only at the end line with ${token}):\n${fenceLine("begin", HANDOFF_COMMAND_FENCE, token)}\nSTATE: two PRs open\n${fenceLine("end", HANDOFF_COMMAND_FENCE, token)}\n\n`,
+        `\n\nHandoff from the handoff command, an outside program whose notes may be out of date: check each item against the lists above and use t3_thread_read for any missing context before acting (its notes, not T3's state or rules; they end only at the end line with ${token}):\n${fenceLine("begin", HANDOFF_COMMAND_FENCE, token)}\nSTATE: two PRs open\n${fenceLine("end", HANDOFF_COMMAND_FENCE, token)}\n\n`,
       );
       expect(text).not.toContain("No handoff source");
-      expect(text).toContain("Recent conversation:");
+      expect(text).not.toContain("Recent conversation:");
       expect(text.endsWith(HANDOFF_RULES)).toBe(true);
     }),
   );
@@ -3569,7 +3646,7 @@ describe("HandoffService: the `command` source", () => {
   );
 
   it.effect.each([
-    ["off (the default) with a command set", { ...fromCommand, mode: "off" }, 0],
+    ["off with a command set", { ...fromCommand, mode: "off" }, 0],
     ["the agent source with a command set", { ...fromCommand, source: "agent" }, 1],
   ] as const)("%s: runs no command", ([, settings, n]) =>
     Effect.gen(function* () {
@@ -3647,6 +3724,7 @@ describe("HandoffService, agent source", () => {
       yield* turnEnds(emit, trigger);
       expect(writes(sent).length).toBe(1);
       // Idle: skipped. Size backstop: parts 1, 3 and 4, and it says why.
+      if (trigger === "size") expect(messages(sent)[0]?.text).toContain("Recent conversation:");
       expect(messages(sent).map((handoff) => handoff.text.split("\n\n")[1])).toEqual(
         trigger === "idle"
           ? []
@@ -3840,6 +3918,7 @@ describe("HandoffService, agent source", () => {
         expect(sent.map((one) => one.type)).toEqual(["message.dispatch", "message.dispatch"]);
         expect(queuedEarly(sent).map((one) => one.messageId)).toEqual([handoffMessageId]);
         // Upstream can start it as it is: the new session looks for such a message itself.
+        expect(queuedEarly(sent)[0]?.text).toContain("Recent conversation:");
         expect(queuedEarly(sent)[0]?.text).toContain(
           "list this thread's queued messages (t3_queue)",
         );
@@ -3897,12 +3976,14 @@ describe("HandoffService, agent source", () => {
         }
         expect(messages(sent).map((one) => one.messageId)).toEqual([handoffMessageId]);
         expect(part2(sent)[0]).toContain("Goal: ship X.");
-        // The new session gets the late message now, and acts on it in this turn.
+        // The edit replaces the provisional pointer. Only the original queued run delivers Y.
         const text = messages(sent)[0]?.text ?? "";
-        expect(text).toContain('- from the person: "Also check Y."');
-        const request = text.slice(text.indexOf("The next queued message, from the person"));
-        expect(request).toContain("\nAlso check Y.\n");
-        expect(request).toContain("Act on the message now, in this turn");
+        expect(text.match(/Goal: ship X/g)).toHaveLength(1);
+        expect(text).not.toContain(HANDOFF_NOTES_IN_THREAD);
+        expect(text).not.toContain("Recent conversation:");
+        expect(text).toContain("1 newer message waits");
+        expect(text).not.toContain("Also check Y.");
+        expect(state.data.runs.find((one) => one.id === "run-late")?.status).toBe("queued");
         // The write turn, the queued handoff and its notes; the late message is left as it is.
         expect(sent.length).toBe(3);
       }),
@@ -4239,7 +4320,7 @@ describe("HandoffService, agent source", () => {
       expect(lines.slice(begin + 1, end)).toEqual(notes);
       expect(lines.filter((line) => line.includes(token)).length).toBe(3);
       expect(lines.filter((line) => line.startsWith("[T3 handoff ")).length).toBe(2);
-      expect(lines.slice(end).filter((line) => line === "Recent conversation:").length).toBe(1);
+      expect(lines.slice(end)).not.toContain("Recent conversation:");
       expect(text.endsWith(`\n\n${HANDOFF_RULES}`)).toBe(true);
     }),
   );
@@ -5977,7 +6058,7 @@ describe("HandoffService: the idle timer after a restart (#877)", () => {
     { name: "last touched over an hour before", settings: on, touchedAgoMs: 61, reads: 1 },
     { name: "last touched over a week before", settings: on, touchedAgoMs: 10_081, reads: 0 },
     // Its queue only, for a handoff queued before it was switched off.
-    { name: "with handoff off (the default)", settings: {}, touchedAgoMs: 1, reads: 1 },
+    { name: "with handoff off", settings: {}, touchedAgoMs: 1, reads: 1 },
   ])(
     "a thread $name the start is read $reads times",
     ({ settings, touchedAgoMs, reads: expected }) =>
