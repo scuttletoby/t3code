@@ -12,9 +12,9 @@ sudo t3-protected undo
 
 The request: `person` (short account name), `projects` (`folder`, `account`, `linkedFolders`), `removeRestorePoints`
 (the yes to losing local restore points; without it setup says so and stops), optionally `freeTime` (the command Free
-time runs) and `reopen` (folders to take out of the protection). Without a Terminal, on a Mac somebody
-sits at, `setup` and `undo` run without `sudo` and ask macOS's own administrator question once. In a Terminal the answer is sentences, otherwise one line of JSON in the terms of
-`packages/contracts/src/forkProtectedProjects.ts`.
+time runs) and `reopen` (folders to take out of the protection). Without a Terminal, on a Mac somebody sits at, `setup`
+and `undo` need no `sudo`: they ask macOS's own administrator question once. In a Terminal the answer is sentences,
+otherwise one line of JSON in the terms of the record of protected projects.
 
 What a maintainer would get wrong:
 
