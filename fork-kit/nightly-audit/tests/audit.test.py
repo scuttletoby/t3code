@@ -35,7 +35,13 @@ if sys.argv[1:] == ['tier-families', '-']:
     print(json.dumps({'audit-first': ['openai'], 'audit-second': ['google'], 'both': ['openai', 'google'],
                       'audit-write': ['openai'], 'mixed': ['claude', 'google']}))
     sys.exit(0)
-if sys.argv[1:3] != ['--json', 'add']:     # the real slot filler takes its options before the command
+queue = os.environ['NA_TEST_QUEUE']
+there = lambda name: os.path.exists(os.path.join(queue, '..', name))
+allow = '--allow-brief-refusal' in sys.argv
+if allow and there('old-filler'):          # argparse's answer to an option it does not know
+    print('slot-filler: error: unrecognized arguments: --allow-brief-refusal', file=sys.stderr)
+    sys.exit(2)
+if [a for a in sys.argv[1:-1] if a != '--allow-brief-refusal'] != ['--json', 'add']:   # its options before the command
     sys.exit(2)
 item = json.load(open(sys.argv[-1]))
 sys.path.insert(0, os.environ['NA_TEST_COMMON'])
@@ -44,16 +50,21 @@ gate = load_gate.found(open(item['brief']).read())
 if gate:
     print(json.dumps({'id': item['id'], 'state': 'refused', 'why': load_gate.refusal('its brief', gate)}))
     sys.exit(3)
-queue = os.environ['NA_TEST_QUEUE']
 refuse = os.path.join(queue, '..', 'refuse')
 if os.path.exists(refuse) and item['id'] in open(refuse).read().split():
     print(json.dumps({'id': item['id'], 'state': 'refused', 'why': 'test refusal'}))
     sys.exit(3)
+warning = {}
+if '~/.local/bin/tool' in open(item['brief']).read():      # only this machine has it: the others refuse the brief
+    warning = {'warning': 'far refuses the brief: it names files\nonly this machine has'}
+    if not allow or there('no-machine'):
+        print(json.dumps({'id': item['id'], 'state': 'refused', 'why': warning['warning']}))
+        sys.exit(3)
 path = os.path.join(queue, item['id'] + '.json')
 state = 'queued' if not os.path.exists(path) else 'already'
 if state == 'queued':
     json.dump(item, open(path, 'w'))
-print(json.dumps({'id': item['id'], 'state': state}))
+print(json.dumps({'id': item['id'], 'state': state, **warning}))
 '''
 
 
@@ -737,6 +748,27 @@ class Night(unittest.TestCase):
         self.tick('2026-12-20T01:05:00Z')           # the next night: only the refused groups, by every seat
         self.assertEqual([i for i in self.queued() if '20261220' in i],
                          ['na-demo-20261220-pr1-a', 'na-demo-20261220-pr2-a', 'na-demo-20261220-pr2-b'])
+
+    def test_a_finding_that_quotes_an_installed_file_is_queued_for_the_machines_that_take_it(self):
+        self.commit('app/a.py', 'Add app (#1)')
+        self.tick()
+        self.gh.finish_runs('success')
+        self.report('na-demo-20261219-pr1-a', major='app/a.py:1 ~/.local/bin/tool keeps running -> restart it')
+        fix, flags = 'na-demo-20261219-pr1-fix', [os.path.join(self.queue, '..', x) for x in ('old-filler', 'no-machine')]
+        for n, flag in enumerate(flags):            # an older filler without the option; no machine takes the brief
+            open(flag, 'w').close()
+            self.assertIn(f'NOT QUEUED: slot-filler refused {fix}: far refuses', self.tick(f'2026-12-19T02:{n}0:00Z', want=1))
+            self.assertNotIn(fix, self.queued())
+            os.unlink(flag)
+        brief = os.path.join(self.tmp, 'state', 'demo', 'briefs', f'{fix}.md')
+        self.assertTrue(os.path.exists(brief))      # left by the refused ticks
+        said = [x for x in self.tick('2026-12-19T02:20:00Z').splitlines() if f'queued {fix}' in x]
+        self.assertEqual(len(said), 1, said)
+        self.assertIn(f'queued {fix} (queued); warning: far refuses the brief: it names files only this machine', said[0])
+        with open(os.path.join(self.queue, f'{fix}.json')) as f:
+            self.assertEqual(json.load(f)['brief'], brief)
+        self.tick('2026-12-19T02:30:00Z')           # run again: no second job
+        self.assertEqual([i for i in self.queued() if 'fix' in i], [fix])
 
     def test_a_missed_night_catches_up_without_reviewing_twice(self):
         self.commit('app/a.py', 'Add app (#1)')

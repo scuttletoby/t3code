@@ -359,6 +359,29 @@ def tickets(queue_dir):
     return out
 
 
+def starting(queue_dir):
+    """#3367: the scopes of this user's admitted jobs without --kind that systemd is still making (heavy_queue.Starting),
+    read only. A note no heavy holds is skipped: that heavy is gone."""
+    out = []
+    try:
+        names = sorted(n for n in os.listdir(queue_dir) if n.startswith('s-') and SCOPE_RE.match(n[2:]))
+    except OSError:
+        return out
+    for name in names:
+        try:
+            fd = os.open(os.path.join(queue_dir, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as e:
+            if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                out.append(name[2:])
+        finally:
+            os.close(fd)
+    return out
+
+
 def _dotted_job_kind(rule, kind):
     """The rule's job kind for a valid kind name: exact match (NAME or job-NAME), then longest matching dotted prefix
     (A.B.C -> A.B -> A, each as NAME or job-NAME), else None. Malformed names (leading/trailing dots, empty segments)
@@ -2532,6 +2555,7 @@ def read_machine(rule, where, carry, now):
         # its heavy runs. One whose heavy is gone (#2624: a cancelled CI job's) is no job: counted as a running job
         # owing its whole cost it took the slice's first-job floor and about 3 GB for a day; its memory is in the
         # machine's reading, and the sweep stops it
+        coming = starting(where['queueDir'])    # before the list: a scope made in between is in the list
         try:
             plain = sorted(n for n in os.listdir(ROOT + heavy_box) if SCOPE_RE.match(n) and n not in ticketed)
         except FileNotFoundError:
@@ -2540,6 +2564,7 @@ def read_machine(rule, where, carry, now):
             plain = []
             notes.append(f'{heavy_box} cannot be listed ({e.strerror}): plain heavy jobs not counted')
             full, tier = False, 'basic'
+        counted = set()
         for n in plain:
             demand = with_containers(host, where, heavy_box, n, scope_demand(host, f'{heavy_box}/{n}', empty))
             if demand is not False and heavy_gone(f'{heavy_box}/{n}', manager):
@@ -2547,6 +2572,12 @@ def read_machine(rule, where, carry, now):
             elif demand is not False:
                 owners.update(dict.fromkeys(scope_pids(f'{heavy_box}/{n}'), len(pieces)))
                 pieces.append({'kind': unknown_job, 'demandMb': demand, 'declaredMb': unknown_job_mb, 'scope': n})
+                running += 1
+                counted.add(n)
+        for n in coming:
+            if n not in counted:    # #3367: admitted, its scope not there yet, or made but not ready to be read (no
+                # memory.stat, no process): it owes its whole cost, as a ticket's job does then
+                pieces.append({'kind': unknown_job, 'demandMb': None, 'declaredMb': unknown_job_mb, 'scope': n})
                 running += 1
     own_jobs = running
     agent_box, seen, seen_other, untagged = None, {}, {}, []
