@@ -171,6 +171,7 @@ const notFound = (path: string) =>
 const refusalOf = (record: ProtectedRecord, folder: string) =>
   Effect.gen(function* () {
     if (record.kind === "none") return undefined;
+    if (record.kind === "free-time") return yield* record.desk.refusal;
     if (record.kind === "unreadable") return record.reason;
     yield* record.usesProjects({
       folderOf: (id) => Effect.succeed(id === APP ? folder : null),

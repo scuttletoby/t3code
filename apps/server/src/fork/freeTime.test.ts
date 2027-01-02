@@ -69,6 +69,7 @@ import { Ask, signOrder } from "./freeTimeTalk.ts";
 import { startRefusal } from "./protectedGate.ts";
 import { withProtectedRecord } from "./protectedPolicy.ts";
 import { protectedRecordOf, type ProtectedRecord } from "./protectedRecord.ts";
+import { protectedText } from "./protectedText.ts";
 import {
   LINUX_RECORD_FILE,
   type ProtectedSystem,
@@ -477,9 +478,19 @@ describe.each(HOSTS)("a T3 that was started as Free time on $kind", (host) => {
     Effect.gen(function* () {
       const record = yield* recordAt({});
       if (record.kind !== "free-time") return assert.fail(JSON.stringify(record));
+      // A text by a model, such as a title, is a start too: until the pass one is made without it.
+      const text = protectedText(
+        { serverSettings: { protectedProjects: record } } as Parameters<typeof protectedText>[0],
+        "generateThreadTitle",
+        { instanceId: ProviderInstanceId.make("codex"), model: "any" },
+        null,
+        () => Effect.succeed("plain"),
+      );
+      assert.deepStrictEqual(yield* text, { text: "plain" });
       assert.match((yield* mayStart(record))!, /first has to test/);
       assert.isTrue(yield* record.desk.pass(yield* record.desk.question));
       assert.isUndefined(yield* mayStart(record));
+      assert.isUndefined(yield* text);
       assert.isUndefined(yield* startRefusal({ protectedProjects: record }, undefined));
     }),
   );
