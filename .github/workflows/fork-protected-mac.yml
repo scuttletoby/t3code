@@ -53,7 +53,7 @@ jobs:
           - cuts setup 1/2; copies local
           - cuts setup 2/2; later
           - cuts undo; cuts repair
-          - stop; refuse
+          - stop; refuse; window
           - copies backup; signin
         include:
           - { os: macos-26-intel, part: refuse }

@@ -29,7 +29,7 @@ private let began = Date()
 private let args = Array(CommandLine.arguments.dropFirst())
 private let verb = args.first ?? ""
 
-private func answer(_ report: Report, usage: String? = nil) -> Never {
+private func answer(_ report: Report, usage: String? = nil, declined: Bool = false) -> Never {
   let first = report.faults.first
   let sentences =
     first.map { fault in
@@ -51,6 +51,7 @@ private func answer(_ report: Report, usage: String? = nil) -> Never {
     ]
     if report.faults.isEmpty, !report.drives.isEmpty { out["closed"] = true }
     if first != nil { out["closed"] = false }
+    if declined { out["declined"] = true }
     out["window"] = report.window
     out["drives"] = report.drives
     if let first { out["reason"] = ["key": first.reason.parts.key, "blanks": first.reason.parts.blanks] }
@@ -85,6 +86,42 @@ private func press(_ verb: String) -> Never {
   }
   if isatty(1) == 1 { print(said["text"] as? String ?? "Done.") } else { FileHandle.standardOutput.write(data) }
   exit(ok ? 0 : 1)
+}
+
+/// macOS's own administrator question, once, for a run without a Terminal on a Mac somebody sits at.
+private func askAdministrator() -> Never {
+  let needs = "This needs an administrator: run it with sudo."
+  var console = stat()
+  let window = stat("/dev/console", &console) == 0 && console.st_uid == getuid()
+  if isatty(1) == 1 || !window { answer(Report(setUp: exists(Place.base)), usage: needs) }
+  var command = [CommandLine.executable, verb]
+  // In a file only the person reads: every account sees the command line of a program.
+  let file = NSTemporaryDirectory() + "t3-protected-\(UUID().uuidString).json"
+  if verb == "setup" {
+    guard let data = args.count > 1 ? FileManager.default.contents(atPath: args[1]) : FileHandle.standardInput.readDataToEndOfFile(),
+      FileManager.default.createFile(atPath: file, contents: data, attributes: [.posixPermissions: 0o600])
+    else { answer(Report(setUp: exists(Place.base)), usage: "The request cannot be used: file.") }
+    command.append(file)
+  }
+  let quoted = command.map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }.joined(separator: " ")
+  let asked = run(
+    "/usr/bin/osascript",
+    [
+      "-e", "on run {command, why}",
+      "-e", "do shell script command with prompt why with administrator privileges without altering line endings",
+      "-e", "end run", quoted + " || true",
+      verb == "setup" ? "T3 Code wants to protect your project on this Mac." : "T3 Code wants to end the protection of your projects on this Mac.",
+    ])
+  unlink(file)
+  if asked.status == 0, let said = try? JSONSerialization.jsonObject(with: asked.out) as? [String: Any] {
+    FileHandle.standardOutput.write(asked.out)
+    exit(said["ok"] as? Bool == true ? 0 : 1)
+  }
+  // -128: the person closed the question. Anything else: it could not be asked here.
+  if asked.err.contains("(-128)") {
+    answer(Report(setUp: exists(Place.base)), usage: "Nothing was changed: nobody said yes to the administrator question.", declined: true)
+  }
+  answer(Report(setUp: exists(Place.base)), usage: needs)
 }
 
 /// Hidden verbs, run as the account: root drops to it first and cannot come back.
@@ -167,7 +204,7 @@ guard ["setup", "check", "repair", "stop", "start", "undo", "button"].contains(v
 }
 if geteuid() != 0 {
   if FreeTime.buttons.contains(verb) { press(verb) }
-  answer(Report(setUp: exists(Place.base)), usage: "This needs an administrator: run it with sudo.")
+  askAdministrator()
 }
 // The administrator question of a window gives root's rights but not its number.
 guard setgid(0) == 0, setuid(0) == 0 else { exit(77) }
