@@ -8,6 +8,7 @@ import {
   EnvironmentId,
   type FreeTimeEntry,
   type ProtectedReason,
+  protectedReasonText,
   type ProtectedSide,
 } from "@t3tools/contracts";
 import { hostKeyThumbprint } from "@t3tools/shared/hostRequest";
@@ -20,6 +21,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -53,7 +55,7 @@ export interface FreeTimePart extends Pick<ProtectedPart, "repair" | "stop"> {
 
 export type FreeTimeState =
   /** No good test yet, or Free time does not answer yet. Without a pass it starts nothing. */
-  | { readonly state: "waiting" }
+  | { readonly state: "waiting"; readonly reason?: ProtectedReason | undefined }
   | { readonly state: "running" }
   /** The system saw that nothing of it runs. */
   | { readonly state: "stopped"; readonly reason: ProtectedReason }
@@ -67,6 +69,8 @@ export interface FreeTimeControl {
   readonly test: Effect.Effect<ProtectedReason | undefined>;
   readonly state: Ref.Ref<FreeTimeState>;
   readonly side: SubscriptionRef.SubscriptionRef<ProtectedSide | undefined>;
+  /** One at a time writes the list of names. */
+  readonly naming: Semaphore.Semaphore;
 }
 
 export const makeControl = Effect.fn("FreeTimeKeeper.makeControl")(function* (
@@ -78,16 +82,23 @@ export const makeControl = Effect.fn("FreeTimeKeeper.makeControl")(function* (
     test,
     state: yield* Ref.make<FreeTimeState>({ state: "waiting" }),
     side: yield* SubscriptionRef.make<ProtectedSide | undefined>(undefined),
+    naming: yield* Semaphore.make(1),
   };
 });
 
 /** The next test comes early enough for one that fails to be repeated before the pass runs out. */
 const NEXT_TEST: Duration.Input = "10 minutes";
 const NEXT_TRY: Duration.Input = "1 minute";
+/**
+ * Each question to the system ends after this, answered or not. A test, its repair, the test after it
+ * and the stop together still end before a pass from the round before runs out.
+ */
+const PATIENCE: Duration.Input = "1 minute";
 /** A start that took longer than this needs a new test: the pass is for what is true now. */
 const TEST_COUNTS_MS = 30_000;
 const KNOWN = "free-time-entries";
 const KNOWN_MOST = 8;
+const NOT_FINISHED: ProtectedReason = { key: "test-not-finished" };
 
 const Entries = Schema.fromJsonString(
   Schema.Array(Schema.Struct({ environmentId: EnvironmentId, key: Schema.String })),
@@ -96,6 +107,27 @@ const decodeEntries = Schema.decodeEffect(Entries);
 const encodeEntries = Schema.encodeSync(Entries);
 const encodeAsk = Schema.encodeSync(Schema.fromJsonString(Ask));
 const decodeAnswer = Schema.decodeUnknownOption(Schema.fromJsonString(Answer));
+
+/** The system's answer, or what came instead: a fault, or nothing in time. */
+const answerOf = <A, R>(asked: Effect.Effect<A, never, R>) =>
+  asked.pipe(
+    Effect.timeoutOption(PATIENCE),
+    Effect.map(
+      Option.match({
+        onNone: () => ({ fault: "no answer in time" as unknown }),
+        onSome: (answer) => ({ answer }),
+      }),
+    ),
+    Effect.catchCause((cause) => Effect.succeed({ fault: cause as unknown })),
+  );
+
+/** The same, where the fault goes into the log. */
+const answerTo = <A, R>(what: string, asked: Effect.Effect<A, never, R>) =>
+  Effect.tap(answerOf(asked), (got) =>
+    "fault" in got
+      ? Effect.logWarning("The system did not answer Work.", { what, fault: got.fault })
+      : Effect.void,
+  );
 
 const askFor = Effect.fn("FreeTimeKeeper.ask")(function* (
   part: FreeTimePart,
@@ -132,60 +164,109 @@ const give = Effect.fn("FreeTimeKeeper.give")(function* (part: FreeTimePart, ord
       );
 });
 
-/** The T3s known to be Free time, from Work's own folder. One that is unreadable counts as empty. */
+/**
+ * The T3s known to be Free time, from Work's own folder. A missing list is empty; undefined is one
+ * that cannot be read, and whose names must not be written over.
+ */
 const readKnown = Effect.gen(function* () {
   const stored = yield* (yield* ServerSecretStore.ServerSecretStore).get(KNOWN);
   if (Option.isNone(stored)) return [];
   return yield* decodeEntries(new TextDecoder().decode(stored.value));
-}).pipe(Effect.orElseSucceed((): ReadonlyArray<FreeTimeEntry> => []));
+}).pipe(Effect.orElseSucceed((): ReadonlyArray<FreeTimeEntry> | undefined => undefined));
 
 /**
  * Work's statement to the person's devices. An account that was made again has a new T3; the old
- * one stays named, as it may still be in the person's list. Written before it is told.
+ * one stays named, as it may still be in the person's list. Its agents can show a new one at any time,
+ * so no name ever makes room for another. Written before it is told. Returns why `found` has no name:
+ * then it gets no pass and no link.
  */
-const remember = Effect.fn("FreeTimeKeeper.remember")(function* (
+const remember = Effect.fn("FreeTimeKeeper.remember")(
+  function* (
+    control: FreeTimeControl,
+    found?: FreeTimeEntry,
+  ): Effect.fn.Return<
+    ProtectedReason | undefined,
+    ServerSecretStore.SecretStoreError,
+    EnvironmentSigningKey | ServerSecretStore.ServerSecretStore
+  > {
+    const key = hostKeyThumbprint((yield* EnvironmentSigningKey).publicKey);
+    if (key === null) return yield* Effect.die("Work cannot read its own key");
+    const before = yield* SubscriptionRef.get(control.side);
+    // What was told counts, whatever happened to the file since.
+    const known = before?.side === "work" ? before.freeTime : yield* readKnown;
+    if (known === undefined) return { key: "free-time-list-unreadable" };
+    const isFound = (entry: FreeTimeEntry | undefined) =>
+      entry?.environmentId === found?.environmentId && entry?.key === found?.key;
+    if (found !== undefined && known.length >= KNOWN_MOST && !known.some(isFound)) {
+      return { key: "free-time-list-full", blanks: { count: String(KNOWN_MOST) } };
+    }
+    const entries =
+      found === undefined || isFound(known[0])
+        ? known
+        : [
+            { environmentId: found.environmentId, key: found.key },
+            ...known.filter((entry) => !isFound(entry)),
+          ];
+    if (entries !== known) {
+      yield* (yield* ServerSecretStore.ServerSecretStore).set(
+        KNOWN,
+        new TextEncoder().encode(encodeEntries(entries)),
+      );
+    }
+    if (before === undefined || entries !== known) {
+      yield* SubscriptionRef.set(control.side, { side: "work", key, freeTime: entries });
+    }
+    return undefined;
+  },
+  (remembered, control) => control.naming.withPermit(remembered),
+);
+
+/** Without a pass for now. A reason is logged when it is a new one, not at each try. */
+const wait = Effect.fn("FreeTimeKeeper.wait")(function* (
   control: FreeTimeControl,
-  found?: FreeTimeEntry,
+  reason?: ProtectedReason,
 ) {
-  const known = yield* readKnown;
-  const entries =
-    found === undefined ||
-    (known[0]?.environmentId === found.environmentId && known[0].key === found.key)
-      ? known
-      : [
-          { environmentId: found.environmentId, key: found.key },
-          ...known.filter(({ environmentId }) => environmentId !== found.environmentId),
-        ].slice(0, KNOWN_MOST);
-  if (entries !== known) {
-    yield* (yield* ServerSecretStore.ServerSecretStore).set(
-      KNOWN,
-      new TextEncoder().encode(encodeEntries(entries)),
-    );
+  const before = yield* Ref.getAndSet(
+    control.state,
+    reason === undefined ? { state: "waiting" } : { state: "waiting", reason },
+  );
+  if (reason === undefined || (before.state === "waiting" && before.reason?.key === reason.key)) {
+    return;
   }
-  const key = hostKeyThumbprint((yield* EnvironmentSigningKey).publicKey);
-  const before = yield* SubscriptionRef.get(control.side);
-  if (key === null || (before !== undefined && entries === known)) return;
-  yield* SubscriptionRef.set(control.side, { side: "work", key, freeTime: entries });
+  yield* Effect.logWarning("Free time gets no pass.", { reason: protectedReasonText(reason) });
 });
+
+const isStopped = (got: object) =>
+  "answer" in got &&
+  typeof got.answer === "object" &&
+  got.answer !== null &&
+  "stopped" in got.answer;
 
 const stop = Effect.fn("FreeTimeKeeper.stop")(function* (
   control: FreeTimeControl,
   reason: ProtectedReason,
 ) {
-  const answer = yield* control.part.stop;
-  const stopped = "stopped" in answer;
+  const got = yield* answerOf(control.part.stop);
+  const stopped = isStopped(got);
   yield* Ref.set(control.state, { state: stopped ? "stopped" : "stop-not-confirmed", reason });
   yield* Effect.logWarning(
     stopped ? "Free time was stopped." : "Free time could not be stopped. Restart the computer.",
-    { reason: reason.key, ...(stopped ? {} : { detail: answer.detail ?? answer.error }) },
+    { reason: reason.key, ...(stopped ? {} : { got }) },
   );
 });
 
-/** A test; when it is not good, one repair and the test again. */
+/**
+ * A test; when it is not good, one repair and the test again. A test without an answer is a bad one
+ * too, with nothing to repair: nobody knows then whether the folders are closed.
+ */
 const testAndRepair = Effect.fn("FreeTimeKeeper.test")(function* (control: FreeTimeControl) {
-  if ((yield* control.test) === undefined) return undefined;
-  yield* control.part.repair;
-  return yield* control.test;
+  const test = Effect.map(answerTo("test", control.test), (got) =>
+    "answer" in got ? got.answer : NOT_FINISHED,
+  );
+  const first = yield* test;
+  if (first === undefined || first === NOT_FINISHED) return first;
+  yield* answerTo("repair", control.part.repair);
+  return yield* test;
 });
 
 /** One round: test, start, pass. Returns when the next one is due. */
@@ -199,8 +280,9 @@ export const keepOnce = Effect.fn("FreeTimeKeeper.keepOnce")(function* (control:
   }
   let who = yield* askWho(part);
   if (who === undefined) {
-    yield* Ref.set(control.state, { state: "waiting" });
-    if (!(yield* part.start)) return NEXT_TRY;
+    yield* wait(control);
+    const started = yield* answerTo("start", part.start);
+    if (!("answer" in started) || !started.answer) return NEXT_TRY;
     // The account and its T3 need a while: wait for the answer, not for a clock.
     who = yield* askWho(part).pipe(
       Effect.repeat({
@@ -218,48 +300,73 @@ export const keepOnce = Effect.fn("FreeTimeKeeper.keepOnce")(function* (control:
       }
     }
   }
-  yield* remember(control, who);
+  const unnamed = yield* remember(control, who);
+  if (unnamed !== undefined) {
+    yield* wait(control, unnamed);
+    return NEXT_TRY;
+  }
   const answer = yield* give(part, { do: "pass", question: who.question });
   const passed = answer !== undefined && "done" in answer && answer.done === "pass";
-  yield* Ref.set(control.state, { state: passed ? "running" : "waiting" });
-  return passed ? NEXT_TEST : NEXT_TRY;
+  if (!passed) {
+    yield* wait(control);
+    return NEXT_TRY;
+  }
+  yield* Ref.set(control.state, { state: "running" });
+  return NEXT_TEST;
 });
 
 /** Asked when Work stops for any reason: Free time has nobody then who would test. */
 const CLOSING: ProtectedReason = { key: "check-old", blanks: { time: "the end of Work" } };
 
 /** As long as Work runs. Ends with Free time stopped. */
-export const keep = Effect.fn("FreeTimeKeeper.keep")(function* (control: FreeTimeControl) {
-  yield* Effect.addFinalizer(() =>
-    stop(control, CLOSING).pipe(Effect.timeoutOption("60 seconds"), Effect.asVoid),
-  );
-  yield* remember(control).pipe(Effect.ignoreCause({ log: "Warn" }));
-  while (true) {
-    const next = yield* keepOnce(control).pipe(
-      // A fault in here is no good test.
-      Effect.catchCause((cause) =>
-        Effect.logWarning("Work could not keep Free time; its pass is not renewed.", {
-          cause,
-        }).pipe(Effect.as(NEXT_TRY)),
-      ),
-    );
-    yield* control.part.changed.pipe(Effect.timeoutOption(next));
-  }
-});
+export const keep = Effect.fn("FreeTimeKeeper.keep")(
+  function* (control: FreeTimeControl) {
+    while (true) {
+      // The names first, also of a Free time that will not run. Nothing new once they are told.
+      yield* remember(control).pipe(Effect.ignoreCause({ log: "Warn" }));
+      const next = yield* keepOnce(control).pipe(
+        // The test was good; what failed after it, such as writing the list, only ends the pass.
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Work could not keep Free time; its pass is not renewed.", {
+            cause,
+          }).pipe(Effect.andThen(wait(control)), Effect.as(NEXT_TRY)),
+        ),
+      );
+      yield* control.part.changed.pipe(
+        Effect.timeoutOption(next),
+        // Nobody would say that a file arrived: test more often.
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Work is not told of new files in the protected projects.", {
+            cause,
+          }).pipe(Effect.andThen(Effect.sleep(NEXT_TRY))),
+        ),
+      );
+    }
+  },
+  // After the last round, so that no start comes behind it.
+  (kept, control) => Effect.ensuring(kept, stop(control, CLOSING)),
+);
 
-/** Work cannot use its record: what an earlier Work started has nobody who tests. */
+/**
+ * Work cannot use its record, or a setup was cut off: what an earlier Work started has nobody who
+ * tests. It tries until the system saw it stopped.
+ */
 export const stopLeftOver = Effect.fn("FreeTimeKeeper.stopLeftOver")(function* (
   part: Pick<FreeTimePart, "stop">,
 ) {
-  const stopped = yield* part.stop.pipe(
-    Effect.map((answer) => "stopped" in answer),
-    Effect.repeat({
-      schedule: Schedule.spaced(NEXT_TRY),
-      times: 5,
-      until: (done) => done,
-    }),
-  );
-  if (!stopped) yield* Effect.logWarning("Free time could not be stopped. Restart the computer.");
+  let told = false;
+  while (true) {
+    const got = yield* answerOf(part.stop);
+    if (isStopped(got)) return;
+    if (!told) {
+      yield* Effect.logWarning(
+        "Free time could not be stopped. Restart the computer. T3 goes on trying.",
+        { got },
+      );
+    }
+    told = true;
+    yield* Effect.sleep(NEXT_TRY);
+  }
 });
 
 /**
@@ -281,7 +388,8 @@ export const connectFreeTime = Effect.fn("FreeTimeKeeper.connect")(function* (
   const who = yield* askWho(control.part);
   if (who === undefined) return undefined;
   // Named as Free time first: it must not show up on a device without its word.
-  yield* remember(control, who);
+  const unnamed = yield* remember(control, who);
+  if (unnamed !== undefined) return { refused: protectedReasonText(unnamed) };
   const answer = yield* give(control.part, { do: "connect", question: who.question, address });
   if (answer === undefined) return undefined;
   if ("refused" in answer) return answer;

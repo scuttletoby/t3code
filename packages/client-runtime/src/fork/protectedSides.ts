@@ -1,8 +1,9 @@
 /**
  * Fork: which machine is "Work" and which one is its "Free time". The agents of Free time own their
  * T3, so nothing it says about itself counts for it: only Work's own statement makes a machine Free
- * time, and a machine is called Work only when the one it names agrees. The word goes into the
- * machine's name, so every question, list and notice that shows the name carries it.
+ * time, and a machine is called Work only when the one it names agrees. A machine that any other one
+ * calls Free time never has its plain name. The word goes into the machine's name, so every question,
+ * list and notice that shows the name carries it.
  */
 import type { EnvironmentId, ProtectedSide, ServerConfig } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -17,7 +18,7 @@ interface Machine {
 }
 
 const freeTimeName = (label: string) => `${label} - Free time`;
-/** Two machines that each call the other one Free time: one lies, and this cannot tell which. */
+/** The machines contradict each other: one lies, and this cannot tell which. */
 const unclear = (label: string) => `${label} - Free time or Work, not known which`;
 
 /** The names that differ from the machines' own. Empty while no machine has a protected project. */
@@ -38,6 +39,16 @@ const sideNames = (
       const side = machines.get(target.environmentId)?.side;
       return side?.side === "free-time" && side.key === target.key && side.work === key;
     });
+  /**
+   * The Free time of one computer can answer with the environment of another computer, but only with
+   * its own key. Nothing tells this device a machine's key but the machine; it may be away, too.
+   */
+  const hasItsKey = ({ targets }: (typeof claims)[number], id: EnvironmentId) => {
+    const key = machines.get(id)?.side?.key;
+    return targets.some(
+      (target) => target.environmentId === id && (key === undefined || target.key === key),
+    );
+  };
   for (const [id, { label, side }] of machines) {
     const own = claims.find((claim) => claim.id === id);
     const isWork = own !== undefined && agreed(own);
@@ -46,10 +57,11 @@ const sideNames = (
       names.set(id, unclear(label));
       continue;
     }
-    // What a machine says that is itself called Free time does not count.
-    const work = by.find((claim) => claimsOn(claim.id).length === 0);
+    // Enough for the plain word: one that is not itself called Free time names it, with its own key.
+    const work = by.find((claim) => claimsOn(claim.id).length === 0 && hasItsKey(claim, id));
     if (work !== undefined) names.set(id, freeTimeName(work.label));
     else if (side?.side === "free-time") names.set(id, freeTimeName(label));
+    else if (by.length > 0) names.set(id, unclear(label));
     else if (isWork) names.set(id, `${label} - Work`);
   }
   return names;

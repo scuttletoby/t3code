@@ -12,6 +12,8 @@ import {
   PROTECTED_RECORD_ORGANIZATION,
   type ProtectedHostKind,
   type ProtectedReason,
+  protectedReasonText,
+  type ProtectedSide,
   ProviderDriverKind,
   ProviderInstanceId,
 } from "@t3tools/contracts";
@@ -24,8 +26,10 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -54,6 +58,7 @@ import {
   keep,
   keepOnce,
   makeControl,
+  stopLeftOver,
 } from "./freeTimeKeeper.ts";
 import {
   makeDesk,
@@ -116,24 +121,31 @@ const computer = Effect.gen(function* () {
     repairs: false,
     stops: true,
     starts: true,
+    /** In place of the system's own answer: one that never comes, or a fault. */
+    test: undefined as Effect.Effect<never> | undefined,
+    repair: undefined as Effect.Effect<never> | undefined,
+    start: undefined as Effect.Effect<never> | undefined,
+    stop: undefined as Effect.Effect<never> | undefined,
     /** Free time's T3, from its start to its stop. */
     desk: undefined as ReturnType<typeof makeDesk> | undefined,
     free,
   };
+  const step = <A>(name: "test" | "repair" | "start" | "stop", answer: () => A) =>
+    Effect.suspend((): Effect.Effect<A> => {
+      log.push(name);
+      return now[name] ?? Effect.sync(answer);
+    });
   const part: FreeTimePart = {
-    repair: Effect.sync(() => {
-      log.push("repair");
+    repair: step("repair", () => {
       if (now.repairs) now.open = undefined;
       return { closed: false as const };
     }),
-    start: Effect.sync(() => {
-      log.push("start");
+    start: step("start", () => {
       if (!now.starts) return false;
       now.desk ??= makeDesk(workKey);
       return true;
     }),
-    stop: Effect.sync(() => {
-      log.push("stop");
+    stop: step("stop", () => {
       if (!now.stops) return { closed: false as const };
       now.desk = undefined;
       return { stopped: true as const };
@@ -149,10 +161,7 @@ const computer = Effect.gen(function* () {
   };
   const control = yield* makeControl(
     part,
-    Effect.sync(() => {
-      log.push("test");
-      return now.open;
-    }),
+    step("test", () => now.open),
   );
   const refusal = Effect.suspend(() => now.desk?.refusal ?? Effect.succeed("not running"));
   const round = keepOnce(control).pipe(Effect.provideContext(work));
@@ -208,15 +217,131 @@ describe("the order", () => {
     }),
   );
 
+  for (const [what, answer] of [
+    ["never answers", Effect.never],
+    ["ends with a fault", Effect.die("broken")],
+  ] as const) {
+    it.effect(`takes a test that ${what} for a bad one`, () =>
+      Effect.gen(function* () {
+        const { control, log, now, refusal, round } = yield* computer;
+        yield* round;
+        now.test = answer;
+        const ends = yield* Effect.forkChild(round);
+        yield* TestClock.adjust("1 minute");
+        assert.strictEqual(yield* Fiber.join(ends), "1 minute");
+        assert.deepStrictEqual(log, ["test", "start", "test", "stop"]);
+        assert.strictEqual(yield* refusal, "not running");
+        assert.deepStrictEqual(yield* Ref.get(control.state), {
+          state: "stopped",
+          reason: { key: "test-not-finished" },
+        });
+        // The next good test lets it run again.
+        now.test = undefined;
+        assert.strictEqual(yield* round, "10 minutes");
+        assert.isUndefined(yield* refusal);
+      }),
+    );
+
+    it.effect(`does not wait for a repair, a start or a stop that ${what}`, () =>
+      Effect.gen(function* () {
+        const { control, log, now, round } = yield* computer;
+        now.start = answer;
+        const started = yield* Effect.forkChild(round);
+        yield* TestClock.adjust("1 minute");
+        assert.strictEqual(yield* Fiber.join(started), "1 minute");
+        assert.strictEqual((yield* Ref.get(control.state)).state, "waiting");
+
+        log.length = 0;
+        now.open = OPEN;
+        now.repair = answer;
+        now.stop = answer;
+        const stopped = yield* Effect.forkChild(round);
+        yield* TestClock.adjust("1 minute");
+        yield* TestClock.adjust("1 minute");
+        assert.strictEqual(yield* Fiber.join(stopped), "1 minute");
+        assert.deepStrictEqual(log, ["test", "repair", "test", "stop"]);
+        assert.deepStrictEqual(yield* Ref.get(control.state), {
+          state: "stop-not-confirmed",
+          reason: OPEN,
+        });
+      }),
+    );
+  }
+
+  it.effect("goes on testing when nobody can say any more that a file arrived", () =>
+    Effect.gen(function* () {
+      const { log, part, rounds, work } = yield* computer;
+      const control = yield* makeControl(
+        {
+          ...part,
+          changed: Effect.andThen(Queue.offer(rounds, undefined), Effect.die("broken")),
+        },
+        Effect.undefined,
+      );
+      const scope = yield* Scope.make();
+      yield* keep(control).pipe(Effect.provideContext(work), Effect.forkIn(scope));
+      yield* Queue.take(rounds);
+      yield* TestClock.adjust("1 minute");
+      yield* Queue.take(rounds);
+      yield* Scope.close(scope, Exit.void);
+      assert.deepStrictEqual(log, ["start", "stop"]);
+    }),
+  );
+
+  it.effect("starts nothing after the stop at Work's end", () =>
+    Effect.gen(function* () {
+      const { control, log, now, work } = yield* computer;
+      const testing = yield* Queue.unbounded<void>();
+      now.test = Effect.andThen(Queue.offer(testing, undefined), Effect.never);
+      const scope = yield* Scope.make();
+      yield* keep(control).pipe(
+        Effect.provideContext(work),
+        Effect.onExit(() => Effect.sync(() => log.push("the keeper's end"))),
+        Effect.forkIn(scope),
+      );
+      yield* Queue.take(testing);
+      now.stop = Effect.never;
+      const closed = yield* Effect.forkChild(Scope.close(scope, Exit.void));
+      yield* TestClock.adjust("1 minute");
+      yield* Fiber.join(closed);
+      // It waited for the keeper first, and the stop that never answers holds nothing up.
+      assert.deepStrictEqual(log, ["test", "stop", "the keeper's end"]);
+      assert.strictEqual((yield* Ref.get(control.state)).state, "stop-not-confirmed");
+    }),
+  );
+
+  it.effect("goes on stopping what an earlier Work left, and says it once", () =>
+    Effect.gen(function* () {
+      const { log, now, part } = yield* computer;
+      const said: Array<unknown> = [];
+      const listener = Logger.make(({ message }) => {
+        said.push(message);
+      });
+      now.stops = false;
+      const ends = yield* stopLeftOver(part).pipe(
+        Effect.provide(Logger.layer([listener])),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("30 minutes");
+      assert.strictEqual(log.length, 31);
+      now.stop = Effect.die("broken");
+      yield* TestClock.adjust("1 minute");
+      now.stop = Effect.never;
+      yield* TestClock.adjust("1 minute");
+      assert.strictEqual(said.length, 1);
+      now.stop = undefined;
+      now.stops = true;
+      yield* TestClock.adjust("2 minutes");
+      yield* Fiber.join(ends);
+      assert.strictEqual(log.length, 34);
+    }),
+  );
+
   it.effect("renews the pass for as long as Work runs, and ends with Free time stopped", () =>
     Effect.gen(function* () {
       const { control, log, now, refusal, rounds, work } = yield* computer;
       const scope = yield* Scope.make();
-      yield* keep(control).pipe(
-        Effect.provideContext(work),
-        Effect.forkIn(scope),
-        Effect.provideService(Scope.Scope, scope),
-      );
+      yield* keep(control).pipe(Effect.provideContext(work), Effect.forkIn(scope));
       yield* Queue.take(rounds);
       for (let round = 0; round < 6; round += 1) {
         assert.isUndefined(yield* refusal);
@@ -315,11 +440,7 @@ describe("which one is Free time", () => {
       now.open = OPEN;
       const again = yield* makeControl(part, Effect.succeed(OPEN));
       const scope = yield* Scope.make();
-      yield* keep(again).pipe(
-        Effect.provideContext(work),
-        Effect.forkIn(scope),
-        Effect.provideService(Scope.Scope, scope),
-      );
+      yield* keep(again).pipe(Effect.provideContext(work), Effect.forkIn(scope));
       const told = yield* SubscriptionRef.changes(again.side).pipe(
         Stream.filter((value) => value !== undefined),
         Stream.runHead,
@@ -337,6 +458,107 @@ describe("which one is Free time", () => {
         after?.side === "work" ? after.freeTime.map(({ environmentId }) => environmentId) : [],
         [EnvironmentId.make("env-free-2"), FREE],
       );
+    }),
+  );
+
+  const list = (one: T3) => {
+    const store = Context.get(one, ServerSecretStore.ServerSecretStore);
+    return {
+      read: store
+        .get("free-time-entries")
+        .pipe(Effect.map(Option.map((bytes) => new TextDecoder().decode(bytes)))),
+      write: (text: string) => store.set("free-time-entries", new TextEncoder().encode(text)),
+    };
+  };
+  const named = (side: ProtectedSide | undefined) =>
+    side?.side === "work" ? side.freeTime.map(({ environmentId }) => `${environmentId}`) : [];
+
+  it.effect("stays Free time, however many others it shows afterwards", () =>
+    Effect.gen(function* () {
+      const { control, free, now, refusal, round, work, workKey } = yield* computer;
+      // The person approves this one.
+      const ask = connectFreeTime(control, "me@example.test").pipe(Effect.provideContext(work));
+      yield* round;
+      yield* ask;
+      for (let other = 1; other <= 8; other += 1) {
+        now.desk = makeDesk(workKey);
+        now.free = yield* t3(EnvironmentId.make(`env-other-${other}`));
+        yield* round;
+      }
+      assert.include(named(yield* SubscriptionRef.get(control.side)), FREE);
+
+      // There is no room for the last one: no pass, no link, and the reason.
+      const full = { key: "free-time-list-full", blanks: { count: "8" } } as const;
+      assert.match((yield* refusal)!, /first has to test/);
+      assert.deepStrictEqual(yield* Ref.get(control.state), { state: "waiting", reason: full });
+      assert.deepStrictEqual(yield* ask, { refused: protectedReasonText(full) });
+      assert.notInclude(named(yield* SubscriptionRef.get(control.side)), "env-other-8");
+
+      // One that is known may still work, and no name was lost for it.
+      now.free = free;
+      yield* round;
+      assert.isUndefined(yield* refusal);
+      const kept = Option.getOrThrow(yield* list(work).read);
+      assert.strictEqual(JSON.parse(kept).length, 8);
+    }),
+  );
+
+  it.effect("keeps its entry when another key comes with its name, or two come at once", () =>
+    Effect.gen(function* () {
+      const { control, now, part, round, work, workKey } = yield* computer;
+      yield* round;
+      now.free = yield* t3(FREE);
+      yield* round;
+      const others = [
+        yield* t3(EnvironmentId.make("env-a")),
+        yield* t3(EnvironmentId.make("env-b")),
+      ];
+      const desk = makeDesk(workKey);
+      yield* Effect.forEach(
+        others,
+        (other) => {
+          const ask = (question: string) =>
+            answerAsk(desk, decodeAsk(question)).pipe(
+              Effect.map((answer) => JSON.stringify(answer)),
+              Effect.provideContext(other),
+            );
+          return connectFreeTime({ ...control, part: { ...part, ask } }, "me@example.test");
+        },
+        { concurrency: 2 },
+      ).pipe(Effect.provideContext(work));
+      assert.sameMembers(named(yield* SubscriptionRef.get(control.side)), [
+        "env-a",
+        "env-b",
+        FREE,
+        FREE,
+      ]);
+    }),
+  );
+
+  it.effect("is never lost because the list could not be read", () =>
+    Effect.gen(function* () {
+      const { control, now, part, refusal, round, work } = yield* computer;
+      yield* round;
+      const good = Option.getOrThrow(yield* list(work).read);
+      for (const broken of ["", good.slice(0, -4)]) {
+        yield* list(work).write(broken);
+        now.desk = undefined;
+        const again = yield* makeControl(part, Effect.undefined);
+        assert.strictEqual(yield* keepOnce(again).pipe(Effect.provideContext(work)), "1 minute");
+        assert.deepStrictEqual(yield* Ref.get(again.state), {
+          state: "waiting",
+          reason: { key: "free-time-list-unreadable" },
+        });
+        assert.isDefined(yield* refusal);
+        assert.strictEqual(Option.getOrThrow(yield* list(work).read), broken);
+        // It can be read again: nothing is lost, and it works.
+        yield* list(work).write(good);
+        now.free = yield* t3(EnvironmentId.make("env-new"));
+        yield* keepOnce(again).pipe(Effect.provideContext(work));
+        assert.deepStrictEqual(named(yield* SubscriptionRef.get(again.side)), ["env-new", FREE]);
+        assert.isUndefined(yield* refusal);
+      }
+      assert.deepStrictEqual(named(yield* SubscriptionRef.get(control.side)), [FREE]);
     }),
   );
 

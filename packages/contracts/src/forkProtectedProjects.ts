@@ -157,6 +157,16 @@ export const PROTECTED_REASONS = {
     text: "The last test was at {time}. T3 could not repeat it.",
     repair: "test-again",
   },
+  "test-not-finished": {
+    text: "T3 could not finish its test of the protected projects.",
+    repair: "test-again",
+  },
+  "free-time-list-full": {
+    text: "{count} different T3s have answered as Free time here, and T3 can keep no more names. It lets no new one work.",
+  },
+  "free-time-list-unreadable": {
+    text: "T3 cannot read its list of the T3s that were Free time here. It lets none of them work.",
+  },
   "stop-not-confirmed": { text: "T3 could not stop Free time. Restart the computer." },
   "not-set-up-here": {
     text: "This project is protected on {machine}, not here.",

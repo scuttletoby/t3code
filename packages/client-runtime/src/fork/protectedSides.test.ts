@@ -82,14 +82,48 @@ describe("the names of Work and Free time", () => {
   });
 
   it("carry Free time also when it denies it, says nothing, or calls another machine so", () => {
-    for (const said of [undefined, work("key-f"), work("key-f", "laptop")]) {
+    for (const [said, laptop] of [
+      [undefined, "Laptop"],
+      [work("key-f"), "Laptop"],
+      // A machine that is itself called Free time may be right about another one.
+      [work("key-f", "laptop"), "Laptop - Free time or Work, not known which"],
+    ] as const) {
       const { names } = namesOf({
         w: ["Office server", work("key-w", "f")],
         f: ["My Work", said],
         laptop: ["Laptop"],
       });
-      expect(names).toEqual(["Office server", "Office server - Free time", "Laptop"]);
+      expect(names).toEqual(["Office server", "Office server - Free time", laptop]);
     }
+  });
+
+  it("are not lost when one computer's Free time answers with another computer's name", () => {
+    const unknown = /Free time or Work, not known which$/;
+    // Work on W saw its Free time f prove its own key under the name of L, which has a Free time g.
+    const misled: ProtectedSide = {
+      side: "work",
+      key: "key-w",
+      freeTime: [{ environmentId: id("l"), key: "key-f" }],
+    };
+    for (const said of [undefined, work("key-g"), work("key-g", "l")]) {
+      const { names } = namesOf({
+        w: ["Office server", misled],
+        l: ["Lab", work("key-l", "g")],
+        g: ["My Work", said],
+      });
+      expect(names[0]).toBe("Office server");
+      expect(names[1]).toMatch(/^Lab - /);
+      expect(names[1]).toMatch(unknown);
+      expect(names[2]).toMatch(unknown);
+    }
+    // One that says it itself keeps the plain word.
+    expect(
+      namesOf({
+        w: ["Office server", misled],
+        l: ["Lab", work("key-l", "g")],
+        g: ["Lab", freeTime("key-g", "key-l")],
+      }).names,
+    ).toEqual(["Office server", "Lab - Free time or Work, not known which", "Lab - Free time"]);
   });
 
   it("never say Work for a machine that only claims it", () => {
