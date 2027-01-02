@@ -1,16 +1,22 @@
 /**
  * Fork: a slot filler start under an idle parent goes under the parent's last ended run, so it needs no
- * message to the parent and no turn of it. Only the filler's route sets FillerStart; an agent's own call
- * still needs an active run. Imports no orchestration service (no import cycle).
+ * message to the parent and no turn of it. So does the message that lets a child make-room stopped go on.
+ * Only the filler's route sets FillerStart; an agent's own call still needs an active run. Imports no
+ * orchestration service (no import cycle).
  */
-import type { OrchestrationV2Run, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2Run,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import type * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 
-/** Only the route sets this. A linked start identifies the parent whose ended run may own this call. */
+/** Only the route sets this. A linked start, and a message to a child, identify the parent whose ended run may own this call. */
 export const FillerStart = Context.Reference<boolean | ThreadId>(
   "t3/fork/fillerParentRun/FillerStart",
   {
@@ -32,7 +38,10 @@ export interface StopReads<E> {
  * or whose results were disposed of, so such a run never takes a start. Stopping an idle thread leaves its
  * last run `completed` and only adds a stop request, which the record refuses too (hasRunInterruptRequest).
  */
-const takesStart = <E>(store: StopReads<E>, run: OrchestrationV2Run): Effect.Effect<boolean, E> =>
+export const takesStart = <E>(
+  store: StopReads<E>,
+  run: OrchestrationV2Run,
+): Effect.Effect<boolean, E> =>
   (run.status === "completed" || run.status === "failed") &&
   run.rootNodeId !== null &&
   (run.delegatedCompletion === undefined || run.delegatedCompletion.disposition === "open")
@@ -74,3 +83,40 @@ export const endedRun = <E>(
         )
       : Effect.succeed([]),
   );
+
+type RunReads<E> = StopReads<E> & {
+  readonly getThreadRecords: (
+    threadId: ThreadId,
+    fields: ReadonlyArray<"runs">,
+  ) => Effect.Effect<ProjectionStore.ProjectionRecords<"runs">, E>;
+};
+
+/**
+ * Where a check wants the sender's active run: the message of the filler's route to that parent's own child also goes
+ * with an ended run the child can report to. Any other sender gets the check's answer.
+ */
+export const orEndedRun =
+  <EStore>(
+    store: RunReads<EStore>,
+    sender: { readonly thread: OrchestrationV2AppThread } | undefined,
+  ) =>
+  <E>(check: Effect.Effect<void, E>): Effect.Effect<void, E> =>
+    Effect.catch(check, (failure) =>
+      Effect.gen(function* () {
+        const thread = sender?.thread;
+        const start = yield* FillerStart;
+        if (
+          thread === undefined ||
+          start !== thread.id ||
+          thread.archivedAt !== null ||
+          thread.deletedAt !== null
+        ) {
+          return yield* Effect.fail(failure);
+        }
+        const found = yield* store.getThreadRecords(thread.id, ["runs"]).pipe(
+          Effect.flatMap(({ runs }) => endedRun(store, runs, thread.providerInstanceId)),
+          Effect.orElseSucceed(() => []),
+        );
+        if (found.length === 0) return yield* Effect.fail(failure);
+      }),
+    );

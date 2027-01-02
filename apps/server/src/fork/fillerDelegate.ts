@@ -38,6 +38,7 @@ import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { followUpOwnerRun, isActiveRun } from "../orchestration-v2/CommandPolicy.ts";
 import { remoteTarget } from "../peer/PeerForwarding.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
@@ -282,11 +283,74 @@ const refused = (code: string, message: string): StartAnswer => ({
   message,
 });
 
+const wakeTextFor = (title: string) =>
+  `[slot filler] About to start "${title}" as your child; its result will follow. Nothing to do now.`;
 const wakeTextOf = (input: FillerStartInput) =>
-  (
-    input.wake?.trim() ||
-    `[slot filler] About to start "${input.task.title ?? input.requestId}" as your child; its result will follow. Nothing to do now.`
-  ).slice(0, WAKE_TEXT_MAX);
+  (input.wake?.trim() || wakeTextFor(input.task.title ?? input.requestId)).slice(0, WAKE_TEXT_MAX);
+
+type ParentWakes = Pick<FillerWorld, "wakeForStart" | "release" | "pause">;
+
+/**
+ * `ask` as the parent, waking it while the answer is that it has no run: see runFillerStart. `settle` looks for what an
+ * earlier ask did after all.
+ */
+const askAsParent = Effect.fn("FillerDelegate.askAsParent")(function* (
+  world: ParentWakes,
+  parent: FillerParent,
+  wake: { readonly requestId: string; readonly text: string; readonly silent: boolean },
+  ask: () => Effect.Effect<StartAnswer>,
+  settle: (answer: StartAnswer) => Effect.Effect<StartAnswer>,
+) {
+  // An ended run can accept a child without a message. Reopen through the normal held
+  // wake first so the result has a live parent, including for a linked start.
+  let answer =
+    parent.settlement === "automatic-delegate"
+      ? refused("parent_not_active", "the automatically settled delegate needs a wake")
+      : yield* ask();
+  for (let attempt = 0; attempt < PARENT_RUN_TRIES; attempt += 1) {
+    if (answer.type === "started" || answer.code !== "parent_not_active") break;
+    if (attempt > 0) {
+      yield* world.pause;
+      // A start that got in after all is never woken for again.
+      const found = yield* settle(answer);
+      if (found.type === "started") return found;
+    }
+    const idle = answer;
+    const next = yield* Effect.acquireUseRelease(
+      world.wakeForStart(parent, wake.requestId, wake.text, wake.silent),
+      (woke) =>
+        woke.type === "awake"
+          ? Effect.map(ask(), (given) => ({ given, again: true }))
+          : Effect.succeed({
+              given:
+                woke.type === "limit"
+                  ? idle
+                  : refused(
+                      "slots_full",
+                      "the parent has no run and no agent slot is free to wake it; nothing started",
+                    ),
+              again: false,
+            }),
+      // Also when the caller hangs up: a run left held would block the parent's queue.
+      (woke) =>
+        woke.type === "awake" && woke.heldRunId !== null
+          ? world.release(parent, woke.heldRunId)
+          : Effect.void,
+    );
+    answer = next.given;
+    if (!next.again) break;
+  }
+  return answer;
+});
+
+/** Why nothing starts or goes on under this parent, or null: somebody settled it. */
+const settledRefusal = (parent: FillerParent) =>
+  parent.settlement != null && parent.settlement !== "automatic-delegate"
+    ? refused(
+        "thread_not_sendable",
+        `parent thread ${parent.threadId} is settled (${parent.settlement}); nothing started`,
+      )
+    : null;
 
 /**
  * One start: as the parent, waking it if it has no run. The woken run is held (no turn yet) while delegate_task is
@@ -332,12 +396,8 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
       `thread ${input.parentThreadId} is gone, deleted or archived; nothing started`,
     );
   }
-  if (parent.settlement != null && parent.settlement !== "automatic-delegate") {
-    return refused(
-      "thread_not_sendable",
-      `parent thread ${parent.threadId} is settled (${parent.settlement}); nothing started`,
-    );
-  }
+  const settled = settledRefusal(parent);
+  if (settled !== null) return settled;
   // async only (a wait-mode child would hold this request), under the caller's own request id.
   const task: OrchestratorMcpDelegateTaskInput = {
     ...input.task,
@@ -355,46 +415,12 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
             number: issue,
           }),
         );
-  // An ended run can accept a child without a message. Reopen through the normal held
-  // wake first so the result has a live parent, including for a linked start.
-  let answer =
-    parent.settlement === "automatic-delegate"
-      ? refused("parent_not_active", "the automatically settled delegate needs a wake")
-      : yield* delegate();
-  for (let attempt = 0; attempt < PARENT_RUN_TRIES; attempt += 1) {
-    if (answer.type === "started" || answer.code !== "parent_not_active") break;
-    if (attempt > 0) {
-      yield* world.pause;
-      // A start that got in after all is never woken for again.
-      const found = yield* settle(answer);
-      if (found.type === "started") return found;
-    }
-    const idle = answer;
-    const next = yield* Effect.acquireUseRelease(
-      world.wakeForStart(parent, input.requestId, wakeTextOf(input), !input.wake?.trim()),
-      (woke) =>
-        woke.type === "awake"
-          ? Effect.map(delegate(), (given) => ({ given, again: true }))
-          : Effect.succeed({
-              given:
-                woke.type === "limit"
-                  ? idle
-                  : refused(
-                      "slots_full",
-                      "the parent has no run and no agent slot is free to wake it; nothing started",
-                    ),
-              again: false,
-            }),
-      // Also when the caller hangs up: a run left held would block the parent's queue.
-      (woke) =>
-        woke.type === "awake" && woke.heldRunId !== null
-          ? world.release(parent, woke.heldRunId)
-          : Effect.void,
-    );
-    answer = next.given;
-    if (!next.again) break;
-  }
-  return yield* settle(answer);
+  const wake = {
+    requestId: input.requestId,
+    text: wakeTextOf(input),
+    silent: !input.wake?.trim(),
+  };
+  return yield* settle(yield* askAsParent(world, parent, wake, delegate, settle));
 });
 
 /** One message to the parent, through the wake (queued after its run, once per request id, the slot gate's admission).
@@ -995,12 +1021,25 @@ type AskRoom = (
  * (`taskId`), so its result reaches the parent as the first task's would have.
  */
 const continueChild = Effect.fn("FillerDelegate.continueChild")(function* (
+  threads: Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadRecords">,
   parent: FillerParent,
   child: { readonly environmentId: EnvironmentId | null; readonly threadId: string },
   input: { readonly requestId: string; readonly message: string },
 ) {
   const mcp = server;
   if (mcp === undefined) return refused("not_ready", "this server's MCP tools are not ready yet");
+  // The run the record would take (followUpOwnerRun): refused there, the message would already be sent.
+  const takes = yield* threads.getThreadRecords(parent.threadId, ["runs"]).pipe(
+    Effect.flatMap(({ runs }) => {
+      const run = followUpOwnerRun(runs);
+      if (run === null) return Effect.succeed(false);
+      return isActiveRun(run) ? Effect.succeed(true) : FillerParentRun.takesStart(threads, run);
+    }),
+    Effect.option,
+  );
+  if (Option.isNone(takes)) return refused("orchestration_error", "the parent could not be read");
+  if (!takes.value)
+    return refused("parent_not_active", "the parent has no run the child can report to");
   const scope = yield* parentScope(parent);
   return yield* mcp
     .callTool({
@@ -1015,6 +1054,8 @@ const continueChild = Effect.fn("FillerDelegate.continueChild")(function* (
     })
     .pipe(
       Effect.map(startAnswerOf),
+      // The parent is between turns more often than not: its ended run does, and its queued one is not waited for.
+      Effect.provideService(FillerParentRun.FillerStart, parent.threadId),
       Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
       Effect.provideService(McpSchema.McpServerClient, serverClient),
       Effect.catchCause(() =>
@@ -1025,7 +1066,7 @@ const continueChild = Effect.fn("FillerDelegate.continueChild")(function* (
 
 const handleRoom = Effect.fn("FillerDelegate.handleRoom")(function* (
   auth: Auth,
-  world: Pick<FillerWorld, "parent">,
+  world: Pick<FillerWorld, "parent"> & ParentWakes,
   threads: Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadRecords">,
   ask: AskRoom,
 ) {
@@ -1077,7 +1118,20 @@ const handleRoom = Effect.fn("FillerDelegate.handleRoom")(function* (
   }
   // Before its first task has its result the message would run there with no task here following it.
   if (task.result === null) return json(409, { state: "refused", code: "still_ending" });
-  const answer = yield* continueChild(parent, { environmentId: environment, threadId }, input);
+  const answer =
+    settledRefusal(parent) ??
+    (yield* askAsParent(
+      world,
+      parent,
+      // No turn of the parent. Its own id: the notice of the stop may have this request's.
+      {
+        requestId: `continue:${input.requestId}`,
+        text: wakeTextFor("a stopped job"),
+        silent: true,
+      },
+      () => continueChild(threads, parent, { environmentId: environment, threadId }, input),
+      Effect.succeed,
+    ));
   return answer.type === "started"
     ? json(200, { state: "continued", taskId: answer.taskId })
     : json(409, { state: "refused", code: answer.code, message: answer.message });

@@ -9,7 +9,7 @@ import * as Effect from "effect/Effect";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
-import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
+import { HttpClient, HttpClientRequest, HttpRouter, HttpServerResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -282,7 +282,16 @@ describe("machine room route", () => {
         ended: job({ status: "completed" }),
       });
       const services = yield* Layer.build(
-        HttpRouter.serve(MachineRoom.layer, { disableListenLog: true, disableLogger: true }).pipe(
+        HttpRouter.serve(
+          Layer.mergeAll(
+            MachineRoom.layer,
+            // What a proxy before that T3, or another program at its address, can answer.
+            HttpRouter.add("POST", "/moved/*", HttpServerResponse.redirect("/")),
+            HttpRouter.add("POST", "/denied/*", HttpServerResponse.text("no", { status: 403 })),
+            HttpRouter.add("POST", "/other/*", HttpServerResponse.text("hello")),
+          ),
+          { disableListenLog: true, disableLogger: true },
+        ).pipe(
           Layer.provide(
             Layer.mergeAll(
               Layer.succeed(WorkAdmission, gate),
@@ -309,11 +318,13 @@ describe("machine room route", () => {
               ServerSettings.ServerSettingsService.layerTest(),
               Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
                 authenticateMcpClient: (request: { headers: Record<string, string | undefined> }) =>
-                  request.headers.authorization === "Bearer link"
-                    ? Effect.succeed({ peerLink: true, access: "full-access" } as never)
-                    : request.headers.authorization === "Bearer limited-link"
-                      ? Effect.succeed({ peerLink: true, access: "read-only" } as never)
-                      : Effect.succeed({ peerLink: false, access: "full-access" } as never),
+                  request.headers.authorization === "Bearer revoked"
+                    ? Effect.fail("revoked" as never)
+                    : request.headers.authorization === "Bearer link"
+                      ? Effect.succeed({ peerLink: true, access: "full-access" } as never)
+                      : request.headers.authorization === "Bearer limited-link"
+                        ? Effect.succeed({ peerLink: true, access: "read-only" } as never)
+                        : Effect.succeed({ peerLink: false, access: "full-access" } as never),
               } as never),
             ),
           ),
@@ -336,13 +347,23 @@ describe("machine room route", () => {
       expect(yield* firstTurn("retried")).toEqual({ state: "started" });
       expect(yield* firstTurn("gone")).toMatchObject({ state: "refused" });
 
-      // No link, a link without full access, and a T3 without the route: nothing is held.
+      // No link, a link without full access, and a T3 without the route: nothing is held. Only the last one is `older`:
+      // the slot filler takes that for a machine that holds nothing.
       const hold = { action: "hold" } as const;
-      expect(yield* linked("other")(EnvironmentId.make("env-pc"), hold)).toMatchObject({
-        code: "older",
-      });
-      expect(yield* linked("link", "/old")(EnvironmentId.make("env-pc"), hold)).toMatchObject({
-        code: "older",
+      const codes: Record<string, string | undefined> = {};
+      for (const path of ["", "/old", "/moved", "/denied", "/other"]) {
+        const answer = yield* linked(path === "" ? "revoked" : "link", path)(
+          EnvironmentId.make("env-pc"),
+          hold,
+        );
+        codes[path] = answer.code;
+      }
+      expect(codes).toEqual({
+        "": "link_refused",
+        "/old": "older",
+        "/moved": "unreadable",
+        "/denied": "link_refused",
+        "/other": "unreadable",
       });
       expect(yield* linked("limited-link")(EnvironmentId.make("env-pc"), hold)).toMatchObject({
         state: "refused",
