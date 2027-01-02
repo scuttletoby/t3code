@@ -95,6 +95,7 @@ describe("an app whose own release is gone", () => {
           release(`${BASE}.138`, { assets: [{ name: "SHA256SUMS" }] }), // half made
           release(`${BASE}.137`, { draft: true }),
           release("0.1.19-nightly.20270102.7171"), // another track
+          release(OWN, { assets: [] }), // the app's own, half removed
           release(`${BASE}.128`), // older
           release("update-feed"),
         ],

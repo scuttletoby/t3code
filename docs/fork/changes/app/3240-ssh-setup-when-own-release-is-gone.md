@@ -2,4 +2,4 @@
 - Why: The launcher installs exactly the app's own version, so removing an old release broke SSH setup for every app that had not updated yet (#3240). Upstream never removes releases and has no fallback.
 - Setting: none
 - Default: always
-- PR: TBD
+- PR: [#3480](https://github.com/scuttletoby/t3code/pull/3480)

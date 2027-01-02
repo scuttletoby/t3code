@@ -55,12 +55,12 @@ const findBuild = Effect.fn("ssh/missingBuild.findBuild")(function* (version: st
     for (const { tag_name, draft, assets = [] } of releases) {
       if (draft === true || !/^v\d+\.\d+\.\d+/u.test(tag_name)) continue;
       const candidate = tag_name.slice(1);
-      if (candidate === version) return { type: "published" } satisfies Listed;
       if (cliReleaseChannelOf(candidate) !== cliReleaseChannelOf(version)) continue;
       // A release that is half made or half removed has no whole build to install.
       const whole =
         assets.some(({ name }) => name === CLI_RELEASE_CHECKSUMS_FILE) &&
         assets.some(({ name }) => name.startsWith(`t3-${candidate}-`));
+      if (whole && candidate === version) return { type: "published" } satisfies Listed;
       if (!whole || compareSemverVersions(candidate, version) <= 0) continue;
       if (replacement === undefined || compareSemverVersions(candidate, replacement) < 0) {
         replacement = candidate;
