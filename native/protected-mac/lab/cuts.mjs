@@ -30,11 +30,13 @@ bash(
 );
 const folders = [shared, inHome];
 const all = folders.flatMap(files);
-const before = world(...folders);
 const open = () =>
   bash(
     `chmod -R 755 '${shared}' '${inHome}' 2>/dev/null; chflags nouchg '${shared}/plan.txt'; chmod -R -N '${shared}'; chflags uchg '${shared}/plan.txt'`,
   );
+// What the person opens later stays theirs, so a repair's rows are compared with files opened the same way.
+if (verb === "repair") open();
+const before = world(...folders);
 
 const first = setup(folders);
 expect("setup without a cut", first.ok && !reads(...all), `${first.took} ms ${first.raw}`);
