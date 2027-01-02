@@ -29,6 +29,7 @@ class Install(unittest.TestCase):
         self.logs.mkdir(parents=True)
         self.kit = self.home / tool.HOME_DIR
         self.on, self.calls, self.fail, self.kill, self.real = set(), [], None, None, False
+        self.at_boot = True         # False: a timer that runs now but is not enabled
 
     def run_command(self, argv, **kwargs):
         self.calls.append(' '.join(argv))
@@ -37,7 +38,7 @@ class Install(unittest.TestCase):
         code = 0
         if argv[0] == 'systemctl':
             if argv[2] in ('is-active', 'is-enabled'):
-                code = int(argv[-1] not in self.on)
+                code = int(argv[-1] not in self.on or argv[2] == 'is-enabled' and not self.at_boot)
             elif argv[2] in ('enable', 'disable'):
                 (self.on.add if argv[2] == 'enable' else self.on.discard)(argv[-1])
         elif argv[0] == 'launchctl':
@@ -145,9 +146,19 @@ class Install(unittest.TestCase):
                         with self.assertRaises(tool.Refused):
                             self.install(platform, 'two')
                         self.assertEqual((self.files(), self.on), (before, on))
+                        if step == 'daemon-reload':         # systemd reads the files that were put back
+                            self.assertEqual(self.calls[-2:], ['systemctl --user daemon-reload'] * 2)
                         self.fail = None
                         self.install(platform, 'two')
                         self.assertTrue(self.job(platform)[0].read_text().endswith('# two\n'))
+
+    def test_a_timer_that_cannot_be_enabled_keeps_running_the_older_collector(self):
+        self.older_collector('linux')
+        self.at_boot, self.fail = False, 'enable --now'
+        before = self.files()
+        with self.assertRaises(tool.Refused):
+            self.install('linux', 'one')
+        self.assertEqual((self.files(), self.on), (before, {tool.TIMER}))
 
     def test_an_install_killed_at_any_step_is_finished_by_the_next(self):
         for platform, steps in (('linux', ('daemon-reload', 'enable --now')), ('darwin', ('bootstrap', 'bootout'))):
