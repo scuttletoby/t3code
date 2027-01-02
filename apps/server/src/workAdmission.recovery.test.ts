@@ -706,6 +706,23 @@ describe("work held for an automatic update", () => {
         }),
     );
 
+    it.effect("a restart that held nothing leaves the machine ready for the next updates", () =>
+      Effect.gen(function* () {
+        const update = { by: "golive", targetVersion: "next" };
+        const world = yield* heldWorld([], { marker: "none" });
+        yield* world.drainStore.set({ ...drain, since: "2026-12-22T10:00:00.000Z" });
+        const drained = yield* world.startProcess();
+        yield* drained.gate.startHeldWork;
+        assert.isTrue((yield* drained.gate.raiseBarrier(update)).raised);
+        // The update restarts it behind the barrier, still drained; the lift readies it again.
+        const updated = yield* world.startProcess();
+        yield* updated.gate.startHeldWork;
+        assert.isTrue((yield* updated.gate.liftBarrier).lifted);
+        assert.isTrue((yield* updated.gate.raiseBarrier(update)).raised);
+        assert.isDefined(yield* updated.gate.drain);
+      }),
+    );
+
     it.effect(
       "a stop half-way through the undrain's starts leaves the rest for the next start",
       () =>

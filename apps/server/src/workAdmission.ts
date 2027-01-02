@@ -442,6 +442,10 @@ const barrierLeftMs = (barrier: UpdateBarrier, nowMs: number) => {
   return ageMs < 0 ? 0 : UPDATE_HOLD_MAX_AGE_MS - ageMs;
 };
 
+/** Recovery kept no run that still has to start, so a drain has nothing to keep back. */
+const keepsNoRuns = (hold: UpdateHold | undefined) =>
+  hold === undefined || hold.runs?.every((runId) => hold.started?.includes(runId)) === true;
+
 const withoutBarrier = (hold: UpdateHold): UpdateHold => {
   const { barrier: _barrier, ...rest } = hold;
   return rest;
@@ -565,8 +569,9 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
         const drained = current.drain !== undefined;
         if (!current.held && !drained) yield* open.open;
         // A drain keeps the held work back: its end starts it.
+        const keptBack = drained && !keepsNoRuns(fresh);
         const startNow = yield* Ref.modify(heldStart, (asked): [boolean, HeldStart] =>
-          asked === "deferred" && !drained ? [true, "done"] : [false, asked],
+          asked === "deferred" && !keptBack ? [true, "done"] : [false, asked],
         );
         return { lifted: true, barrier, heldRuns, startNow } as const;
       }),
@@ -574,11 +579,14 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
     if (!lifted.lifted) return { lifted: false } as const;
     return { lifted: true, barrier: lifted.barrier, heldRuns: lifted.heldRuns } as const;
   });
-  /** Startup's ask to start held work: now, or by whatever lifts the barrier or ends the drain. */
+  /** Startup's ask to start held work: now, or by whatever lifts the barrier or ends the drain. With
+   * nothing held it is done at once, so a drained machine can still be updated. */
   const startOrDefer = seriallyThenStart(
     Effect.gen(function* () {
       const current = yield* Ref.get(state);
-      const waits = current.barrier !== undefined || current.drain !== undefined;
+      const waits =
+        current.barrier !== undefined ||
+        (current.drain !== undefined && !keepsNoRuns(yield* Ref.get(freshMarker)));
       yield* Ref.set(heldStart, waits ? "deferred" : "done");
       if (waits) {
         yield* Effect.logInfo(
