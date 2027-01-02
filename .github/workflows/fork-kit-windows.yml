@@ -8,12 +8,16 @@ name: Fork kit Windows
 #   each run exits 0 and leaves w32time running with the kit's settings.
 # - Planted programs: windowsPlantedPrograms.test.ts puts a node.cmd, node.bat, rg.exe and fd.exe in a project and sees
 #   none run when T3 starts an agent there (#3229). Only Windows itself can show it.
+# - Checkout cleanup: portable.test.py makes real repositories and runs the tool on them, on Windows and macOS. Its other
+#   tests need Linux. It deletes folders, so "works there" is shown there.
 on:
   pull_request:
     paths:
       - .github/workflows/fork-kit-windows.yml
       - fork-kit/clock/windows/**
       - fork-kit/clock/tests/check-set-w32time.ps1
+      - fork-kit/checkout-cleanup/bin/checkout-cleanup
+      - fork-kit/checkout-cleanup/tests/portable.test.py
       - apps/server/src/fork/windowsPlantedPrograms.test.ts
       - apps/server/src/process/SpawnWorker.ts
       - packages/provider-core/src/server/instanceEnvironment.ts
@@ -60,6 +64,30 @@ jobs:
       - name: Run set-w32time.ps1 from each start state
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File fork-kit\clock\tests\check-set-w32time.ps1
+
+  checkout_cleanup:
+    name: Checkout cleanup on ${{ matrix.os }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          sparse-checkout: |
+            fork-kit/checkout-cleanup
+            fork-kit/common
+
+      - name: Run the tool on real repositories
+        shell: bash
+        run: |
+          git --version
+          "$(command -v python3 || command -v python)" -I -B fork-kit/checkout-cleanup/tests/portable.test.py
 
   planted:
     name: Planted programs on Windows
