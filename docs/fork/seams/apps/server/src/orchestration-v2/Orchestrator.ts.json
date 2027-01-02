@@ -248,8 +248,8 @@
     "yield* childWakes.reopenAtStart(threadDispatch.withLock, reopenUnreadDelegatedSteers);",
     "import * as ForkQueuedAlarm from \"../fork/supervise/queuedAlarm.ts\"; // Fork: issue 3213",
     "const forkQueuedAlarm = yield* Effect.serviceOption(ForkQueuedAlarm.QueuedAlarm); // Fork: issue 3213",
-    "(isStalePullRequestWatchWake(projection, storedQueuedRun) ||",
-    "// Fork: a supervisor alarm whose reason went while it waited starts no turn (issue 3213).",
-    "(yield* ForkQueuedAlarm.isOver(forkQueuedAlarm, storedQueuedRun)))"
+    "// prettier-ignore",
+    "( // Fork: a supervisor alarm whose reason went while it waited starts no turn (issue 3213).",
+    "|| (yield* ForkQueuedAlarm.isOver(forkQueuedAlarm, storedQueuedRun)))"
   ]
 }

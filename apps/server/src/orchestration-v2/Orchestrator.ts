@@ -2984,11 +2984,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : projection.runs.find(
               (run) => run.id === options.queuedRunId && run.status === "queued",
             );
+      // prettier-ignore
       while (
         storedQueuedRun !== undefined &&
-        (isStalePullRequestWatchWake(projection, storedQueuedRun) ||
-          // Fork: a supervisor alarm whose reason went while it waited starts no turn (issue 3213).
-          (yield* ForkQueuedAlarm.isOver(forkQueuedAlarm, storedQueuedRun)))
+        ( // Fork: a supervisor alarm whose reason went while it waited starts no turn (issue 3213).
+        isStalePullRequestWatchWake(projection, storedQueuedRun)
+        || (yield* ForkQueuedAlarm.isOver(forkQueuedAlarm, storedQueuedRun)))
       ) {
         yield* writeSystemEvents(
           queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
