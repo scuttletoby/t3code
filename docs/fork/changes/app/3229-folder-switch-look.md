@@ -2,4 +2,4 @@
 - Why: a person wants to keep work in one project away from the rest of the computer, without accounts, setup or an administrator.
 - Setting: `projectOverride.folderLimit`
 - Default: not set (anywhere, as before)
-- PR: [#3229](https://github.com/scuttletoby/t3code/issues/3229)
+- PR: [#3454](https://github.com/scuttletoby/t3code/pull/3454)
