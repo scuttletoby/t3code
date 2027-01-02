@@ -58,15 +58,11 @@ export const answerPipeProof = (socket: NodeNet.Socket, key: string): void => {
 const NOT_PROVEN =
   "The other end of this local connection is not this T3 Code. Nothing was sent to it.";
 
-/** Says on stderr why a helper stopped, when it is this. Its stdout is for its result only. */
-export const sayPipeNotProven = (error: Error): void => {
-  if (error.message === NOT_PROVEN) process.stderr.write(`${error.message}\n`);
-};
-
 /**
  * The caller's half: `connect` reaches the caller's own listeners only once the other end has
  * proved the key, so what they send on `connect` waits for it. A wrong or missing proof destroys
- * the socket with an error, and nothing but the random question was sent.
+ * the socket with an error, and nothing but the random question was sent. It also says so on stderr:
+ * its callers are commands, and they show the error under a sentence of their own or not at all.
  */
 export const requirePipeProof = (socket: NodeNet.Socket, key: string): void => {
   const emit = socket.emit.bind(socket) as Emit;
@@ -74,6 +70,7 @@ export const requirePipeProof = (socket: NodeNet.Socket, key: string): void => {
   let received = "";
   let proven = false;
   const refuse = () => {
+    process.stderr.write(`${NOT_PROVEN}\n`);
     socket.destroy(new Error(NOT_PROVEN));
     return true;
   };
