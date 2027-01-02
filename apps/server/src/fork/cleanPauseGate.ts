@@ -49,7 +49,7 @@ let compactReport: CompactReport | undefined;
 let barrierWait: UpdateBarrierWait | undefined;
 
 /** Calls waiting at the safe point: the barrier status and the supervisor read them. */
-const heldCalls = new Set<HeldCall>();
+const heldCalls = new Set<HeldCall & { readonly drain: AbortController }>();
 
 /**
  * A call held at the safe point. `nativeIds`: the turn items it shows as (a Claude call's tool use
@@ -61,10 +61,24 @@ export interface HeldCall {
 }
 
 /** What waits for the barrier now: the threads, and the native ids of their held calls. */
-export const heldAtUpdateBarrier = () => ({
-  threadIds: new Set([...heldCalls].map((call) => String(call.threadId))),
-  nativeIds: new Set([...heldCalls].flatMap((call) => call.nativeIds)),
-});
+export const heldAtUpdateBarrier = () => {
+  const calls = [...heldCalls];
+  return {
+    threadIds: new Set(calls.map((call) => String(call.threadId))),
+    nativeIdsFor: (threadId: ThreadId) =>
+      new Set(calls.flatMap((call) => (call.threadId === threadId ? call.nativeIds : []))),
+  };
+};
+
+/** Background calls whose parent ended have to finish before the stop. Interrupt just
+ * their gate waits, leaving the SDK signal and other calls alone. */
+export const drainBackgroundCalls = (threadId: ThreadId, nativeIds: ReadonlySet<string>) => {
+  for (const call of heldCalls) {
+    if (call.threadId === threadId && call.nativeIds.some((id) => nativeIds.has(id))) {
+      call.drain.abort();
+    }
+  }
+};
 
 /** Registers the work gate's barrier wait for the scope's life, like {@link registerCleanPauseCheck}. */
 export const registerUpdateBarrierWait = (
@@ -89,10 +103,10 @@ export async function waitAtSafePoint(call: HeldCall, signal: AbortSignal) {
   const wait = barrierWait;
   if (wait === undefined || signal.aborted) return false;
   // Its own entry: two calls with one id each hold until their own wait ends.
-  const held = { threadId: call.threadId, nativeIds: [...call.nativeIds] };
+  const held = { ...call, drain: new AbortController() };
   heldCalls.add(held);
   try {
-    return await wait(signal);
+    return await wait(AbortSignal.any([signal, held.drain.signal]));
   } catch {
     return false;
   } finally {

@@ -88,6 +88,7 @@ import {
   resolveCodexHomeLayout,
   withCodexSqliteHome,
 } from "../provider/Drivers/CodexHomeLayout.ts";
+import { makeTerminalStop, type TerminalStop, unknownRootSample } from "../fork/terminalStop.ts";
 import { withCodexShadowHome } from "../fork/codexInstanceHome.ts";
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
 import type { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
@@ -287,6 +288,7 @@ export class TerminalManager extends Context.Service<
       registerCleanup?: (stop: () => void) => void,
     ) => Effect.Effect<() => void>;
 
+    readonly updateStop: TerminalStop;
     readonly listMetadata: Effect.Effect<ReadonlyArray<TerminalSummary>>;
 
     readonly subscribeMetadata: (
@@ -296,6 +298,7 @@ export class TerminalManager extends Context.Service<
 >()("t3/terminal/Manager/TerminalManager") {}
 
 interface TerminalSubprocessInspectResult {
+  readonly unknownRoot?: boolean;
   readonly hasRunningSubprocess: boolean;
   readonly childCommand: string | null;
   readonly processIds: ReadonlyArray<number>;
@@ -1071,6 +1074,7 @@ function deriveSubprocessInspectResult(
           (foregroundProcessGroup !== undefined && foregroundProcessGroup !== terminalPid),
       );
   if (childPid === undefined) {
+    if (shellName === null) return unknownRootSample;
     return { hasRunningSubprocess: false, childCommand: null, processIds: [] };
   }
   const processIds = new Set<number>([terminalPid]);
@@ -2575,6 +2579,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   yield* Effect.addFinalizer(() => Scope.close(workerScope, Exit.void));
 
   const clock = yield* Clock.Clock;
+  const updates = makeTerminalStop(clock);
   const pasteIdleMillis = 15_000;
   const pasteEndOverlap = TERMINAL_BRACKETED_PASTE_END.length - 1;
   const activePastes = new WeakMap<
@@ -3403,6 +3408,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         const process = session.process;
         cleanupProcessHandles(session);
         session.process = null;
+        updates.end(process);
         releasePaste(process);
         finishOutput(session.history);
         session.pid = null;
@@ -3478,6 +3484,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     yield* modifyManagerState((state) => {
       cleanupProcessHandles(session);
       session.process = null;
+      updates.end(process);
       releasePaste(process);
       finishOutput(session.history);
       session.pid = null;
@@ -3717,12 +3724,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
             };
             yield* modifyManagerState((state) => {
               session.process = ptyProcess;
+              updates.start(spawnResult.process, session, spawnResult.shell);
               session.shell = spawnResult.shell;
               session.pid = processPid;
               session.status = "running";
               liveHistories.set(session.history, Deferred.makeUnsafe<void>());
               // onExit may replay an exit immediately; accept it before subscribing.
               session.unsubscribeData = spawnResult.process.onData((data) => {
+                updates.touch(spawnResult.process);
                 if (!enqueueProcessEvent(session, processPid, { type: "output", data })) {
                   return;
                 }
@@ -3763,6 +3772,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       const error = startResult.failure;
       const message = error.message;
       if (ptyProcess) {
+        updates.end(ptyProcess);
         yield* startKillEscalation(ptyProcess, session.threadId, session.terminalId);
       }
 
@@ -3940,6 +3950,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       }
 
       const next = inspectResult.value;
+      if (process) updates.observe(process, next);
       yield* registerTerminalProcesses({
         threadId: session.threadId,
         terminalId: session.terminalId,
@@ -4016,6 +4027,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
     return { snapshotSucceeded, queryElapsedMs };
   });
+  const freshTable = acquireSubprocessInspector(PROCESS_TABLE_QUERY_TIMEOUT);
+  const updateStop = updates.stop(freshTable, activePastes);
 
   let subprocessSnapshotFailureCount = 0;
   yield* Effect.forever(
@@ -4245,6 +4258,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     withTerminalLease(
       path.resolve(input.worktreePath ?? input.cwd),
       openWithWorkspaceLease(input).pipe(
+        updates.admit,
         Effect.scoped,
         Effect.map((session) => snapshot(session, supportsSnapshotSequenceState)),
       ),
@@ -4778,6 +4792,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         try: () => {
           session.inputCount += 1;
           process.write(PtyAdapter.ptyInput(data, binary));
+          updates.touch(process);
         },
         catch: writeError,
       });
@@ -4948,8 +4963,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     canWrite?: Effect.Effect<boolean>,
   ) {
     const hold: { release?: (written: boolean) => void } = {};
+    if (updates.holding()) input = yield* updates.pin(input, getSession);
     // A held line lets later input through only once it is written or has failed.
     return yield* writeInput(input, viewerId, hold, canWrite).pipe(
+      updates.admit,
       Effect.onExit((exit) =>
         Effect.sync(() => hold.release?.(Exit.isSuccess(exit) && exit.value !== false)),
       ),
@@ -5185,6 +5202,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     hasActiveSubprocess,
     subscribe,
     listMetadata,
+    updateStop,
     subscribeMetadata,
   });
 });

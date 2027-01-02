@@ -259,7 +259,7 @@ once-per-head record.
 
 The update pause barrier ([#886](https://github.com/scuttletoby/t3code/issues/886)): a program on this
 machine raises it before an update stops T3, waits until every thread is at a safe point, and lifts it
-after. Nothing in T3 or the kits raises it yet (golive will, #886 step B5). There is no setting: only a loopback caller with no
+after. golive and the built-in updater raise it. There is no setting: only a loopback caller with no
 proxy or browser headers that sends the home's token gets an answer (anyone else a plain `404`, a
 local caller without the token `401`). The token is `secrets/update-barrier-token.bin` in the state
 folder (mode 0600, made at the first start), sent base64url-encoded as `Authorization: Bearer <token>`.
@@ -270,8 +270,8 @@ folder (mode 0600, made at the first start), sent base64url-encoded as `Authoriz
   `409` `{state: "refused", reason}` when some work does not go through the gate, the last update's
   held work has not all started, or under `--hold-work`.
 - `GET /api/fork/update-barrier` answers `{raised, barrier, paused, startingWork, notPaused: [{threadId,
-  title, why, since}]}`. `paused` is true only while raised, with nothing still starting through the
-  gate and every thread at a safe point: no tool call or background work of its own session running,
+  title, why, since}], cannotTell, onlyInUse}`. `paused` is true only while raised, with nothing
+  still starting through the gate, every terminal idle (below) and every thread at a safe point: no tool call or background work of its own session running,
   no approval or question open, no turn starting. A delegated child (it is judged on its own thread),
   a thread wait and a held tool call (below) are safe points, and so is a turn between model outputs
   on a provider whose next call is held. A turn on any other provider is paused only once it has
@@ -283,6 +283,41 @@ folder (mode 0600, made at the first start), sent base64url-encoded as `Authoriz
   work was held and start now. Each recorded run reads `continues` (its restart continuation starts
   now), `running` (no stop cut it), `ended` (it finished by itself) or `not-continued` with a reason.
 
+- `POST /api/fork/update-barrier/ended` `{threadIds, before}` is for a caller whose wait ran out. It
+  answers `{ended: true}` once what `notPaused` named for these threads is over: their work from before
+  `before`, and their terminals by the same rule as `paused`. `{ended: false}` after 20 seconds means
+  ask again. `{ended: null, cannotTell}` means T3 cannot tell.
+
+**Terminals.** An update ends every terminal, so each must be idle. T3 looks at processes, not at what
+was typed, so every shell counts the same way. A terminal is idle when two process scans at least a
+second apart both show no command of its shell, and nothing was typed or printed in between. What a
+command is, one rule decides for this check and for the app: any child of the shell, except an async
+prompt helper. That is a child with the shell's own name, without a child of its own, while the shell
+has the foreground; on Windows there is none. A failed resource monitor does not matter as long as `ps`
+(PowerShell on Windows) gives a full table. Terminal input closes before the last scan: what is typed
+after that waits for the lift, and goes only to the terminal it was typed in. A status that is not
+`paused`, a status that is cut off and the lift all open input again. What this does not see:
+
+- A half-typed line is lost at the update.
+- Work the shell does itself, with no child process and no output, does not hold an update: a plain
+  `read`, or a loop of shell built-ins only. The same goes for a silent background subshell that runs
+  only shell built-ins: it looks like a prompt helper. One that runs a real command holds, unless both
+  scans fall between two of its commands.
+- Work that left the shell is not seen and stops with the service: `setsid`, `(command &)`, a detached
+  `tmux` or `screen` job.
+- A shell that prints all the time (a clock in the prompt) holds every update until that terminal is
+  closed.
+
+Every terminal in the way is named with its thread, the reason (a command running, in use a moment ago,
+or T3 cannot tell) and what to do: close it, or update by hand. `onlyInUse` is true when nothing but
+terminals used a moment ago is in the way. An idle shell that redraws after a resize counts as used, so
+golive's last look before the stop asks once more then, and refuses if the answer is still not `paused`.
+
+`cannotTell` is set when nothing else is in the way but two scans in a row failed or did not show the
+shell. That is neither idle nor ended. Waiting does not help, so golive's run ends with that text,
+lifts the barrier at once and does not raise it again. The built-in updater does not raise it while it
+gets that answer.
+
 **A restart behind the barrier.** A server that starts while the marker holds the barrier boots behind
 it: restart continuations, held work and new work all wait at the gate until the lift, then start
 once. A second restart, or a rollback to a build with this rule, boots behind it again. A build
@@ -293,7 +328,7 @@ nobody lifts lifts itself 2 hours after it was raised, in the running server or 
 logs a warning.
 
 **Safe points: Claude and Codex.** While the barrier is up, a Claude or Codex run's next tool call (a
-native sub-agent's too) waits in its PreToolUse hook before it starts, so the run stays running and a
+Claude sub-agent's too) waits in its PreToolUse hook before it starts, so the run stays running and a
 stop writes its continuation; after the restart the agent asks for the call again. A call already
 running finishes. On Claude the account order's clean pause still refuses first, and is asked again
 after the lift. The call goes on at the lift or the self-lift; a stop of the run ends the wait, and a
@@ -303,9 +338,13 @@ sample of a held run, so it never reads as silent.
 Codex gets its hook in each T3 thread's own config, as an `mcp_tool` hook on T3's server (a tool no
 model is shown), trusted by its hash in the same config: Codex runs a hook given there only when that
 config trusts it. The hook's timeout and T3's server timeout are both past the self-lift. A Codex
-thread counts as held only once its hook has reached T3 since the server started, the proof that Codex
-runs it (with Codex hooks turned off it never does); until then its turn pauses only once it ends. Its
-first call after the barrier goes up still waits at the hook, and proves it. Antigravity and the other
+thread counts as held only once the hook of its current load has reached T3, the proof that Codex runs
+it (with Codex hooks turned off it never does); until then its turn pauses only once it ends. Its first
+call after the barrier goes up still waits at the hook, and proves it. Codex writes the id of the thread
+it runs the hook for into the call itself (`_meta.threadId`), and T3 compares it with the thread it
+loaded. So a native sub-agent, which has a copy of its parent's hook, proves nothing: its call goes on,
+and the parent waits for it. A call without that id, or from an older load, is not held either.
+Antigravity and the other
 providers have no hook T3 can give a session (Antigravity reads its hooks from one profile file, the
 machine's guard hooks), so their turns pause only once they end.
 

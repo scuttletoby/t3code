@@ -8,6 +8,7 @@ import {
   type TerminalMetadataStreamEvent,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -867,23 +868,45 @@ describe("auto-update loop", () => {
     }),
   );
 
-  it.effect("waits for work that was admitted before the gate closed", () =>
-    Effect.gen(function* () {
-      const gate = yield* activeGate();
-      const world = yield* makeWorld({ gate });
-      const fiber = yield* Effect.forkChild(gate.admit(Effect.never));
-      for (let i = 0; i < 5; i++) yield* Effect.yieldNow;
-      yield* world.at(DUE);
-      const updating = yield* Effect.forkChild(world.at(DUE + 1));
-      yield* settle;
-      yield* TestClock.adjust("1 minute");
-      expect(yield* gate.isHeld).toBe(true);
-      expect((yield* world.calls).includes("handoff accepted")).toBe(false);
-      yield* Fiber.interrupt(fiber);
-      yield* TestClock.adjust("1 second");
-      yield* Fiber.join(updating);
-      expect((yield* world.calls).includes("handoff accepted")).toBe(true);
-    }),
+  it.effect.each(["finished", "between calls"] as const)(
+    "rechecks admitted work after closing the gate when the turn is %s",
+    (turn) =>
+      Effect.gen(function* () {
+        const world = yield* makeWorld();
+        const { gate } = world;
+        const admitted = yield* Deferred.make<void>();
+        const fiber = yield* Effect.forkChild(
+          gate.admit(Deferred.succeed(admitted, undefined).pipe(Effect.andThen(Effect.never))),
+        );
+        yield* Deferred.await(admitted);
+        yield* world.at(DUE);
+        const updating = yield* Effect.forkChild(world.at(DUE + 1));
+        yield* settle;
+        yield* TestClock.adjust("1 minute");
+        expect(yield* gate.isHeld).toBe(true);
+        expect((yield* world.calls).includes("handoff accepted")).toBe(false);
+        // Admission can finish while the turn it launched is between tool calls.
+        // The barrier can pause it, but an automatic update still needs an idle server.
+        if (turn === "between calls") yield* world.threadChanged("late", []);
+        yield* Fiber.interrupt(fiber);
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(updating);
+        if (turn === "between calls") {
+          expect(yield* world.calls).not.toContain("handoff accepted");
+          expect(yield* world.state).toMatchObject({
+            phase: "waiting",
+            lastReason: "1 running turn",
+          });
+          expect(yield* gate.isHeld).toBe(false);
+          expect(yield* world.marker.current).toBeUndefined();
+          yield* world.finish;
+          yield* TestClock.adjust(AUTO_UPDATE_QUIET_POLL_MS);
+          yield* world.tick;
+        }
+        yield* world.tick;
+        expect((yield* world.calls).filter((call) => call === "handoff accepted")).toHaveLength(1);
+        expect(yield* gate.isHeld).toBe(true);
+      }),
   );
 
   it.effect("opens the gate again when the launcher rejects the handoff", () =>

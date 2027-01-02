@@ -220,10 +220,13 @@ describe("cleanPauseGate", () => {
           hookAnswer("Bash", { agent_id: "agent-1" }, stop.signal),
         );
         yield* waiting.reached;
-        assert.deepEqual([...heldAtUpdateBarrier().nativeIds].toSorted(), ["agent-1", "toolu_1"]);
+        assert.deepEqual([...heldAtUpdateBarrier().nativeIdsFor(threadId)].toSorted(), [
+          "agent-1",
+          "toolu_1",
+        ]);
         stop.abort();
         assert.deepEqual(yield* Fiber.join(held), {});
-        assert.strictEqual(heldAtUpdateBarrier().nativeIds.size, 0);
+        assert.strictEqual(heldAtUpdateBarrier().nativeIdsFor(threadId).size, 0);
         assert.strictEqual(asked, 1);
         fail = true;
         assert.deepEqual(yield* hookAnswer("Bash"), {});

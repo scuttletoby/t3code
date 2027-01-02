@@ -20,6 +20,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient } from "effect/http";
 
 import packageJson from "../../package.json" with { type: "json" };
@@ -31,7 +32,8 @@ import { managedUpdateMirror } from "../policy/managedUpdates.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as TerminalManager from "../terminal/Manager.ts";
+import { trackTerminalCommands } from "../fork/terminalActivity.ts";
+import type * as TerminalManager from "../terminal/Manager.ts";
 import {
   type BusyAtTimeout,
   type NotPaused,
@@ -819,7 +821,7 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
         if (result.busy === undefined) return;
         // No timer: pausing again before that call ends would stop everyone for nothing.
         const ended = yield* deps.barrier.whenEnded(result.busy).pipe(
-          Effect.as(true),
+          Effect.map((cannotTell) => cannotTell === null),
           Effect.catchCause((cause) =>
             Effect.logWarning("Automatic server update could not follow the busy runs.", {
               cause,
@@ -930,28 +932,11 @@ export const makeAutoUpdater = Effect.fn("cloud.auto_update.make")(function* (
   return { tick, state: Ref.get(state) };
 });
 
-/** How many terminals have a command running, kept current from the metadata stream the UI uses. */
+/** How many terminals have a command running, from the metadata stream the UI uses. */
 export const runningTerminalCommands = Effect.fn("cloud.auto_update.runningTerminalCommands")(
   function* (terminals: Pick<TerminalManager.TerminalManager["Service"], "subscribeMetadata">) {
-    const running = yield* Ref.make(new Map<string, boolean>());
-    const terminalKey = (terminal: { readonly threadId: string; readonly terminalId: string }) =>
-      `${terminal.threadId}\u0000${terminal.terminalId}`;
-    const unsubscribe = yield* terminals.subscribeMetadata((event) =>
-      Ref.update(running, (current) => {
-        const next = event.type === "snapshot" ? new Map<string, boolean>() : new Map(current);
-        if (event.type === "remove") next.delete(terminalKey(event));
-        else {
-          for (const terminal of event.type === "snapshot" ? event.terminals : [event.terminal]) {
-            next.set(terminalKey(terminal), terminal.hasRunningSubprocess);
-          }
-        }
-        return next;
-      }),
-    );
-    yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
-    return Ref.get(running).pipe(
-      Effect.map((current) => [...current.values()].filter(Boolean).length),
-    );
+    const running = yield* trackTerminalCommands(terminals);
+    return SubscriptionRef.get(running).pipe(Effect.map((current) => current.size));
   },
 );
 
@@ -961,41 +946,50 @@ export const runningTerminalCommands = Effect.fn("cloud.auto_update.runningTermi
  */
 export const makeActivityBreakdown = Effect.fn("cloud.auto_update.makeActivityBreakdown")(
   function* (input: {
-    readonly projections: Pick<
-      ProjectionStore.ProjectionStoreV2["Service"],
-      "getRecoveryThreadIds" | "getRuntimeRecoveryProjection"
-    >;
+    readonly projections: ActivityProjections;
     readonly terminals: Pick<TerminalManager.TerminalManager["Service"], "subscribeMetadata">;
   }) {
     const terminalCommands = yield* runningTerminalCommands(input.terminals);
-    const threadWork = input.projections
-      .getRecoveryThreadIds("runtime")
-      .pipe(
-        Effect.flatMap((threadIds) =>
-          Effect.forEach(
-            threadIds,
-            (threadId) =>
-              input.projections
-                .getRuntimeRecoveryProjection(threadId)
-                .pipe(Effect.map((projection) => busyThread(threadId, projection))),
-            { concurrency: 2 },
-          ),
-        ),
-      );
+    const threadActivity = makeThreadBreakdown(input.projections);
     return Effect.gen(function* () {
-      const threads = yield* threadWork;
-      const total = threads.reduce<AutoUpdateActivity>(
-        (sum, thread) => addActivity(sum, { ...noActivity, ...thread }),
-        noActivity,
-      );
-      const busyThreads = threads.filter(
-        (thread) => activityReason({ ...noActivity, ...thread }) !== null,
-      );
-      const remoteDelegates = threads.reduce((sum, thread) => sum + thread.remoteDelegates, 0);
-      return { ...total, terminalCommands: yield* terminalCommands, busyThreads, remoteDelegates };
+      return { ...(yield* threadActivity), terminalCommands: yield* terminalCommands };
     });
   },
 );
+
+type ActivityProjections = Pick<
+  ProjectionStore.ProjectionStoreV2["Service"],
+  "getRecoveryThreadIds" | "getRuntimeRecoveryProjection"
+>;
+
+function makeThreadBreakdown(projections: ActivityProjections) {
+  const threadWork = projections
+    .getRecoveryThreadIds("runtime")
+    .pipe(
+      Effect.flatMap((threadIds) =>
+        Effect.forEach(
+          threadIds,
+          (threadId) =>
+            projections
+              .getRuntimeRecoveryProjection(threadId)
+              .pipe(Effect.map((projection) => busyThread(threadId, projection))),
+          { concurrency: 2 },
+        ),
+      ),
+    );
+  return Effect.gen(function* () {
+    const threads = yield* threadWork;
+    const total = threads.reduce<AutoUpdateActivity>(
+      (sum, thread) => addActivity(sum, { ...noActivity, ...thread }),
+      noActivity,
+    );
+    const busyThreads = threads.filter(
+      (thread) => activityReason({ ...noActivity, ...thread }) !== null,
+    );
+    const remoteDelegates = threads.reduce((sum, thread) => sum + thread.remoteDelegates, 0);
+    return { ...total, busyThreads, remoteDelegates };
+  });
+}
 
 const make = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
@@ -1006,9 +1000,9 @@ const make = Effect.gen(function* () {
   const runner = yield* ProcessRunner.ProcessRunner;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const projections = yield* ProjectionStore.ProjectionStoreV2;
-  const terminals = yield* TerminalManager.TerminalManager;
-  const breakdown = yield* makeActivityBreakdown({ projections, terminals });
+  // The activity endpoint owns the metadata subscription. The stop check reads the
+  // terminal manager directly, including input that has not reached metadata yet.
+  const breakdown = makeThreadBreakdown(yield* ProjectionStore.ProjectionStoreV2);
   const barrier = yield* UpdateBarrierService;
   const gate = yield* WorkAdmission;
   const releaseContext = yield* Effect.context<HttpClient.HttpClient>();
@@ -1057,7 +1051,11 @@ const make = Effect.gen(function* () {
     barrier,
     activity: breakdown.pipe(
       Effect.map((current) => activityReason(current)),
-      Effect.catchCause(() => Effect.succeed("thread activity could not be read")),
+      Effect.filterOrElse(
+        (reason) => reason !== null,
+        () => barrier.terminalReason,
+      ),
+      Effect.catchCause(() => Effect.succeed("thread or terminal activity could not be read")),
     ),
     askHook,
     update: selfUpdate.update,

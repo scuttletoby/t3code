@@ -1,13 +1,31 @@
 {
-  "why": "Fork playtest steps reuse the terminal's environment rule (shouldExcludeTerminalEnvKey is exported). An added Codex provider instance with no home of its own gets its own shadow home, so each instance keeps its own sign-in (auth.json); the logic lives in the fork-owned apps/server/src/fork/codexInstanceHome.ts. A terminal of an added Codex instance gets the same CODEX_HOME as its driver: the state folder is passed in and the decoded settings get the instance's shadow home. Backport of https://github.com/pingdotgg/t3code/pull/65247 for Oxlint 1.99. Keep the upstream explanations for intentional code flagged by the new rules.",
+  "why": "Fork playtest steps reuse the terminal's environment rule (shouldExcludeTerminalEnvKey is exported). An added Codex provider instance with no home of its own gets its own shadow home, so each instance keeps its own sign-in (auth.json); the logic lives in the fork-owned apps/server/src/fork/codexInstanceHome.ts. A terminal of an added Codex instance gets the same CODEX_HOME as its driver: the state folder is passed in and the decoded settings get the instance's shadow home. Backport of https://github.com/pingdotgg/t3code/pull/65247 for Oxlint 1.99. Keep the upstream explanations for intentional code flagged by the new rules. The update barrier needs to close terminal input, and to see each PTY's start, end, input, output and running command, so that an update stops no running terminal command (logic in apps/server/src/fork/terminalStop.ts).",
   "added": [
+    "import { makeTerminalStop, type TerminalStop, unknownRootSample } from \"../fork/terminalStop.ts\";",
     "import { withCodexShadowHome } from \"../fork/codexInstanceHome.ts\";",
+    "readonly updateStop: TerminalStop;",
+    "readonly unknownRoot?: boolean;",
+    "if (shellName === null) return unknownRootSample;",
     "// oxlint-disable-next-line no-unused-private-class-members -- `append` reads it through the union it narrows",
     "// oxlint-disable-next-line no-unused-private-class-members -- `append` reads it through the union it narrows",
     "/** Also used by fork playtest steps, which get the same environment rule. */",
     "export function shouldExcludeTerminalEnvKey(key: string): boolean {",
     "readonly stateDir?: string; // Fork: an added Codex instance's own shadow home",
     "const config = withCodexShadowHome(input, instance, decodeCodexSettings(instance.config ?? {}));",
-    "stateDir: config.stateDir,"
+    "stateDir: config.stateDir,",
+    "const updates = makeTerminalStop(clock);",
+    "updates.end(process);",
+    "updates.end(process);",
+    "updates.start(spawnResult.process, session, spawnResult.shell);",
+    "updates.touch(spawnResult.process);",
+    "updates.end(ptyProcess);",
+    "if (process) updates.observe(process, next);",
+    "const freshTable = acquireSubprocessInspector(PROCESS_TABLE_QUERY_TIMEOUT);",
+    "const updateStop = updates.stop(freshTable, activePastes);",
+    "updates.admit,",
+    "updates.admit,",
+    "updates.touch(process);",
+    "if (updates.holding()) input = yield* updates.pin(input, getSession);",
+    "updateStop,"
   ]
 }

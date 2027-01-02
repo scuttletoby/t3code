@@ -3182,10 +3182,19 @@ class Barrier(fx.PreStopFailures, SwitchBase):
             self.assertEqual(self.switch()['verified'], fx.TARGET)
 
     def test_a_run_busy_again_after_the_pre_hooks_is_not_cut(self):
-        looks = iter([[]])  # paused; busy at the last look
-        self.barrier.busy = lambda: next(looks, self.BUSY)
+        looks = iter([[], self.BUSY])  # paused; busy at the last look, which is not asked twice
+        self.barrier.busy = lambda: next(looks, [])
         self.refused('not paused any more: "Long build"')
         self.assertEqual(self.own_calls(), ['raise', 'pre', 'post', 'lift'])
+
+    def test_a_terminal_that_redraws_at_the_last_look_gets_one_more(self):
+        self.barrier.only_in_use = True
+        looks = iter([[], self.BUSY, self.BUSY])  # paused, then in use at both last looks: no third one
+        self.barrier.busy = lambda: next(looks, [])
+        self.refused('not paused any more: "Long build"')
+        looks = iter([[], self.BUSY, []])
+        with mock.patch.object(coldcopy, '_stamp', return_value='20990101T000000Z'):
+            self.assertEqual(self.switch()['verified'], fx.TARGET)
 
     def test_the_owners_go_names_what_it_cuts_and_does_not_wait(self):
         self.barrier.busy = lambda: self.BUSY
@@ -3369,6 +3378,22 @@ class Barrier(fx.PreStopFailures, SwitchBase):
                          ['raise', 'lift', 'ended', 'ended', 'ended', 'raise', 'pre', 'stop', 'lift', 'post'])
         self.assertEqual({tuple(a['threadIds']) for a in asked}, {('t1',)})
         self.assertIn('Long build', next(line for line in said if 'Trying again' in line))
+
+    def test_a_terminal_t3_cannot_judge_ends_the_automatic_update_at_once(self):
+        unknown = 'T3 cannot tell whether the terminal "Terminal 1" in thread "Build" is idle: close it, or update by hand'
+        self.barrier.cannot_tell = unknown
+        with mock.patch.object(barrier, 'POLL', 60), \
+                self.assertRaisesRegex(journal.Refused, 'Terminal 1.*close it, or update by hand.*not stopped') as e:
+            self.automatic()
+        self.assertNotIsInstance(e.exception, barrier.StillBusy)
+        self.assertEqual(self.own_calls(), ['raise', 'lift'])
+        self.assertIsNone(self.barrier.barrier)
+        # It broke while the run waited for the work it named: no second raise either.
+        self.barrier.cannot_tell, self.barrier.busy = None, lambda: self.BUSY
+        self.barrier.ended = lambda body: unknown
+        with self.assertRaisesRegex(journal.Refused, 'Terminal 1.*close it, or update by hand'):
+            self.automatic()
+        self.assertEqual(self.own_calls(), ['raise', 'lift', 'raise', 'lift', 'ended'])
 
     def test_without_the_question_the_automatic_update_refuses_as_before(self):
         self.barrier.busy = lambda: self.BUSY  # a live build older than the question

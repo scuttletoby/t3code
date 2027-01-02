@@ -502,6 +502,7 @@ const HostListTool = Tool.make("host_list", {
 // The T3 tool rule never lists it and lets every thread call it (mcpT3ToolRule.ts).
 const UpdateBarrierSafePointTool = Tool.make(CODEX_SAFE_POINT_TOOL, {
   description: "T3's own hook: returns at once, or after an update while one is pausing T3.",
+  parameters: Schema.Struct({ loadId: Schema.String }),
   success: SafePointToolResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
