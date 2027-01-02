@@ -86,9 +86,14 @@ const OLDEST_SYSTEMD = 247;
 
 type Spawner = ChildProcessSpawner.ChildProcessSpawner["Service"];
 
-/** A system program's output, by its full path: an earlier PATH entry must not answer. */
+/**
+ * A system program's output, by its full path: an earlier PATH entry must not answer. Nothing is
+ * asked before the answer is needed, so never without a record.
+ */
 const ask = (spawner: Spawner, command: string, args: ReadonlyArray<string>) =>
-  spawner.string(ChildProcess.make(command, args, { stdin: "ignore", stderr: "ignore" })).pipe(
+  Effect.suspend(() =>
+    spawner.string(ChildProcess.make(command, args, { stdin: "ignore", stderr: "ignore" })),
+  ).pipe(
     Effect.timeout("10 seconds"),
     Effect.orElseSucceed(() => ""),
   );

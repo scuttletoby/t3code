@@ -486,12 +486,21 @@ describe("the record's file", () => {
     }),
   );
 
-  it.effect("without it the policy is handed on as it is, on every system", () =>
+  it.effect("without it the policy is handed on as it is, and no program is asked", () =>
     Effect.gen(function* () {
       const policy = yield* ManagedPolicy.fromDocument("/policy.json", undefined);
+      const asked: Array<unknown> = [];
+      const spawner = ChildProcessSpawner.make((command) => {
+        asked.push(command);
+        return Effect.die("not used");
+      });
       for (const platform of ["win32", "darwin", "linux"] as const) {
-        assert.strictEqual(yield* withProtectedRecord(policy, platform), policy);
+        const same = yield* withProtectedRecord(policy, platform).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        assert.strictEqual(same, policy);
       }
+      assert.deepStrictEqual(asked, []);
       assert.strictEqual(protectedRecordOf(policy).kind, "none");
     }).pipe(Effect.provide(NodeServices.layer)),
   );
