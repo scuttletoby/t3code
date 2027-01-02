@@ -9,12 +9,12 @@
       private socket and writes the peer's validated JSON answer line to stdout.
 
   t3_codex_usage_relay.py connect --config FILE [--once]
-      Outbound machine end: starts the configured SSH command, checks each incoming request against
-      the configured allowedInstances, runs the local t3_codex_usage.py, and sends the reader's
-      validated JSON object back whole.
+      Outbound machine end: starts the configured SSH command, runs the local t3_codex_usage.py for
+      each incoming request, and sends the reader's validated JSON object back. `readings` are always
+      those of the configured allowedInstances. A name outside that list changes only the hold.
 
-Only valid JSON objects within MAX_MESSAGE_BYTES (32 KiB) cross. No fields are stripped or added
-to the reader's output, so new fields from t3_codex_usage.py arrive untouched.
+Only valid JSON objects within MAX_MESSAGE_BYTES (32 KiB) cross. No other field of an allowed
+instance's answer is stripped or added, so new fields from t3_codex_usage.py arrive untouched.
 """
 import argparse
 import json
@@ -43,6 +43,7 @@ ASK_TIMEOUT_S = 4.0
 SERVE_TIMEOUT_S = 3.0
 READER_TIMEOUT_S = 2.0
 PIPE_WRITE_CHUNK = 4096
+UNLISTED_HOLD = 'Unconfigured Codex instance'   # t3_codex_usage.py on the asking machine knows these words
 DEFAULT_BRIDGE_CONFIG = Path('~/.config/usage-relay/bridge.json')
 DEFAULT_STATE_DIR = Path('~/.local/state/usage-reader')
 
@@ -539,7 +540,28 @@ def _run_reader(cfg, req_bytes):
         check=True,
         **reader_opts,
     )
-    return encode_json_line(parse_json_object(result.stdout, MAX_MESSAGE_BYTES), MAX_MESSAGE_BYTES)
+    return parse_json_object(result.stdout, MAX_MESSAGE_BYTES)
+
+
+def _answer(cfg, req):
+    """The reader's answer to `req` with the readings of the allowed instances only. An account can have another name
+    on the asking machine, so a name outside that list still gets the readings; the reader never hears that name."""
+    allowed = cfg['allowedInstances']
+    listed = req['instanceId'] in allowed
+    asked = req if listed else {**req, 'instanceId': min(allowed)}
+    try:
+        answer = _run_reader(cfg, encode_json_line(asked, MAX_MESSAGE_BYTES))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if listed:
+            raise
+        return {'hold': UNLISTED_HOLD}
+    if 'readings' in answer:
+        found = answer['readings'] if isinstance(answer['readings'], list) else []
+        answer['readings'] = [r for r in found if isinstance(r, dict) and isinstance(r.get('instanceId'), str)
+                              and r['instanceId'] in allowed]
+    if listed:
+        return answer
+    return {'hold': UNLISTED_HOLD, **{k: v for k, v in answer.items() if k == 'readings'}}
 
 
 def run_connection(cfg):
@@ -569,15 +591,9 @@ def run_connection(cfg):
                 if not raw.endswith(b'\n') or len(raw) > MAX_MESSAGE_BYTES:
                     break
                 req = parse_json_object(raw, MAX_MESSAGE_BYTES)
-                inst = req.get('instanceId')
-                if not valid_instance_id(inst):
+                if not valid_instance_id(req.get('instanceId')):
                     break
-                if inst not in cfg['allowedInstances']:
-                    reply = encode_json_line({'hold': 'Unconfigured Codex instance'}, MAX_MESSAGE_BYTES)
-                else:
-                    req_bytes = encode_json_line(req, MAX_MESSAGE_BYTES)
-                    reply = _run_reader(cfg, req_bytes)
-                conn.stdin.write(reply)
+                conn.stdin.write(encode_json_line(_answer(cfg, req), MAX_MESSAGE_BYTES))
                 conn.stdin.flush()
         except (OSError, ValueError, subprocess.SubprocessError):
             clean_eof = False

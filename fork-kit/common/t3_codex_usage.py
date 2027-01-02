@@ -29,6 +29,7 @@ CONFIG_KEYS = ('unsupportedCooldownHours', 'stateDatabase', 'remoteCodexUsage',
 METER_KEYS = ('unsupportedCooldownHours', 'maxUsedPercentByAccount', 'maxUsedPercent', 'maxAgeMinutes',
               'pacing', 'usagePacing')
 READER_TIMEOUT_S = 5
+UNLISTED_HOLD = 'Unconfigured Codex instance'   # the relay's hold for a name its machine does not list
 STAGES = ('imports', 'request', 'instance', 'directory', 'cache', 'database', 'query', 'reply', 'done')
 
 
@@ -467,7 +468,8 @@ def remote_answer(provider, command, request, log=None):
 
 
 def usage_answer(cfg, env, instance, now, log=None):
-    """(hold, account readings) of one machine. A reader installed before `readings` existed gives none."""
+    """(hold, account readings) of one machine. A reader installed before `readings` existed gives none. The readings
+    are None when only the asked name is the reason: an older relay gives them for a name it lists."""
     if not env or env == cfg.get('localEnvironmentId'):
         return local_problem(cfg, instance, now), account_readings(cfg, now)
     readers = cfg.get('remoteCodexUsage') or {}
@@ -480,6 +482,8 @@ def usage_answer(cfg, env, instance, now, log=None):
         return f'invalid Codex usage reader for environment {env}', []
     request = {'instanceId': instance, 'now': now.isoformat(), 'usage': {key: cfg.get(key) for key in METER_KEYS}}
     answer = remote_answer('Codex', command, request, log)
+    if answer['hold'] == UNLISTED_HOLD and 'readings' not in answer:
+        return answer['hold'], None
     return answer['hold'], _checked_readings(answer.get('readings'), now)
 
 
@@ -490,14 +494,18 @@ def usage_problem(cfg, env, instance, now):
 
 class SharedUsage:
     """Usage answers for one pass, where the newest valid reading of an account decides on every machine that uses it.
-    Keeps nothing on disk. Each other machine is asked at most once, also when it does not answer."""
+    Keeps nothing on disk. Each other machine is asked at most once, also when it does not answer. Only an older relay
+    that does not list the asked name is asked again, once for each next name."""
 
     def __init__(self, log=None):
         self.log = log
         self.readings = {}   # environment (None: this machine) -> its account readings
+        self.asked = set()   # environments, and (environment, instance) where only that name had no readings
 
     def _ask(self, cfg, env, instance, now):
-        hold, self.readings[env] = usage_answer(cfg, env, instance, now, self.log)
+        hold, readings = usage_answer(cfg, env, instance, now, self.log)
+        self.asked.add((env, instance) if readings is None else env)
+        self.readings[env] = readings or []
         return hold
 
     def problem(self, cfg, env, instance, now):
@@ -512,7 +520,7 @@ class SharedUsage:
             return hold
         remotes = cfg.get('remoteCodexUsage')
         for other in (None, *(remotes if isinstance(remotes, dict) else ())):
-            if other not in self.readings and (other is None or other != local):
+            if self.asked.isdisjoint((other, (other, instance))) and (other is None or other != local):
                 self._ask(cfg, other, instance, now)
         newest = max((r for found in self.readings.values() for r in found if r['account'] == own['account']),
                      key=lambda r: read_time(r['checkedAt']))
