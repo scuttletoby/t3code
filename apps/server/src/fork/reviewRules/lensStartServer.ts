@@ -34,6 +34,7 @@ import * as ProjectService from "../../project/ProjectService.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import type { WaitDelivery } from "../../waits/WaitDelivery.ts";
 import type { WaitAction } from "../../waits/WaitService.ts";
+import { loadTools } from "../lazyMcpHttpServer.ts";
 import * as PacingExemption from "../pacingExemption.ts";
 import * as LensArmOverrides from "./lensArmOverrides.ts";
 import { knownFailingRerun } from "./ciRerunKnownFailing.ts";
@@ -833,6 +834,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     let waited = false;
     return (child: LensStartChild) =>
       Effect.gen(function* () {
+        yield* loadTools;
         const mcp = server;
         if (mcp === undefined) {
           return {
@@ -875,7 +877,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
 
   /** The wait's action: lens_start for the wait's head, as its thread. Null: done; a text: why not. */
   const action: WaitAction = {
-    ready: Effect.sync(() => server !== undefined),
+    ready: Effect.map(loadTools, () => server !== undefined),
     run: Effect.fn("LensStartServer.action")(
       function* (wait: WaitRecord) {
         if (wait.kind !== "pr" || wait.spec.head === undefined) {

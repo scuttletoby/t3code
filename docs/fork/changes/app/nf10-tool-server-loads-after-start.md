@@ -1,0 +1,5 @@
+- Change: T3's own tool server (`/mcp`) is mounted at start, but its code and tools load five seconds after the server is ready, or at the first request if that comes sooner. A load that fails is tried again by the next request.
+- Why: loading and registering every tool held back each start, before any agent could use them.
+- Setting: none.
+- Default: always.
+- PR: [#3477](https://github.com/scuttletoby/t3code/pull/3477)

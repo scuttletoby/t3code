@@ -50,6 +50,7 @@ import { admitSend } from "./agentSlotRoutes.ts";
 import * as FillerParentRun from "./fillerParentRun.ts";
 import * as GuardApprovalsRoutes from "./guardApprovals/guardApprovalsRoutes.ts";
 import * as HeldMessages from "./heldMessages.ts";
+import { loadTools } from "./lazyMcpHttpServer.ts";
 import { makeProjectTitles } from "./projectTitles.ts";
 import * as MachineRoom from "./machineRoom.ts";
 import * as PacingExemption from "./pacingExemption.ts";
@@ -999,6 +1000,7 @@ const continueChild = Effect.fn("FillerDelegate.continueChild")(function* (
   child: { readonly environmentId: EnvironmentId | null; readonly threadId: string },
   input: { readonly requestId: string; readonly message: string },
 ) {
+  yield* loadTools;
   const mcp = server;
   if (mcp === undefined) return refused("not_ready", "this server's MCP tools are not ready yet");
   const scope = yield* parentScope(parent);
@@ -1299,6 +1301,7 @@ const makeWorld = (
     parent: FillerParent,
     task: OrchestratorMcpDelegateTaskInput,
   ) {
+    yield* loadTools;
     const mcp = server;
     if (mcp === undefined) {
       return refused("orchestration_error", "this server's MCP tools are not ready yet");
