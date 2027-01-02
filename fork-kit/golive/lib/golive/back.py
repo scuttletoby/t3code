@@ -29,7 +29,7 @@ back` lists the ways by the same rule its `--way` goes by (possible, _follow).
 import functools, json, os, re, sys
 
 from golive import barrier, check as check_mod, coldcopy, handoff, journal, keptruntime, launchers, live, osadapter, \
-    strays, webfiles
+    space, strays, webfiles
 from golive.config import EXACT_VERSION
 from golive.keptruntime import installed_t3
 
@@ -340,14 +340,23 @@ def restore_and_downgrade(run, cfg, adapter, copy_dir, *, automatic, lose_work_s
             raise journal.Refused(f'--lose-work-since {lose_work_since} does not match the copy\'s time {at}; '
                                   'nothing was changed')
         say(_since_copy(cfg, adapter, copy_dir, at))
-    try:  # once, before the stop: the restore keeps to this floor, whatever another job's config does meanwhile
-        floor = coldcopy.floor_bytes(cfg, cfg.home, unreadable=lambda why: say(
-            f"W1 leaves out a disk reserve it cannot read and keeps the kit's own floor: {why}"))[0]
-        coldcopy.plan_restore(copy_dir, cfg.home, from_home=cfg.home, version=old, floor_bytes=floor)
+    data, runtime = os.path.join(cfg.home, 'userdata'), os.path.join(cfg.home, 'runtime')
+    try:  # deletes nothing: temp files a stopped restore left count as used until restore() removes them
+        down, margin = not _running(adapter), None
+        left = space.tree_bytes(keptruntime.runtime_dir(cfg.home, keptruntime._PUT_BACK + old))  # put_back removes it
+        runtime_bytes = max(0, space.tree_bytes(os.path.join(kept, 'runtime')) - left) if kept else 0
+        first = runtime_bytes * space.same_disk(data, runtime)  # on the data's disk before restore() looks
+        if down and (first or not coldcopy._leftover_temps(data)):  # else judged below (T3 runs), or by restore()
+            margin = space.STOPPED_MARGIN + first
+        files, want = coldcopy.plan_restore(copy_dir, cfg.home, from_home=cfg.home, version=old, floor_bytes=margin)
+        copy_bytes = sum(files[n]['bytes'] for n in want)
+        again = f'`t3-golive back --way w1 --lose-work-since {at}`'
+        if why := space.way_back(cfg, copy_dir, copy_bytes, runtime_bytes, down, again):
+            raise OSError(why)
     except (coldcopy.Incomplete, coldcopy.WrongCopy, journal.Refused, RuntimeError, OSError, ValueError) as e:
         raise journal.Refused(f'the copy cannot be restored: {e}; nothing was changed') from None
     # the backstop: W1 would restore under a server it cannot stop
-    refuse_foreign(cfg, adapter, f'`t3-golive back --way w1 --lose-work-since {at}`')
+    refuse_foreign(cfg, adapter, again)
     why = _blind(cfg, adapter, old, at)  # before the runtime is put back and the pre hooks run (#580)
     if why is not None:
         raise journal.Refused(f'{why}; nothing was changed')
@@ -361,8 +370,9 @@ def restore_and_downgrade(run, cfg, adapter, copy_dir, *, automatic, lose_work_s
     def stop_restore_update():
         server = _server(cfg, adapter)
         # before the stop and before saying so: T3 must not stop without the marker, nor where the kit cannot tell
-        # the new launcher (handoff.handover_blind)
-        why = _blind(cfg, adapter, old, at, say) or coldcopy.open_gap(cfg.home)
+        # the new launcher (handoff.handover_blind). The room again: the pre hooks took time.
+        why = _running(adapter) and space.way_back(cfg, copy_dir, copy_bytes, 0, again=again)
+        why = why or _blind(cfg, adapter, old, at, say) or coldcopy.open_gap(cfg.home)
         if why is not None:
             raise journal.Refused(f'{why}; T3 was not stopped')
         say('stopping T3 for W1: until this back ends ok, T3 stays stopped and is not started at boot, and background '
@@ -379,7 +389,7 @@ def restore_and_downgrade(run, cfg, adapter, copy_dir, *, automatic, lose_work_s
             facts.update(held)
         with run.step('restore', copy=copy_dir) as facts:
             facts.update(coldcopy.restore(run, copy_dir, cfg.home, from_home=cfg.home, version=old,
-                                          floor_bytes=floor))
+                                          floor_bytes=space.STOPPED_MARGIN))
         verified.append(_update(run, cfg, adapter, t3, old, say))
         return verified[0]
     try:
@@ -396,6 +406,14 @@ def restore_and_downgrade(run, cfg, adapter, copy_dir, *, automatic, lose_work_s
             e.add_note('T3 was stopped for this W1: T3 stays stopped and is not started at boot (on purpose: the '
                        'home may be half-restored) until the same `t3-golive back --way w1` ends ok')
         raise
+
+
+def _running(adapter):
+    """Whether the boot service runs; yes when it cannot be read (the stricter checks then hold)."""
+    try:
+        return bool(adapter.service().get('active'))
+    except osadapter.AdapterError:
+        return True
 
 
 def _blind(cfg, adapter, old, at, say=None):

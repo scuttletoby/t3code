@@ -7,15 +7,17 @@ BaseException raised right after a journal line, with the run's end line then cu
 Nothing here stops, starts or reads a real T3.
 python3 -I -B fork-kit/golive/tests/switch.test.py"""
 import contextlib
-import datetime, errno, hashlib, io, json, os, shutil, signal, subprocess, sys, tarfile, tempfile, threading, time, \
+import datetime, errno, hashlib, io, json, os, shlex, shutil, signal, subprocess, sys, tarfile, tempfile, threading, time, \
     unittest, urllib.error, urllib.request
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import back_fixture as bx  # noqa: E402
 import golive_fixture as fx  # noqa: E402
 from golive import back, barrier, check, coldcopy, config, handoff, journal, keptruntime, launchers, live, pause, rehearse, \
-    stage, strays, switch, webfiles  # noqa: E402
+    space, stage, strays, switch, webfiles  # noqa: E402
 
 HOOK = '''#!{python} -I
 import json, sys
@@ -67,6 +69,339 @@ def sha(path):
 
 def counts(threads):
     return {'projects': 3, 'projectsArchived': 0, 'threads': threads, 'threadsArchived': 2}
+
+
+class DiskSpace(unittest.TestCase):
+    """The room for a rollout and its way back, and what a restore does without it: real copies and restores of small
+    files on synthetic disks (a disk's free space is its size less what the files on it hold)."""
+    reader = staticmethod(coldcopy.restore)  # what finishes a stopped restore (run once with an older kit's too)
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=fx._memory_folder())))
+        self.home, self.backups, self.runtime = root / 'home', root / 'backups', root / 'home' / 'runtime'
+        self.data, self.db = self.home / 'userdata', self.home / 'userdata' / live.DATABASE
+        self.cfg = SimpleNamespace(home=str(self.home), backup_dir=str(self.backups), state_dir=str(root / 'state'),
+                                   stage_dir=str(root / 'stage'), target_version=fx.TARGET)
+        for folder in (self.data, self.backups, root / 'state', root / 'stage' / fx.TARGET,
+                       self.home / 'runtime' / 'versions' / fx.LIVE):
+            folder.mkdir(parents=True)
+        (root / 'stage' / fx.TARGET / 't3').write_bytes(b't' * 300)
+        (self.home / 'runtime' / 'versions' / fx.LIVE / 't3').write_bytes(b'o' * 700)
+        self.db.write_bytes(b'A' * 20000)
+        (self.data / 'settings.json').write_bytes(b'a' * 100)
+        self.run = mock.Mock(id='test')
+        self.floor, self.room, self.split, self.reflink = 5000, None, False, False
+        for name, value in (('floor_bytes', lambda *_: (self.floor, 'floor')), ('_free_bytes', self.free),
+                            ('_device', self.disk),
+                            ('supports_reflink', lambda *_: self.reflink), ('_syncfs', mock.Mock()),
+                            ('_try_clonefile', lambda *_: False), ('_try_reflink_fd', lambda *_: False)):
+            self.enterContext(mock.patch.object(coldcopy, name, value))
+        self.enterContext(mock.patch.object(keptruntime, 'plan_keep', return_value=700))
+
+    def disk(self, path):
+        """The synthetic disk of a path: 'home', or that of a folder named in self.split."""
+        return next((d for d in self.split or () if Path(path).is_relative_to(getattr(self, d))), 'home')
+
+    def free(self, path):
+        if callable(self.room):
+            return self.room(path)
+        # the ownership lock's files and the record are in no sum (the margin covers them)
+        return self.room - sum(p.lstat().st_size for p in self.data.iterdir()
+                               if not p.name.startswith(coldcopy.OWNER_LOCK) and coldcopy.RESTORE_MARK not in p.name)
+
+    def source(self):
+        folder = self.backups / 't3-copy-source'
+        files, _, _ = coldcopy.copy_userdata(self.run, str(self.home), str(folder), None)
+        coldcopy.write_manifest(self.run, str(folder), {
+            'manifestVersion': coldcopy.MANIFEST_VERSION, 'complete': True, 'files': files, 'home': str(self.home),
+            'liveVersion': fx.LIVE})
+        return str(folder)
+
+    def restore(self, source, restore=None):
+        return (restore or coldcopy.restore)(self.run, source, str(self.home), from_home=str(self.home),
+                                             version=fx.LIVE, floor_bytes=self.floor)
+
+    def fits_exactly(self, need, check):
+        """check() passes with exactly need[disk] free on each disk, and refuses with one byte less on any."""
+        def room(path, short=None):
+            return need[self.disk(path)] - (self.disk(path) == short)
+        self.room = room
+        check()
+        for disk in need:
+            self.room = lambda path, disk=disk: room(path, disk)
+            with self.assertRaises(journal.Refused):
+                check()
+
+    def test_the_switch_and_the_rollout_keep_the_way_back_possible_to_the_byte(self):
+        (self.data / f'{live.DATABASE}-wal').write_bytes(b'w' * 400)
+        (self.data / f'{live.DATABASE}-shm').write_bytes(b's' * 50)  # a restore keeps it, a copy never takes it
+        copy, writes = 20500, 20400  # an unmeasured migration: the full database
+        back = copy + (copy + 50 + writes) + space.ROLLBACK_MARGIN
+        over = coldcopy.reflink_overhead(copy)
+        grow = min(space.START, writes)
+        # nocow: a tiny clone works, but new files in the home and beside the copies get different CoW flags (btrfs)
+        both, runtime = ('backups',), ('runtime',)
+        for split, reflink, floor, nocow in (((), False, 5000, False), (both, False, 5000, False),
+                                             ((), True, 5000, False), ((), True, 1 << 40, False),
+                                             (runtime, False, 0, False), (runtime, True, 0, False),
+                                             ((), False, 5000, True)):
+            with self.subTest(split=split, reflink=reflink, floor=floor, nocow=nocow):
+                self.split, self.reflink, self.floor = split, reflink or nocow, floor
+                if nocow:
+                    self.enterContext(mock.patch.object(coldcopy, '_device', lambda _: ('btrfs', 1)))
+                    self.enterContext(mock.patch.object(
+                        coldcopy, '_nocow', lambda fd: os.path.samestat(os.fstat(fd), self.data.stat())))
+                # the kept runtime, the target, the migration; then the restore and the old runtime the update pruned
+                work, old = 700 + 300 + writes, 700
+                if split == runtime:  # both on that disk, with the margin there too
+                    work, old = work - 300, 0
+                # where a write in place takes new blocks (any btrfs), the final pass can write the whole copy again
+                left = (max(floor + 2 * coldcopy.reflink_overhead(back), back + old + copy) if reflink
+                        else floor + back + old + copy * nocow)
+                cost = over if reflink else copy
+                need = {'home': work + left + (0 if split == both else cost)}
+                if split == both:
+                    need['backups'] = floor + cost
+                if split == runtime:
+                    need['runtime'] = floor + 300 + 700 + space.ROLLBACK_MARGIN
+                    self.room = lambda path: 1 << 50 if self.disk(path) == 'home' else 0
+                    with self.assertRaisesRegex(journal.Refused, r'old runtime 1024 MB with margin 1024 MB, floor'):
+                        switch._disk(self.cfg, copy, 700, 300, runtime_bytes=700)
+                self.fits_exactly(need, lambda: switch._disk(self.cfg, copy, 700, 300, runtime_bytes=700))
+                self.fits_exactly(need, lambda: switch._rollout_space_check(
+                    self.cfg, fx.LIVE, False, has_migrations=True))
+                if split == runtime:  # once it began, its way back asks for the same less one step of the margin
+                    # (the migration grew the database by all it may write)
+                    self.db.write_bytes(b'M' * (20000 + writes))
+                    step = space.ROLLBACK_MARGIN - space.RUNNING_MARGIN
+                    self.fits_exactly({'home': back - step, 'runtime': 700 + space.RUNNING_MARGIN},
+                                      lambda: self.way_back(copy))
+                    self.db.write_bytes(b'A' * 20000)
+                if split == both:  # the rehearsal and its restore, all on the backup disk
+                    need['backups'] = floor + 2 * copy + grow + copy + copy + grow + space.ROLLBACK_MARGIN
+                    self.fits_exactly(need, lambda: switch._rollout_space_check(
+                        self.cfg, fx.LIVE, True, has_migrations=True))
+
+    def way_back(self, copy):
+        if why := space.way_back(self.cfg, 'copy', copy, 700):
+            raise journal.Refused(why)
+
+    def test_a_switch_or_rollout_without_room_for_the_way_back_names_what_restores_left(self):
+        kept = [self.data / f'{live.DATABASE}{coldcopy.ASIDE}2025010{n}T000000Z' for n in (1, 2)]
+        temp, mark = self.data / f'.{live.DATABASE}{coldcopy.RESTORE_TEMP}20250101T000000Z', \
+            self.data / coldcopy.RESTORE_MARK
+        for p in (*kept, temp):
+            p.write_bytes(b'K' * 2 * coldcopy.MB)
+        looks = {
+            'switch': lambda: switch._disk(self.cfg, 20100, 700, 300, runtime_bytes=700),
+            'last look': lambda: self.fail_with(switch._room_gone(self.cfg, {'room': lambda *_, **kw: switch._disk(
+                self.cfg, 20100, 0, 300, runtime_bytes=700, **kw)})),
+            'rollout': lambda: switch._rollout_space_check(self.cfg, fx.LIVE, False, has_migrations=True)}
+        for name, look in looks.items():
+            for record, full in ((None, 'home'), ('whole', 'home'), ('{', 'home'), (None, 'runtime')):
+                with self.subTest(name, record=record, full=full):
+                    self.split = ('runtime',)
+                    self.room = lambda path, full=full: 0 if self.disk(path) == full else 1 << 50
+                    mark.unlink(missing_ok=True)
+                    if record:
+                        mark.write_text(record if record == '{' else json.dumps(
+                            {'oldHome': [kept[0].name], 'copy': str(self.backups / 'x')}))
+                    with self.assertRaises(journal.Refused) as e:
+                        look()
+                    said, free = str(e.exception), kept[1:] if record == 'whole' else kept
+                    self.assertNotIn('T3 is stopped', said)  # a planner asks for no less then
+                    if full == 'runtime':
+                        self.assertNotIn(str(self.data), said)
+                    elif record == '{':
+                        self.assertIn(str(mark), said)
+                        self.assertNotIn('mv -n', said)
+                    else:
+                        self.assertIn(f'mv -n -- {shlex.join(map(str, [*free, temp]))} <', said)
+                        for p in (*kept, temp):
+                            self.assertIn(f'{p} (2.0 MB)', said)
+                        self.assertEqual('must stay until it is done: 2.0 MB: ' + str(kept[0]) in said, bool(record))
+
+    def fail_with(self, why):
+        raise journal.Refused(why)
+
+    def test_a_rollout_on_an_existing_copy_asks_for_what_its_restore_will_write(self):
+        source = self.source()
+        self.room = lambda _: 2 * space.ROLLBACK_MARGIN  # enough for clones, not for a rehearsal's plain restore too
+        for flag, fits in ((False, True), (True, False)):  # that copy's files have another no-copy-on-write flag
+            with self.subTest(flag=flag), mock.patch.object(
+                    coldcopy, 'supports_reflink', lambda src, _dst, flag=flag: not (flag and source in str(src))), \
+                    contextlib.nullcontext() if fits else self.assertRaisesRegex(journal.Refused, 'its restore|way back'):
+                self.floor = space.ROLLBACK_MARGIN
+                switch._rollout_space_check(self.cfg, fx.LIVE, True, existing_copy=source, has_migrations=True)
+
+    def test_a_migration_counts_as_the_full_database_where_no_writes_are_counted(self):
+        size = 50 * space.START
+        self.assertEqual(space.start(size)[0], space.START)
+        with mock.patch.object(space, 'written', return_value=None):
+            self.assertEqual(space.start(size)[0], size)
+
+    def test_a_restore_stopped_anywhere_is_finished_by_the_next_with_every_version_kept(self):
+        source, events = self.source(), []
+        old = self.data / f'{live.DATABASE}{coldcopy.ASIDE}20250101T000000Z'
+        mark, settings = self.data / coldcopy.RESTORE_MARK, self.data / 'settings.json'
+
+        def stopping(real, after):
+            def call(*args, **kw):
+                events.append(1)
+                if len(events) == at and not after:
+                    raise Killed
+                got = real(*args, **kw)
+                if len(events) == at and after:
+                    raise Killed
+                return got
+            return call
+
+        def versions():
+            return {p.read_bytes()[:1] for p in self.data.glob(f'{live.DATABASE}{coldcopy.ASIDE}*')}
+        for prior in (False, True):
+            for self.reflink in (False, True):  # a probe that says yes: every clone fails after all
+                for after in (False, True):
+                    for writes in (False, True):  # a T3 that ran in between wrote the database
+                        at, stopped = 0, True
+                        while stopped:
+                            at += 1
+                            with self.subTest(prior=prior, probe=self.reflink, at=at, after=after, writes=writes):
+                                for p in self.data.iterdir():
+                                    p.unlink()
+                                self.db.write_bytes(b'B' * 20000)
+                                settings.write_bytes(b'b' * 100)
+                                old.write_bytes(b'O' * 10)
+                                if prior:
+                                    mark.write_text(json.dumps({'oldHome': [old.name], 'copy': source}))
+                                # one kept set more than one run needs: a stop before the record leaves it unnamed
+                                self.room = 5 * 20100 + 10 + self.floor
+                                events.clear()
+                                with mock.patch.multiple(
+                                        coldcopy, _copy_file=stopping(coldcopy._copy_file, after),
+                                        _fsync_dir=stopping(coldcopy._fsync_dir, after)), \
+                                        mock.patch.object(os, 'rename', stopping(os.rename, after)), \
+                                        mock.patch.object(os, 'unlink', stopping(os.unlink, after)):
+                                    try:
+                                        self.restore(source)
+                                        stopped = False
+                                    except Killed:
+                                        pass
+                                want = versions()
+                                if writes:
+                                    self.db.write_bytes(b'C' * 20000)
+                                    want.add(b'C')
+                                self.restore(source, self.reader)
+                                self.assertLessEqual(want | (set() if writes else {b'B'}), versions())
+                                self.assertEqual((self.db.read_bytes(), settings.read_bytes()),
+                                                 (b'A' * 20000, b'a' * 100))
+                                self.assertFalse(mark.exists())
+                                self.assertEqual(coldcopy._leftover_temps(str(self.data)), [])
+                        self.assertGreater(at, 10)
+
+    def test_a_stopped_restore_whose_temps_fill_the_disk_runs_again(self):
+        source = self.source()
+        for self.reflink in (False, True):
+            with self.subTest(probe=self.reflink):
+                self.db.write_bytes(b'B' * 20000)
+                self.room = 3 * 20100 + self.floor  # the home, the copy's files, the kept ones: no byte to spare
+                for p in self.data.glob(f'*{coldcopy.ASIDE}*'):
+                    p.unlink()
+                rename, unlink, freed = os.rename, os.unlink, []
+
+                def stop(src, dst):
+                    if coldcopy.ASIDE in os.path.basename(dst):
+                        raise Killed
+                    rename(src, dst)
+
+                def remove(path):  # as btrfs: the space is free again only after a sync of the filesystem
+                    freed.append(os.path.getsize(path) * (coldcopy.RESTORE_TEMP in path))
+                    unlink(path)
+                with mock.patch.object(os, 'unlink', remove), \
+                        mock.patch.object(coldcopy, '_syncfs', lambda _: freed.clear()), \
+                        mock.patch.object(coldcopy, '_free_bytes', lambda path: self.free(path) - sum(freed)):
+                    with mock.patch.object(os, 'rename', stop):
+                        for _ in range(2):
+                            with self.assertRaises(Killed):
+                                self.restore(source)
+                    self.assertEqual(self.free(None), self.floor)
+                    self.assertEqual(len(self.restore(source)['removedTemps']), 4)
+                self.assertEqual(self.db.read_bytes(), b'A' * 20000)
+
+    def test_a_refusal_for_room_names_what_stopped_restores_left_its_size_and_how_to_clear_it(self):
+        source, aside = self.source(), f'*{coldcopy.ASIDE}*'
+        for self.reflink in (False, True):
+            for stops in (1, 3):
+                with self.subTest(probe=self.reflink, stops=stops):
+                    for p in self.data.glob(aside):
+                        p.unlink()
+                    self.room = 1 << 40
+                    with mock.patch.object(coldcopy, '_write_mark', side_effect=Killed):
+                        for n in range(stops):  # a T3 wrote in between: each kept set is the only copy of its data
+                            self.db.write_bytes(b'BCD'[n:n + 1] * 2 * coldcopy.MB)
+                            with self.assertRaises(Killed), mock.patch.object(coldcopy, '_stamp', lambda: f'stop{n}'):
+                                self.restore(source)
+                    kept = sorted(self.data.glob(aside))
+                    self.assertEqual(len(kept), 2 * stops)
+                    temps = coldcopy._leftover_temps(str(self.data))
+                    self.assertTrue(temps)
+                    with self.assertRaises(OSError) as e:  # a pre-check removes nothing, so it names them too
+                        coldcopy.plan_restore(source, str(self.home), from_home=str(self.home), version=fx.LIVE,
+                                              floor_bytes=1 << 41)
+                    said = str(e.exception)
+                    # a temp file can be the last good one of another copy: to be moved as well, never removed
+                    self.assertIn(f'mv -n -- {shlex.join(map(str, [*kept, *(self.data / n for n in temps)]))} <', said)
+                    # both probe answers get past the clones' overhead, and not past plain copies
+                    self.room = sum(p.stat().st_size for p in self.data.iterdir()
+                                                          if p.name not in temps) + self.floor + coldcopy.MB
+                    with self.assertRaisesRegex(OSError, 'plain copies' if self.reflink else 'not enough free') as e:
+                        self.restore(source)
+                    for p in kept:
+                        for refusal in (str(e.exception), said):
+                            self.assertIn(f'{p} ({p.stat().st_size / coldcopy.MB:.1f} MB)', refusal)
+                    said = str(e.exception)  # restore() had removed the temp files
+                    self.assertIn(f'{len(kept)} file(s) earlier restores kept hold {2 * stops}.0 MB', said)
+                    self.assertIn('can be the only copy of older data', said)
+                    self.assertIn(f'mv -n -- {shlex.join(map(str, kept))} <', said)
+                    self.assertEqual(sorted(self.data.glob(aside)), kept)  # nothing is deleted
+                    self.assertEqual(coldcopy._leftover_temps(str(self.data)), [])
+
+    def test_a_second_kept_file_that_cannot_be_written_leaves_no_aside(self):
+        source, real = self.source(), coldcopy._copy_file
+        self.db.write_bytes(b'B' * 20000)
+        (self.data / 'settings.json').write_bytes(b'b' * 100)
+        self.room = 1 << 40
+
+        def full(src, dst, *args):
+            if dst.endswith('-aside') and 'settings' in dst:
+                raise OSError(errno.ENOSPC, 'full')
+            return real(src, dst, *args)
+        for _ in range(2):
+            with mock.patch.object(coldcopy, '_copy_file', full), self.assertRaises(OSError):
+                self.restore(source)
+            self.assertEqual(list(self.data.glob(f'*{coldcopy.ASIDE}*')), [])
+            self.assertEqual(self.db.read_bytes(), b'B' * 20000)
+        self.assertEqual(len(self.restore(source)['movedAside']), 2)
+
+    def test_a_clone_that_fails_is_never_a_plain_copy_without_room(self):
+        source, self.reflink = self.source(), True
+        self.db.write_bytes(b'B' * 20000)
+        before = {p.name: p.read_bytes() for p in self.data.iterdir()}
+        need = 2 * coldcopy.reflink_overhead(20100) + self.floor
+        self.room = lambda _: need - 1  # clones that work, one byte short: only the check under the lock can refuse
+        with mock.patch.object(coldcopy, '_try_reflink_fd',
+                               lambda src, dst: os.write(dst, os.pread(src, 1 << 20, 0))), \
+                self.assertRaisesRegex(OSError, 'not enough free disk'):
+            self.restore(source)
+        self.assertEqual({p.name: p.read_bytes() for p in self.data.iterdir()
+                          if not p.name.startswith(coldcopy.OWNER_LOCK)}, before)
+        self.room = 3 * 20100 + self.floor - 1  # room for the clones, one byte short of plain copies
+        with self.assertRaisesRegex(OSError, 'as plain copies.*the home is unchanged'):
+            self.restore(source)
+        self.assertEqual({p.name: p.read_bytes() for p in self.data.iterdir()
+                          if not p.name.startswith(coldcopy.OWNER_LOCK)}, before)
+        self.room += 1
+        self.restore(source)
+        self.assertEqual(self.db.read_bytes(), b'A' * 20000)
 
 
 class SwitchBase(unittest.TestCase):
@@ -748,7 +1083,7 @@ class Refusals(SwitchBase):
         copy, keep, install = disk.call_args_list[0].args[1:]
         self.assertEqual(copy, coldcopy._plan_total(cfg))
         self.assertEqual(keep, keptruntime.size(cfg, fx.LIVE))
-        self.assertEqual(install, switch._tree_bytes(self.m.path(f'stage/{fx.TARGET}')))
+        self.assertEqual(install, space.tree_bytes(self.m.path(f'stage/{fx.TARGET}')))
         self.assertGreater(keep * install, 0)
         self.assertNotIn('quiet', self.calls())
 
@@ -759,8 +1094,11 @@ class Refusals(SwitchBase):
         with self.assertRaises(journal.Refused) as cm:
             switch._disk(cfg, free // 2, free // 2, 2 * coldcopy.MB, reflink=False)  # each fits alone, not all three
         self.assertIn('nothing was changed', str(cm.exception))
-        # With reflink and no migrations, copy shares blocks so only overhead + runtimes + floor counts.
-        switch._disk(cfg, free // 2, 0, 0, has_migrations=False, reflink=True)
+        # With reflink and no migrations the copy shares its blocks: what counts is its overhead, the floor and the way
+        # back, with the final pass that may write the whole copy again.
+        switch._disk(cfg, free // 4, 0, 0, has_migrations=False, reflink=True)
+        with self.assertRaisesRegex(journal.Refused, 'final pass'):
+            switch._disk(cfg, free // 2, 0, 0, has_migrations=False, reflink=True)
 
     def test_migrations_reserve_what_their_rehearsal_wrote_or_the_full_database(self):
         # Catch-up 6872 with its real sizes: 16 migrations that write 0.12 GB on a 20.3 GB copy, 23.6 GB by now, on a
@@ -792,6 +1130,29 @@ class Refusals(SwitchBase):
             room[0] = disk * 12 // 100 + 3 * 1024 ** 3
             self.switch(owner_says_go=True)
         self.assertEqual(self.last_run()['end']['result'], 'ok')
+
+    def test_room_that_went_during_the_copy_refuses_before_the_last_guard_and_server_looks(self):
+        self.rehearsed()
+        real, free, looks = coldcopy._free_bytes, [None], []
+        changed, alive, gap = check.server_changed, coldcopy._guard_alive, coldcopy.open_gap
+
+        def look(name, got):
+            looks.append(name)
+            return got
+        with mock.patch.object(coldcopy, '_free_bytes', lambda p: look('room', real(p) if free[0] is None or not (
+                    'pre' in self.calls()) else free[0])), \
+                mock.patch.object(check, 'server_changed', lambda *a: look('server', changed(*a))), \
+                mock.patch.object(coldcopy, '_guard_alive', lambda *a: look('guard', alive(*a))), \
+                mock.patch.object(coldcopy, 'open_gap', lambda *a: look('gap', gap(*a))):
+            free[0] = space.ROLLBACK_MARGIN  # the floor is there, not the room a rollback needs
+            self.refused('way back', 'T3 was not stopped')
+            self.assertEqual([c for c in self.calls() if c in ('pre', 'post')], ['pre', 'post'])
+            self.assertFalse(os.listdir(self.m.backups))
+            free[0] = None
+            self.switch()
+        at = looks.index('gap')  # the first thing of the stop itself
+        last = looks[at - looks[:at][::-1].index('room'):at]
+        self.assertLessEqual({'server', 'guard'}, set(last))
 
     def test_no_whole_old_runtime_to_keep_refuses_before_any_step(self):
         self.rehearsed()
@@ -2010,6 +2371,129 @@ class WayBack(SwitchBase):
                                                     'rolled-back', 'post-hooks'])
         # the switch moved the user's t3 to the target; W1 moves it back to the build it runs
         self.assertEqual(os.path.realpath(self.link), self.m.path(f'home/runtime/versions/{fx.LIVE}/t3'))
+
+    def filled_by_the_update(self, short):
+        """A disk far below the floor once the update ran, `short` bytes too small for what W1 then writes: free() of
+        coldcopy for a disk that holds the home's files and runtimes. The target never gets ready; its service runs."""
+        self.configure(freeFloorMb=4096)
+        self.rehearsed()
+        self.mode, self.short, size = 'never', short, []
+        data, versions = self.m.path('home/userdata'), self.m.path('home/runtime/versions')
+
+        def used():
+            return space.tree_bytes(versions) + sum(
+                os.lstat(os.path.join(data, n)).st_size for n in os.listdir(data)
+                if os.path.isfile(os.path.join(data, n)) and not n.startswith((coldcopy.OWNER_LOCK,
+                                                                               'server-runtime')))
+
+        def free(_path):
+            if not any(c[1] == 'update' for c in self.t3_calls):
+                return 1 << 40
+            if not size:
+                files = coldcopy.read_manifest(self.copied())['files']
+                size.append(used() + space.RUNNING_MARGIN + space.old_runtime(config.load(), fx.LIVE) + sum(
+                    f['bytes'] for f in files if f['path'] in coldcopy.ROLLBACK_FILES) + sum(
+                    os.path.getsize(os.path.join(data, n))
+                    for n in coldcopy._replaced(data, coldcopy.DEFAULT_RESTORE)))
+            return size[0] - used() - self.short
+        self.enterContext(mock.patch.object(coldcopy, '_free_bytes', free))
+        self.enterContext(mock.patch.object(coldcopy, 'supports_reflink', return_value=False))
+
+    def copied(self):
+        return back.copies(config.load())[0][0]
+
+    def test_the_way_back_may_use_the_reserve_once_t3_is_down(self):
+        self.filled_by_the_update(short=0)
+        with self.assertRaises(RuntimeError) as cm:
+            self.switch()
+        self.assertIn('rolled back', str(cm.exception))
+        self.assert_rolled_back()
+
+    def test_a_way_back_one_byte_short_leaves_the_target_running_and_by_hand_it_needs_no_more(self):
+        self.filled_by_the_update(short=1)
+        with self.assertRaisesRegex(RuntimeError, 'putting T3 back failed.* margin 768 MB'):
+            self.switch()
+        at = coldcopy.read_manifest(self.copied())['createdAt']
+
+        def by_hand():
+            return back.run_back(config.load(), self.adapter, 'w1', lose_work_since=at, say=self.said.append)
+        again = f'`t3-golive back --way w1 --lose-work-since {at}`'
+        for self.short, step in ((300 * coldcopy.MB, '; nothing was'),  # too little with T3 stopped too: no step
+                                 (1, f', and that is free: stop T3 .* {again}')):
+            with self.assertRaisesRegex(
+                    journal.Refused, f'margin 768 MB.*; once T3 is stopped the same way back needs 512 MB there{step}'):
+                by_hand()
+        self.assertEqual(self.calls().count('stop'), 1)  # the switch's own
+        self.assertTrue(self.adapter.service()['active'])
+        self.short = 0
+        self.assertEqual(by_hand()['version'], fx.LIVE)
+        self.assertEqual(self.server()['version'], fx.LIVE)
+        self.assertEqual(sha(self.m.path('home/userdata/statev2.sqlite')), self.db_before)
+
+    def began_with_no_byte_to_spare(self, written):
+        """A switch without migrations on a disk where clones work, with exactly the room its last look asks for. Then
+        the final pass writes every block of the copy again, the kit `written` bytes more until W1 looks, and one more
+        step of the margin until restore() does. The target never gets ready; its service runs."""
+        self.configure(freeFloorMb=100)
+        self.rehearsed(migrations=[])
+        self.m.set_report(self.after)
+        self.mode, self.taken, self.size = 'never', 0, None
+        data, versions = self.m.path('home/userdata'), self.m.path('home/runtime/versions')
+        self.m.write(f'home/userdata/{live.DATABASE}', b'A' * 4 * coldcopy.MB)
+        self.db_before = sha(self.m.path(f'home/userdata/{live.DATABASE}'))
+        look, finish, w1 = switch._room_gone, coldcopy.finish_copy, back.restore_and_downgrade
+
+        def used():
+            return self.taken + space.tree_bytes(versions) + sum(
+                e.stat().st_size for e in os.scandir(data)
+                if e.is_file() and not e.name.startswith(coldcopy.OWNER_LOCK))
+
+        def last_look(*args):
+            low, high = used(), 1 << 40
+            while low < high:
+                self.size = (low + high) // 2
+                low, high = (low, self.size) if look(*args) is None else (self.size + 1, high)
+            self.size = low
+            return look(*args)
+
+        def final_pass(*args):
+            got = finish(*args)
+            self.taken += got[1]
+            return got
+
+        def way_back(run, cfg, adapter, *args, **kw):
+            self.m.write(f'home/userdata/{live.DATABASE}', b'B' * 4 * coldcopy.MB)  # the target's, as large as before
+            self.taken += written
+            stop = adapter.stop
+
+            def stopping():
+                self.taken += 255 * coldcopy.MB * adapter.service()['active']
+                stop()
+            with mock.patch.object(adapter, 'stop', stopping):
+                return w1(run, cfg, adapter, *args, **kw)
+        for module, name, value in (
+                (coldcopy, '_free_bytes', lambda _: 1 << 50 if self.size is None else self.size - used()),
+                (coldcopy, 'supports_reflink', lambda *_: True), (switch, '_room_gone', last_look),
+                (coldcopy, 'finish_copy', final_pass), (back, 'restore_and_downgrade', way_back)):
+            self.enterContext(mock.patch.object(module, name, value))
+
+    def test_what_the_kit_writes_after_the_last_look_never_refuses_the_way_back(self):
+        self.began_with_no_byte_to_spare(255 * coldcopy.MB)  # the last MB of the step: the fake target's own files
+        with self.assertRaises(RuntimeError) as cm:
+            self.switch()
+        self.assertIn('rolled back', str(cm.exception))
+        self.assert_rolled_back()
+
+    def test_a_way_back_refused_for_what_t3_wrote_goes_through_by_the_step_it_names(self):
+        self.began_with_no_byte_to_spare(300 * coldcopy.MB)
+        with self.assertRaisesRegex(RuntimeError, 'putting T3 back failed.*, and that is free: stop T3 '):
+            self.switch()
+        self.taken -= 300 * coldcopy.MB  # way_back adds it again
+        self.adapter.stop()
+        at = coldcopy.read_manifest(self.copied())['createdAt']
+        self.assertEqual(back.run_back(config.load(), self.adapter, 'w1', lose_work_since=at,
+                                       say=self.said.append)['version'], fx.LIVE)
+        self.assertEqual(sha(self.m.path('home/userdata/statev2.sqlite')), self.db_before)
 
     def test_a_server_that_dies_mid_verify_goes_back(self):
         self.rehearsed()
