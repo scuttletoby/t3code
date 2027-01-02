@@ -24,7 +24,7 @@ jobs:
     needs: parts
     name: ${{ matrix.part.os }} ${{ matrix.part.run }}
     runs-on: ${{ matrix.part.os }}
-    timeout-minutes: 12
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       max-parallel: 14
@@ -34,11 +34,15 @@ jobs:
       - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           sparse-checkout: fork-kit/protected-proof-windows
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      - if: runner.os == 'Linux'
+        run: bash fork-kit/protected-proof-windows/vm.sh
+      - if: runner.os == 'Windows'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: "24.23.0"
           package-manager-cache: false
       - name: Free-time agents as a second standard Windows account
+        if: runner.os == 'Windows'
         shell: bash
         env:
           PART: ${{ matrix.part.run }}
