@@ -1,5 +1,5 @@
 {
-  "why": "#822: without signing secrets electron-builder finds no identity and signs nothing, so the shipped macOS app keeps only the linker signature of Electron's own executable, which seals none of the renamed bundle, and `codesign --verify --deep --strict` fails on it (\"code has no resources but signature indicates they must be present\"). For an unsigned build the fork's line sets identity \"-\" and the sign hook scripts/fork-codesign.cjs, which runs `codesign --force --deep --sign -` as electron-builder's last change to the bundle, before the zip and dmg are made from it. Signed builds keep upstream's line and scripts/sign-macos.ts. fork-release.yml's verify_mac_signature job checks the app in each shipped zip and dmg. Tested in scripts/fork-codesign.test.ts. Drop this seam when upstream ad-hoc signs unsigned macOS builds, or when the fork signs with a Developer ID (#803). #2800 moves finished artifacts out of a disposable stage to avoid writing them twice. Keep the upstream copy path for --keep-stage and failed renames (including across filesystems). Drop these lines and their lost counts when upstream moves disposable artifacts. #3240 publishes only an AppImage on Linux. Building the extra Debian package makes electron-builder advertise a missing file in latest-linux.yml. Drop the target condition if the fork ships Debian packages or upstream makes this optional.",
+  "why": "#822: without signing secrets electron-builder finds no identity and signs nothing, so the shipped macOS app keeps only the linker signature of Electron's own executable, which seals none of the renamed bundle, and `codesign --verify --deep --strict` fails on it (\"code has no resources but signature indicates they must be present\"). For an unsigned build the fork's line sets identity \"-\" and the sign hook scripts/fork-codesign.cjs, which runs `codesign --force --deep --sign -` as electron-builder's last change to the bundle, before the zip and dmg are made from it. Signed builds keep upstream's line and scripts/sign-macos.ts. fork-release.yml's verify_mac_signature job checks the app in each shipped zip and dmg. Tested in scripts/fork-codesign.test.ts. Drop this seam when upstream ad-hoc signs unsigned macOS builds, or when the fork signs with a Developer ID (#803). #2800 moves finished artifacts out of a disposable stage to avoid writing them twice. Keep the upstream copy path for --keep-stage and failed renames (including across filesystems). Drop these lines and their lost counts when upstream moves disposable artifacts. #3240 publishes only an AppImage on Linux. Building the extra Debian package makes electron-builder advertise a missing file in latest-linux.yml. Drop the target condition if the fork ships Debian packages or upstream makes this optional. #3267 keeps applied pnpm patches out of app.asar and the Windows server.asar. Drop the patches exclusions when upstream PR #67378 lands. The packaged monitor and Linux capture helpers run from extraResources. Drop their exclusions when upstream also removes the archive copies or changes where helpers run.",
   "added": [
     "});",
     "}",
@@ -19,6 +19,17 @@
     "(yield* fs.rename(from, to).pipe(",
     "if (!moved) {",
     "// Fork releases publish only the AppImage. Building a deb adds a dead link to the feed.",
-    "...(target === \"AppImage\" && /[.-]fork\\.\\d+$/.test(version) ? { target: [target] } : {}),"
+    "...(target === \"AppImage\" && /[.-]fork\\.\\d+$/.test(version) ? { target: [target] } : {}),",
+    "\"!apps/desktop/prod-resources/kde-capture\",",
+    "\"!apps/desktop/prod-resources/kde-capture/**/*\",",
+    "\"!apps/desktop/prod-resources/hyprland-capture\",",
+    "\"!apps/desktop/prod-resources/hyprland-capture/**/*\",",
+    "\"!apps/desktop/prod-resources/resource-monitor\",",
+    "\"!apps/desktop/prod-resources/resource-monitor/**/*\",",
+    "// Staged for `pnpm install`, which has applied them by now.",
+    "\"!patches\",",
+    "\"!patches/**/*\",",
+    "\"patches\",",
+    "\"patches/**\","
   ]
 }

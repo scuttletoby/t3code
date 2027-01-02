@@ -1,10 +1,17 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { createPackageWithOptions, extractFile, listPackage } from "@electron/asar";
 import { it as effectIt } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { createBuildConfig, resolveGitHubPublishConfig } from "./build-desktop-artifact.ts";
+import {
+  createBuildConfig,
+  packWindowsServerAsar,
+  resolveGitHubPublishConfig,
+} from "./build-desktop-artifact.ts";
 import { releaseRepositoryDefine, resolveReleaseRepository } from "./lib/release-repository.ts";
 
 const desktopFeedRepository = (env: Record<string, string>) =>
@@ -31,6 +38,72 @@ describe("release repository build setting", () => {
         });
       }
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  effectIt.effect(
+    "packs patched code without patch inputs and ships helpers only in resources",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const sourceDir = path.join(root, "stage");
+        const resources = path.join(root, "resources");
+        const write = Effect.fnUntraced(function* (file: string, contents: string) {
+          const target = path.join(sourceDir, file);
+          yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+          yield* fs.writeFileString(target, contents);
+        });
+        const sdk = "node_modules/@cursor/sdk/dist/bundled/index.js";
+        const nested = "node_modules/example/patches/data";
+        yield* write("patches/sdk.patch", "build input");
+        yield* write(nested, "runtime data");
+        yield* write("node_modules/example/addon.node", "MZ");
+        yield* write(
+          sdk,
+          yield* fs.readFileString(path.join(import.meta.dirname, "../apps/server", sdk)),
+        );
+
+        const server = path.join(root, "server.asar");
+        yield* packWindowsServerAsar({ sourceDir, asarPath: server, arch: "x64" });
+
+        const config = yield* createBuildConfig(
+          "linux",
+          "AppImage",
+          "0.1.9-fork.2",
+          false,
+          false,
+          undefined,
+          undefined,
+        );
+        const prod = "apps/desktop/prod-resources";
+        const helpers = ["kde-capture", "hyprland-capture", "resource-monitor"];
+        yield* write(`${prod}/icon.png`, "icon");
+        for (const helper of helpers) yield* write(`${prod}/${helper}/binary`, helper);
+        yield* fs.makeDirectory(resources);
+        for (const { from, to } of config.extraResources as Array<{ from: string; to: string }>) {
+          if (helpers.includes(to))
+            yield* fs.copy(path.join(sourceDir, from), path.join(resources, to));
+        }
+        const app = path.join(resources, "app.asar");
+        const ignore = (config.files as string[])
+          .filter((glob) => glob.startsWith("!"))
+          .map((glob) => glob.slice(1));
+        yield* Effect.promise(() =>
+          createPackageWithOptions(sourceDir, app, { globOptions: { cwd: sourceDir, ignore } }),
+        );
+        for (const archive of [app, server]) {
+          expect(listPackage(archive, { isPack: false })).not.toContain(path.join("/", "patches"));
+          expect(extractFile(archive, nested).toString()).toBe("runtime data");
+          expect(extractFile(archive, sdk).toString()).toContain("__t3ParentRules");
+        }
+        const packed = listPackage(app, { isPack: false });
+        expect(extractFile(app, `${prod}/icon.png`).toString()).toBe("icon");
+        for (const helper of helpers) {
+          expect(packed).not.toContain(path.join("/", prod, helper));
+          expect(yield* fs.readFileString(path.join(resources, helper, "binary"))).toBe(helper);
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it("is empty (the upstream default) when unset or blank", () => {
