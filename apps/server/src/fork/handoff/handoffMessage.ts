@@ -98,6 +98,24 @@ export const handoffNewerRules = (count: number) =>
 /** Part 2 of a handoff queued while the old session still writes its notes. */
 export const HANDOFF_NOTES_IN_THREAD = `Use t3_thread_read to check the last write turn for replies starting with ${HANDOFF_AGENT_MARKER}. If none are available, use state_now and the recent conversation in this thread.`;
 
+/** Where the notes of a turn moved while it worked are, until T3 puts them in. */
+export const HANDOFF_MOVE_NOTES_IN_THREAD = `The old session's notes are its last reply in this thread, which starts with ${HANDOFF_AGENT_MARKER}: read it with t3_thread_read. If there is none, use state_now and the recent conversation in this thread.`;
+
+/** After a turn moved while it worked (`turnMove.ts`): the request is this session's to finish. */
+export const HANDOFF_MOVE_RULES =
+  "The old session's context was full in the middle of this request, so the request is not done and is yours now. Carry it on from the notes' next step. Before you repeat anything that leaves a mark (a commit, a pull request, a message, a started task), check whether it is already there. Whoever asked has seen no result: your last reply is the only one they get, so answer the whole request in it, with what the notes already found. Earlier history: t3_thread_read.";
+
+const requestBlock = (requests: ReadonlyArray<string>, newToken: () => string) => {
+  let token = newToken();
+  while (requests.some((text) => text.includes(token))) token = newToken();
+  return [
+    `The request this thread is working on, as it was sent${requests.length === 1 ? "" : ", oldest message first"} (it ends only at the end line with ${token}):`,
+    fenceLine("begin", "request", token),
+    requests.join("\n\n---\n\n"),
+    fenceLine("end", "request", token),
+  ].join("\n");
+};
+
 /** After a run stopped at the usage limit, with the person's auto-resume on: carry it on. */
 export const HANDOFF_LIMIT_RESUME_RULES =
   "The last request stopped at a usage limit before it finished. Carry it on from where it stopped, from the recent conversation above. Earlier history: t3_thread_read.";
@@ -139,6 +157,8 @@ export function handoffMessageText(input: {
    * person's `autoResumeLimitedThreads`: on, the new session carries the request on; off, it waits.
    */
   readonly stoppedAtLimit?: { readonly autoResume: boolean } | undefined;
+  /** The source run was moved while it worked: the messages of the request to carry on. */
+  readonly moved?: { readonly requests: ReadonlyArray<string> } | undefined;
   /** The `command` source's result. */
   readonly command?: HandoffCommandResult | undefined;
   /** The `agent` source's result: the old session's reply to the write turn, or still being written. */
@@ -194,10 +214,12 @@ export function handoffMessageText(input: {
       ...stateList(input.stateSources ?? [], (line) => line, "state_now", listBudget),
     ].join("\n");
 
+  const notesInThread =
+    input.moved === undefined ? HANDOFF_NOTES_IN_THREAD : HANDOFF_MOVE_NOTES_IN_THREAD;
   const notes =
     input.agent !== undefined
       ? input.agent === "writing"
-        ? HANDOFF_NOTES_IN_THREAD
+        ? notesInThread
         : input.agent.ok
           ? fencedNotes(
               HANDOFF_AGENT_FENCE,
@@ -230,15 +252,17 @@ export function handoffMessageText(input: {
     return `Recent conversation:\n${renderHistory(selected.messages, selected.context)}`;
   };
   const rules =
-    input.stoppedAtLimit === undefined
-      ? input.queuedSenders === undefined
-        ? HANDOFF_RULES
-        : newer.length === 0
-          ? `${HANDOFF_RULES} ${input.agent === "writing" ? HANDOFF_LOOK_FOR_NEWER : HANDOFF_NEWER_MAY_FOLLOW}`
-          : handoffNewerRules(newer.length)
-      : input.stoppedAtLimit.autoResume
-        ? HANDOFF_LIMIT_RESUME_RULES
-        : HANDOFF_LIMIT_WAIT_RULES;
+    input.moved !== undefined
+      ? HANDOFF_MOVE_RULES
+      : input.stoppedAtLimit === undefined
+        ? input.queuedSenders === undefined
+          ? HANDOFF_RULES
+          : newer.length === 0
+            ? `${HANDOFF_RULES} ${input.agent === "writing" ? HANDOFF_LOOK_FOR_NEWER : HANDOFF_NEWER_MAY_FOLLOW}`
+            : handoffNewerRules(newer.length)
+        : input.stoppedAtLimit.autoResume
+          ? HANDOFF_LIMIT_RESUME_RULES
+          : HANDOFF_LIMIT_WAIT_RULES;
 
   // The write turn can contain a separate exchange steered in by the person. The service
   // passes just that exchange alongside notes. A stopped request needs its transcript to resume.
@@ -248,8 +272,12 @@ export function handoffMessageText(input: {
   const fallback =
     input.command?.ok && input.agent === undefined
       ? "The handoff command output was too large. Read earlier messages with t3_thread_read."
-      : HANDOFF_NOTES_IN_THREAD;
-  for (const source of [notes, fallback]) {
+      : notesInThread;
+  const request =
+    input.moved === undefined || input.moved.requests.length === 0
+      ? []
+      : [requestBlock(input.moved.requests, newToken)];
+  for (const source of [notes, fallback].map((part) => [...request, part].join("\n\n"))) {
     if (!fitsHandoff(source)) continue;
     const full = facts(limit);
     if (includeHistory) {

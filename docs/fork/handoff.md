@@ -66,9 +66,37 @@ queue, the restart rules, the notices and **Hand off now**.
 - It never hands off for its account alone. Upstream's resume moves such a thread, as before.
 - A delegated child is left alone at its turn end: that turn hands its result to the parent, and
   most children never run again. Its one result stays the one its task's run gave.
-- **Not covered yet:** one long turn that fills the context before it ends still compacts
-  ([#3250](https://github.com/scuttletoby/t3code/issues/3250)).
 - A turn end far from full costs two small reads (the runs, and the session's newest size).
+
+### One long turn that fills the context
+
+Most compactions come inside a turn, not between two. With the mode `off`, T3 also looks before each
+tool call of a Claude turn, a delegated child's too. Within the same 20,000 tokens the turn moves
+(`turnMove.ts`):
+
+1. T3 queues the fresh session behind the running turn (message id `handoff:<thread>:<run>:turn:loud`).
+   Its first text stands on its own and holds the request word for word.
+2. Only then is the call refused, before it starts. The refusal asks the agent to end the turn with
+   its notes as the reply. There is no extra notes turn.
+3. At the turn's end T3 puts the notes into the queued message and lets it start. The fresh session
+   carries the same request on, and its last reply is the answer.
+
+- **A parent gets one result.** A child with a queued run still works, so the notes are never taken
+  for its result. The fresh session keeps the child's task and the result shape a program asked for.
+  If a child's fresh session fails, that failure is the one result: T3 does not try it again.
+- **It never strands a turn.** When the fresh session cannot be queued (a question is open, the session
+  has background work running, which would end with it, or the send is refused), the call runs and the
+  provider compacts. T3 tries again at a later call. `t3_submit_output` always runs.
+- **Again, or after a restart,** the queued session is found by its id: the next call is only refused
+  and no second session is made. If the restart cut the turn and nothing continued it, the queued
+  session is taken out and the old one stays. The same when the person stops the turn, or it fails.
+- A turn that ends without notes after a refused call still moves, with the recent conversation in
+  their place. One that had no call refused was finished: its reply stands, and nothing is sent.
+- A message sent meanwhile waits behind the fresh session and reaches it.
+- A fresh session that fills up moves again, and still holds the first request.
+- **Not covered:** Codex has no such check before a call here, so a long Codex turn still compacts.
+  Claude's own subagents have no T3 session. In 2 of 106 measured compactions one step jumped over
+  the whole 20,000, so a rare one is left.
 
 ## Threads with a role
 

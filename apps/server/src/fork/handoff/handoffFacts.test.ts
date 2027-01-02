@@ -65,27 +65,38 @@ describe("parseHandoffMessageId", () => {
       runId,
       loud: false,
       retry: false,
+      turn: false,
     });
     expect(parseHandoffMessageId(threadId, `${handoffMessageId}:retry1`)).toEqual({
       runId,
       loud: false,
       retry: true,
+      turn: false,
     });
     expect(parseHandoffMessageId(threadId, `${handoffMessageId}:loud`)).toEqual({
       runId,
       loud: true,
       retry: false,
+      turn: false,
     });
     expect(parseHandoffMessageId(threadId, `${handoffMessageId}:loud:retry1`)).toEqual({
       runId,
       loud: true,
       retry: true,
+      turn: false,
+    });
+    expect(parseHandoffMessageId(threadId, `${handoffMessageId}:turn:loud:retry1`)).toEqual({
+      runId,
+      loud: true,
+      retry: true,
+      turn: true,
     });
     // The marks in the wrong order name no real run, and the loud mark still alerts.
     expect(parseHandoffMessageId(threadId, `${handoffMessageId}:retry1:loud`)).toEqual({
       runId: `${runId}:retry1`,
       loud: true,
       retry: false,
+      turn: false,
     });
     expect(parseHandoffMessageId(threadId, `handoff:${threadId}::loud`)).toBeNull();
     expect(parseHandoffMessageId(ThreadId.make("other"), handoffMessageId)).toBeNull();
