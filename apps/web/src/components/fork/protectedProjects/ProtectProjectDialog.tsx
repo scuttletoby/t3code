@@ -133,9 +133,9 @@ export function ProtectProjectDialog({
                 </p>
               </>
             ) : step === "running" ? (
-              <p className="flex items-center gap-2 text-sm text-foreground" role="status">
-                <Spinner size="sm" />
-                {protectedWordCopy("setting-up", m)}
+              <p className="flex items-start gap-2.5 text-sm text-foreground" role="status">
+                <Spinner size="md" className="mt-0.5 shrink-0" />
+                <span>{protectedWordCopy("setting-up", m)}</span>
               </p>
             ) : (
               <div className="space-y-3 text-sm text-muted-foreground" role="status">
@@ -166,9 +166,11 @@ export function ProtectProjectDialog({
             )}
           </div>
         </WizardPanel>
-        {step === "running" ? null : plan.setup === "command" || step === "ended" ? (
+        {plan.setup === "command" || step === "running" || step === "ended" ? (
           <WizardFooter>
-            <Button onClick={onClose}>{gt({ context: "button, closes the dialog" })`Close`}</Button>
+            <Button disabled={step === "running"} onClick={onClose}>{gt({
+              context: "button, closes the dialog",
+            })`Close`}</Button>
           </WizardFooter>
         ) : step === "questions" ? (
           <WizardFooter

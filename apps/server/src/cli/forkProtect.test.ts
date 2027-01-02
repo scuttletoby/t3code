@@ -9,7 +9,7 @@ import {
 } from "@t3tools/contracts";
 import { sendReason } from "@t3tools/shared/forkProtected";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type * as Cause from "effect/Cause";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -83,6 +83,7 @@ const pressing = (keys: ReadonlyArray<ReadonlyArray<string>>) => {
           key: { name, ctrl: name === "escape", meta: false, shift: false },
         });
       }
+      yield* Queue.end(input);
       return input;
     }),
     readLine: Effect.succeed(""),
@@ -197,7 +198,8 @@ it.layer(NodeServices.layer)("t3 protect", (it) => {
   it.effect("starts nothing without a person at the terminal", () =>
     Effect.gen(function* () {
       const { ended } = yield* run([], {}, false);
-      expect(ended._tag).toBe("Failure");
+      const why = ended._tag === "Failure" ? Cause.pretty(ended.cause) : ended._tag;
+      expect(why).toContain("Run it yourself in a terminal window.");
     }),
   );
 });
