@@ -6,8 +6,8 @@ kernel's count of what its processes wrote: the database, its WAL and temporary 
 less than what they took. The switch reserves that figure with a margin (measured). Before a rehearsal nobody knows
 it: it starts with a small reserve (start) and Watch stops it before the free space reaches the machine's reserve.
 
-Room for the way back W1 is judged here too (short), before T3 stops: once it is down nothing but what the restore
-itself writes is asked for. A rollback is what the machine's reserve is for, so it may use it, but must fit the disk.
+Room for the way back W1 is judged here too, before T3 stops: a switch and a rollout keep it free besides the machine's
+reserve (short). W1 itself asks only for what it writes (way_back): a rollback is what that reserve is for.
 """
 import collections, math, os, subprocess, time
 
@@ -85,7 +85,17 @@ def rollback(cfg, copy_bytes, runtime_bytes, growth=0):
             (os.path.join(cfg.home, 'runtime'), runtime_bytes, f'old runtime {runtime_bytes // MB} MB')]
 
 
-def short(cfg, work, back, reflink, floors, unreadable=None):
+def way_back(cfg, copy_bytes, runtime_bytes):
+    """Why a disk has no room for a W1 (rollback), or nothing. Never the machine's reserve, also when a T3 still runs: a
+    failed switch leaves one that may not answer. copy_bytes None: T3 is down and restore() asks for its own files."""
+    (data, need, _), runtime = rollback(cfg, copy_bytes or 0, runtime_bytes)
+    need -= ROLLBACK_MARGIN  # kept on each disk it writes on instead
+    back = [(data, need, f'way back {need // MB} MB')] * (copy_bytes is not None) + [runtime] * bool(runtime_bytes)
+    margin = ROLLBACK_MARGIN, f'margin {ROLLBACK_MARGIN // MB} MB'
+    return back and short(cfg, [], back, False, {coldcopy._device(coldcopy._existing(b[0])): margin for b in back})
+
+
+def short(cfg, work, back, reflink, floors):
     """Why a disk has no room for `work`, then for the rollback `back` (each [(folder, bytes, label)], back[0] the
     data), or None. What must be free on a disk once the work is done: the floor and all of the rollback's bytes; on
     the data's disk, when its files can be reflinks, the larger of the floor with their overhead and those bytes.
@@ -96,7 +106,7 @@ def short(cfg, work, back, reflink, floors, unreadable=None):
             path = coldcopy._existing(folder)
             dev = coldcopy._device(path)
             if dev not in floors:
-                floors[dev] = coldcopy.floor_bytes(cfg, path, unreadable)
+                floors[dev] = coldcopy.floor_bytes(cfg, path)
             disk = disks.setdefault(dev, [path, 0, 0, []])
             disk[at] += size
             disk[3] += [label] if size else []

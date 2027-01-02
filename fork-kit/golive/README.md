@@ -284,7 +284,7 @@ Restore primitive (`coldcopy.restore(run, copy_dir, home, from_home=..., version
 and `back`; only inside a journalled step, with the home's server stopped): takes only a copy whose manifest
 names that home and live version (else `WrongCopy`), reads the copy back against its manifest first, refuses
 while any server holds the ownership lock, and needs free disk for the copy's files plus a kept copy of each
-home file they replace plus the floor (for W1, whose T3 is down, only a 1 GiB margin; all these checks run again
+home file they replace plus the floor (for W1 only a 1 GiB margin; all these checks run again
 under the ownership lock, the disk once the temp files below are gone). A file that turns out not to be a reflink is
 checked again as a plain copy: without room, this run's temp files go and the home stays as it is. In order, each
 step fsynced:
@@ -371,8 +371,13 @@ without its WAL. The kept files are independent copies, so they stay exactly the
 running the restore again, or, with T3 stopped, first removing the home's `-wal`, `-journal` and `-shm`, then
 putting back the kept files the record names and removing the record. Putting back drops the half-way home: if
 a T3 ran on it after the stop, run the restore again instead (it keeps what that T3 wrote). The kit never
-removes kept files; `kept_files` lists them, and a restore's refusal for free disk names them, with the ones the
-record of a restore stopped half-way names listed apart as files that must stay.
+removes kept files; `kept_files` lists them. Every refusal for a way back's room (`coldcopy.held_note`) names them with
+their sizes and the `mv` that clears them, apart from that the ones the record of a restore stopped half-way names, which
+must stay, and the leftover temp files with the `rm` for them.
+
+A stop between the renames of the kept files and the record leaves a kept set that no record names, and each such stop
+leaves one more. Look at them before clearing them, at scratch copies: a T3 may have run in between, and a set can then
+be the only copy of older data. Moving them to another disk frees the room and loses nothing.
 
 ## `t3-golive switch [--owner-says-go]`: the move
 
@@ -1052,18 +1057,24 @@ names the figure and whether it is measured, the starting reserve or the full si
 
 ### Room for the way back
 
-All room for W1 is judged before T3 stops, by `space.short`, for `rollout`, `switch` and W1 itself. What it can write
-at most, as plain copies: the copy's files, a kept copy of every file they replace (WAL and `-shm` included, grown by
-what the migration may write), the old runtime when it must be put back, and 1 GiB for records, settings and small
-files. After the copy, the runtimes and the migration, a disk must keep free:
+All room for W1 is judged before T3 stops. What it can write at most, as plain copies: the copy's files, a kept copy of
+every file they replace (WAL and `-shm` included, grown by what the migration may write), the old runtime when it must
+be put back, and 1 GiB for records, settings and small files. `rollout` and `switch` (`space.short`) keep free on a disk,
+after the copy, the runtimes and the migration:
 
-- where the data's files can be reflinks: the larger of the floor with the reflinks' overhead, and those bytes. A way
-  back is what the reserve is for, so it may use it, but it must fit on the disk;
+- where a restore's files will be reflinks (`coldcopy.restores_by_reflink`, the answer the restore itself goes by): the
+  larger of the floor with the reflinks' overhead, and those bytes. A way back is what the reserve is for, so it may use
+  it, but it must fit on the disk;
 - elsewhere: the floor and those bytes.
 
+W1 itself (`space.way_back`), by hand or after a failed switch, asks only for those bytes, with the 1 GiB on each disk it
+writes on, and never for the floor: a failed switch often leaves a T3 that runs but never got ready. Without that room it
+refuses before the stop. With T3 already down it asks for what the restore will really write (reflinks' overhead where it
+can), and a missing old runtime is counted before it is put back; the temp files of a stopped restore are removed before
+that count.
+
 The switch looks again just before its stop, and W1 once the runtime is back and the pre hooks ran: file sizes and free
-space only. From the stop on, W1 asks for what its restore writes and a 1 GiB margin, never the floor. A rehearsal's
-restore keeps the whole floor.
+space only. A rehearsal's restore keeps the whole floor.
 
 ## `t3-golive back [--way w1|w2|w3] [--lose-work-since <time>] [--here]`
 

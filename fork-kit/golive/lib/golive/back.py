@@ -340,19 +340,22 @@ def restore_and_downgrade(run, cfg, adapter, copy_dir, *, automatic, lose_work_s
             raise journal.Refused(f'--lose-work-since {lose_work_since} does not match the copy\'s time {at}; '
                                   'nothing was changed')
         say(_since_copy(cfg, adapter, copy_dir, at))
-    data, floors = os.path.join(cfg.home, 'userdata'), {}
+    data = os.path.join(cfg.home, 'userdata')
 
-    def no_room(runtime_bytes):  # looks at file sizes and free space only: asked again right before the stop
-        return space.short(cfg, [], space.rollback(cfg, copy_bytes, runtime_bytes), reflink, floors, lambda why: say(
-            f"W1 leaves out a disk reserve it cannot read and keeps the kit's own floor: {why}"))
+    def no_room(copy_bytes, runtime_bytes):  # looks at file sizes and free space only: asked again before the stop
+        why = space.way_back(cfg, copy_bytes, runtime_bytes)
+        return why and why + coldcopy.held_note(cfg.home, coldcopy.stopped_restore(cfg.home, copy_dir))
     try:
-        # Once T3 is down the machine's floor no longer counts, only what the restore writes; and with leftovers of a
-        # stopped restore only restore() can tell, once it removed them.
-        running = _running(adapter)
-        margin = None if running or coldcopy._leftover_temps(data) else space.ROLLBACK_MARGIN
+        running, margin = _running(adapter), None  # None: judged below (it runs), or by restore() (it is down)
+        runtime_bytes = space.tree_bytes(os.path.join(kept, 'runtime')) if kept else 0
+        if not running and runtime_bytes and (gone := coldcopy.clear_temps(data)):  # the runtime goes back before
+            say(f'removed {len(gone)} temp file(s) a stopped restore left')  # restore() could remove and count them
+        if not running and not coldcopy._leftover_temps(data):
+            same = coldcopy._device(data) == coldcopy._device(coldcopy._existing(os.path.join(cfg.home, 'runtime')))
+            margin = space.ROLLBACK_MARGIN + runtime_bytes * same
         files, want = coldcopy.plan_restore(copy_dir, cfg.home, from_home=cfg.home, version=old, floor_bytes=margin)
-        copy_bytes, reflink = sum(files[n]['bytes'] for n in want), coldcopy._restores_by_reflink(copy_dir, data)
-        if running and (why := no_room(space.tree_bytes(os.path.join(kept, 'runtime')) if kept else 0)):
+        copy_bytes = sum(files[n]['bytes'] for n in want)
+        if why := no_room(copy_bytes if running else None, runtime_bytes):
             raise OSError(why)
     except (coldcopy.Incomplete, coldcopy.WrongCopy, journal.Refused, RuntimeError, OSError, ValueError) as e:
         raise journal.Refused(f'the copy cannot be restored: {e}; nothing was changed') from None
@@ -372,7 +375,7 @@ def restore_and_downgrade(run, cfg, adapter, copy_dir, *, automatic, lose_work_s
         server = _server(cfg, adapter)
         # before the stop and before saying so: T3 must not stop without the marker, nor where the kit cannot tell
         # the new launcher (handoff.handover_blind)
-        why = no_room(0) if _running(adapter) else None  # the runtime is back, and the pre hooks took time
+        why = no_room(copy_bytes, 0) if _running(adapter) else None  # the runtime is back, and the pre hooks took time
         why = why or _blind(cfg, adapter, old, at, say) or coldcopy.open_gap(cfg.home)
         if why is not None:
             raise journal.Refused(f'{why}; T3 was not stopped')

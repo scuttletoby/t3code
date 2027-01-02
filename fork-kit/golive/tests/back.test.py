@@ -4,6 +4,7 @@ nightly. Nothing here stops, starts, reads or calls a real T3 or its port.
 python3 -I -B fork-kit/golive/tests/back.test.py
 """
 import errno, hashlib, io, json, os, re, shutil, socket, subprocess, sys, unittest
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -557,11 +558,10 @@ class W1(BackBase):
         self.assertTrue(any('threads: 40 at the copy, 43 now' in line for line in self.said), self.said)
         self.assertEqual(self.last_run()['end']['result'], 'ok')
 
-    def test_a_reserve_config_of_another_job_that_cannot_be_read_falls_back_to_the_kit_s_own_floor(self):
+    def test_a_reserve_config_of_another_job_that_cannot_be_read_is_not_asked(self):
         self.m.config(diskReserveConfigs=[self.m.path('etc/backup-reserve.json')])  # not there, or half-written
         self.assertEqual(self.back('w1', lose_work_since=self.at)['version'], fx.LIVE)
         self.assertEqual(self.db(), self.copied)
-        self.assertTrue(any('backup-reserve.json' in line and 'own floor' in line for line in self.said), self.said)
 
     def test_room_for_all_it_can_write_is_asked_before_the_stop_and_only_the_margin_after_it(self):
         data = self.m.path('home/userdata')
@@ -570,7 +570,9 @@ class W1(BackBase):
         files, want = coldcopy.plan_restore(self.copy, self.m.home, from_home=self.m.home, version=fx.LIVE)
         plain = (sum(files[n]['bytes'] for n in want) + space.ROLLBACK_MARGIN
                  + sum(os.path.getsize(os.path.join(data, n)) for n in coldcopy._replaced(data, coldcopy.DEFAULT_RESTORE)))
-        floor, room = coldcopy.floor_bytes(config.load(), data)[0], {}
+        room = {}
+        left = [self.m.write(f'home/userdata/{n}', b'left') for n in (
+            f'settings.json{coldcopy.ASIDE}20250101T000000Z', f'.settings.json{coldcopy.RESTORE_TEMP}20250101T000000Z')]
 
         def free(_path):
             calls = self.calls()[before:]
@@ -584,22 +586,51 @@ class W1(BackBase):
                                         ['plan', 'runtime', 'pre-hooks', 'post-hooks'])):
                 with self.subTest(name):
                     before = len(self.calls())
-                    room = {'first': floor + plain + kept, 'paused': floor + plain, 'stopped': 0}
+                    room = {'first': plain + kept, 'paused': plain, 'stopped': 0}
                     room[short] -= 1
-                    with self.assertRaisesRegex(journal.Refused, 'way back'):
+                    with self.assertRaisesRegex(journal.Refused, 'way back') as e:
                         self.back('w1', lose_work_since=self.at)
+                    for step in (f'mv -n -- {left[0]} <', f'rm -- {left[1]}'):
+                        self.assertIn(step, str(e.exception))
                     self.assertEqual(self.started(), steps)
                     self.assertFalse({'stop', 'disable'} & set(self.calls()[before:]))
                     self.assertEqual(self.live_version(), fx.TARGET)
                     shutil.rmtree(self.m.path(f'home/runtime/versions/{fx.LIVE}'), ignore_errors=True)
             before = len(self.calls())
-            room = {'first': floor + plain + kept, 'paused': floor + plain, 'stopped': plain}
+            room = {'first': plain + kept, 'paused': plain, 'stopped': plain}
             with self.assertRaisesRegex(Exception, 'full'), \
                     mock.patch.object(coldcopy, '_write_mark', side_effect=OSError('full')):
                 self.back('w1', lose_work_since=self.at)
             # T3 is down now. The leftovers are no reason to refuse: restore() removes them, then looks.
             self.assertTrue(coldcopy._leftover_temps(data))
             room = dict.fromkeys(room, plain)
+            self.assertEqual(self.back('w1', lose_work_since=self.at)['version'], fx.LIVE)
+        self.assertEqual(self.db(), self.copied)
+
+    def test_with_t3_down_a_missing_runtime_is_counted_before_it_is_put_back(self):
+        data, versions = self.m.path('home/userdata'), self.m.path('home/runtime/versions')
+        files, want = coldcopy.plan_restore(self.copy, self.m.home, from_home=self.m.home, version=fx.LIVE)
+        self.adapter.stop()
+        os.unlink(self.m.path('home/userdata/server-runtime.json'))
+
+        def used():
+            return space.tree_bytes(versions) + sum(p.stat().st_size for p in Path(data).iterdir()
+                                                    if p.is_file() and not p.name.startswith(coldcopy.OWNER_LOCK))
+        size = (used() + space.tree_bytes(os.path.join(keptruntime.kept_dir(config.load(), fx.LIVE), 'runtime'))
+                + space.ROLLBACK_MARGIN + sum(files[n]['bytes'] for n in want)
+                + sum(os.path.getsize(os.path.join(data, n))
+                      for n in coldcopy._replaced(data, coldcopy.DEFAULT_RESTORE)))
+        # what a restore stopped earlier left fills the disk: it goes first, then the count is exact
+        temp = Path(self.m.write(f'home/userdata/.settings.json{coldcopy.RESTORE_TEMP}20250101T000000Z', b'x' * 9999))
+        with mock.patch.object(coldcopy, '_free_bytes', lambda _: size - used()), \
+                mock.patch.object(coldcopy, 'supports_reflink', return_value=False):
+            size -= 1
+            with self.assertRaisesRegex(journal.Refused, 'not enough free disk'):
+                self.back('w1', lose_work_since=self.at)
+            self.assertEqual(self.started(), [])
+            self.assertFalse(os.path.exists(os.path.join(versions, fx.LIVE)))
+            self.assertFalse(temp.exists())
+            size += 1
             self.assertEqual(self.back('w1', lose_work_since=self.at)['version'], fx.LIVE)
         self.assertEqual(self.db(), self.copied)
 

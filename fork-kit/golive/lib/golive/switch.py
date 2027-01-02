@@ -314,7 +314,7 @@ def _disk(cfg, copy_bytes, keep_bytes, install_bytes, *, has_migrations=True, re
     when migrations will run, what they write (space.measured on the passed `rehearsal`). runtime_bytes: the old
     runtime, which the update prunes and W1 puts back."""
     if reflink is None:
-        reflink = coldcopy.supports_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir)
+        reflink = coldcopy.restores_by_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir)
     backup_need = 0 if copied else coldcopy.reflink_overhead(copy_bytes) if reflink else copy_bytes
     backup_label = (f'reflink overhead {backup_need // MB} MB for {copy_bytes // MB} MB copy'
                     if reflink else f'{os.path.basename(cfg.backup_dir)} {backup_need // MB} MB')
@@ -551,7 +551,7 @@ def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
         raise journal.Refused(f'{e}; nothing was changed') from None
     install_bytes = space.tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
     known = {'has_migrations': bool(rehearsal['migrations']), 'rehearsal': rehearsal, 'floors': {},
-             'reflink': coldcopy.supports_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir),
+             'reflink': coldcopy.restores_by_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir),
              'runtime_bytes': space.old_runtime(cfg, server['version'])}
 
     def room(keep, copied=False):
@@ -1373,7 +1373,7 @@ def _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=None, 
     copy_bytes = coldcopy._plan_total(cfg)
     db_bytes = live.database_bytes(cfg.home) or copy_bytes
     if reflink is None:
-        reflink = coldcopy.supports_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir)
+        reflink = coldcopy.restores_by_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir)
     try:
         keep_bytes = keptruntime.plan_keep(cfg, live_version, coldcopy.floor_bytes(cfg, cfg.state_dir)[0])
     except ValueError as e:
