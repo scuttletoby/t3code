@@ -1,11 +1,11 @@
-/** Fork: may work in this project use files outside it? One row beside the access mode. */
+/** Fork: may work in this project change files outside it? One row beside the access mode. */
 import { useAtomValue } from "@effect/atom-react";
 import {
   FOLDER_SWITCH_CHOICES,
-  FOLDER_SWITCH_SHOWN,
   FOLDER_SWITCH_TITLE,
   folderLimitOf,
   folderLimitPatch,
+  serverKeepsFolderLimit,
 } from "@t3tools/client-runtime/fork/folder-switch";
 import { AuthSettingsWriteScope, type EnvironmentId, type ProjectId } from "@t3tools/contracts";
 import { useMessages } from "gt-react-native";
@@ -35,17 +35,21 @@ export function ForkFolderRow(props: {
   readonly Row: Row;
 }) {
   const { environmentId, projectId, Row } = props;
-  return FOLDER_SWITCH_SHOWN && environmentId !== null && projectId !== null ? (
+  return environmentId !== null && projectId !== null ? (
     <FolderRow environmentId={environmentId} projectId={projectId} Row={Row} />
   ) : null;
 }
 
 function FolderRow({ environmentId, projectId, Row }: Project & { readonly Row: Row }) {
   const m = useMessages();
+  const shown = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    serverKeepsFolderLimit,
+  );
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
   const canWrite = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
   const save = useAtomCommand(serverEnvironment.updateSettings, "folder limit update");
-  if (!settings) return null;
+  if (!shown || !settings) return null;
   const limit = folderLimitOf(settings, projectId);
   return (
     <Row

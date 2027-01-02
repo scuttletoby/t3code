@@ -1,7 +1,7 @@
-import { DEFAULT_SERVER_SETTINGS, ProjectId } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, ProjectId, type ServerConfig } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
 
-import { folderLimitOf, folderLimitPatch } from "./folderSwitch.ts";
+import { folderLimitOf, folderLimitPatch, serverKeepsFolderLimit } from "./folderSwitch.ts";
 
 it("saves the choice for one project, keeps its other settings, and clears it again", () => {
   const project = ProjectId.make("project");
@@ -26,4 +26,12 @@ it("saves the choice for one project, keeps its other settings, and clears it ag
   expect(folderLimitPatch(limited, project, "anywhere").projectSettingsOverrides).toEqual({
     [project]: { defaultAutoPull: false, folderLimit: null },
   });
+});
+
+it("offers the choice only on a server that says it keeps it", () => {
+  const server = (capabilities: object) =>
+    ({ environment: { capabilities } }) as unknown as ServerConfig;
+  expect(serverKeepsFolderLimit(server({ folderLimit: true }))).toBe(true);
+  expect(serverKeepsFolderLimit(server({ repositoryIdentity: true }))).toBe(false);
+  expect(serverKeepsFolderLimit(null)).toBe(false);
 });

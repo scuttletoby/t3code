@@ -523,7 +523,7 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     key: "folderLimit",
     default: undefined,
     off: true,
-    reason: "Not set: agents may use files outside the project, as today.",
+    reason: "Not set: agents may change files outside the project, as today.",
     decidedIn: "#3229",
   },
   {

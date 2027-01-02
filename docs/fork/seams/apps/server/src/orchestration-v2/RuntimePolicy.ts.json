@@ -1,0 +1,8 @@
+{
+  "why": "\"Only the project\" (#3229): the project's choice joins the policy of every turn (apps/server/src/fork/folderLimit.ts).",
+  "added": [
+    "import { folderLimitPart } from \"../fork/folderLimit.ts\"; // Fork",
+    "const limitedFolder = { ...policy, workspace }; // Fork: \"Only the project\" (issue 3229)",
+    "...(yield* folderLimitPart(serverSettings, input.thread, limitedFolder, environment)), // Fork"
+  ]
+}

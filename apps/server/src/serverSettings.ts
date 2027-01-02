@@ -74,6 +74,7 @@ import * as ForkSettingsWrite from "./fork/serverSettingsWriteCheck.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import type { ProtectedRecord } from "./fork/protectedRecord.ts"; // Fork
+import { namesFolderLimit } from "./fork/folderLimitPaths.ts"; // Fork
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
 import { watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
 import {
@@ -415,6 +416,8 @@ export class ServerSettingsService extends Context.Service<
     readonly managedPolicy?: ManagedPolicySummary | undefined;
     /** Fork: the protected projects of the loaded policy (fork/protectedRecord.ts). */
     readonly protectedProjects?: ProtectedRecord | undefined;
+    /** Fork: the file on disk cannot be read, and its text names a project's folder limit. */
+    readonly folderLimitLost?: Effect.Effect<boolean> | undefined;
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
@@ -1191,12 +1194,14 @@ const make = Effect.gen(function* () {
     },
   );
 
+  let folderLimitLost = false; // Fork: as the last load left it
   const loadSettingsFromDisk = Effect.gen(function* () {
     yield* prepareDefaults((raw) => decodeSettingsFile(raw, managed).failure === undefined);
     let settings = managed.defaults;
     let legacyProviders: Readonly<Record<string, unknown>> | undefined;
     let legacySourceControl: Parameters<typeof migrateLegacySourceControlSettings>[1] = {};
     let parseFailure = Option.none<unknown>();
+    folderLimitLost = false; // Fork
 
     if (yield* readConfigExists) {
       // Fork: what the read renames or drops is logged through the server's logger.
@@ -1213,6 +1218,7 @@ const make = Effect.gen(function* () {
       settings = file.settings;
       if (file.failure !== undefined) {
         parseFailure = Option.some(Cause.squash(file.failure));
+        folderLimitLost = namesFolderLimit(yield* readRawConfig); // Fork
         yield* ForkPolicy.warnAfterLoadFailure(settings.modelPolicy); // Fork: model policy
         yield* Effect.logWarning("failed to parse settings.json, using defaults", {
           path: settingsPath,
@@ -1876,6 +1882,7 @@ const make = Effect.gen(function* () {
   return {
     managedPolicy,
     protectedProjects, // Fork
+    folderLimitLost: Effect.map(Effect.ignore(getSettingsFromCache), () => folderLimitLost), // Fork
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,

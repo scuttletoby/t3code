@@ -269,6 +269,22 @@ describe("Codex tool servers in Supervised (fork issue 3229)", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  // "Only the project": a tool server runs outside Codex's sandbox. The fake cannot test the sandbox,
+  // so commands must ask too, and Full access must not reach Codex.
+  it.effect('asks in Full access when the project is set to "Only the project"', () =>
+    Effect.gen(function* () {
+      const folderLimit = { mode: "full-access" as const, roots: ["/workspace"], git: [] };
+      const limited: Mode = { ...FULL, folderLimit };
+      const config = { mcp_servers: { mine: lab } };
+      const { thread, asks, sent } = yield* open({ mode: limited, t3Servers: "only", config });
+      yield* thread.turn("Go.", { runtimePolicy: limited });
+      assert.isTrue(asks("mine"));
+      const turn = sent("turn/start").at(-1)!.params;
+      assert.equal(at(turn, "approvalPolicy"), "untrusted");
+      assert.equal(at(turn, "sandboxPolicy", "type"), "readOnly");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   // "auto" is what Codex does without a value: a tool T3 marks as only reading runs, others ask.
   it.effect.each([
     { why: "all tools", set: { default_tools_approval_mode: "approve" }, rest: "auto" },

@@ -1,7 +1,7 @@
 {
   "1c5a8097616de8bb": "Archivos fuera de este proyecto",
-  "4408a0cd7742a429": "Los agentes no pueden usar archivos fuera de este proyecto, en ningún modo de acceso.",
   "4f971446b9e6f153": "Solo el proyecto",
   "502fb54cdb033b06": "En cualquier lugar",
-  "b78c5b5af6cd883c": "Los agentes también pueden usar archivos fuera de este proyecto."
+  "9b365052d5aef5b3": "Los agentes también pueden cambiar archivos fuera de este proyecto.",
+  "9f059187161e8673": "Los agentes no pueden cambiar archivos fuera de este proyecto, en ningún modo de acceso."
 }
