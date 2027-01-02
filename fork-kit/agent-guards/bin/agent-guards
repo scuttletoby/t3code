@@ -6,6 +6,8 @@
   agent-guards check [--settings F]    run each hook wired in F (default: the managed settings drop-in) with one
                                        case it must refuse and one it must pass (exit 1 on a problem). As root,
                                        F must be root's and only root may write it (its commands are run)
+  agent-guards compare FILE            the rules this machine's file and another one (a copy of another machine's) do
+                                       not share, host facts apart; read only (exit 1: a rule is missing here)
   agent-guards hooks [--bin DIR]       print the "hooks" settings of every hook of the kit, for a settings file
 """
 import argparse, grp, json, os, pwd, re, stat, subprocess, sys
@@ -120,11 +122,14 @@ def leak_notes(path, notes, private=(), public=()):
 
 
 def self_check(bin_dir, drop_in, links_dir=None):
-    from agent_guards import config, wiring
+    from agent_guards import config, jobrules, wiring
     links_dir = links_dir or wiring.BIN
     problems, notes = [], []
     settings, cfg_problems = config.load_all()
     problems += [f'machine file: {p}' for p in cfg_problems]
+    job_problems, job_notes = jobrules.self_check()
+    problems += [f'machine file: {p}' for p in job_problems]
+    notes += job_notes
     for hook in wiring.HOOKS:
         if not os.access(os.path.join(bin_dir, hook), os.R_OK):
             problems.append(f'{os.path.join(bin_dir, hook)} is missing or cannot be read')
@@ -192,11 +197,16 @@ def main(argv):
     sub.add_parser('self-check')
     c = sub.add_parser('check')
     c.add_argument('--settings', default=wiring.DROP_IN)
+    d = sub.add_parser('compare')
+    d.add_argument('file')
     h = sub.add_parser('hooks')
     h.add_argument('--bin', default=wiring.BIN)
     a = ap.parse_args(argv)
     if a.cmd == 'self-check':
         return self_check(os.path.dirname(os.path.realpath(__file__)), wiring.DROP_IN)
+    if a.cmd == 'compare':
+        from agent_guards import jobrules
+        return jobrules.compare(a.file)
     if a.cmd == 'hooks':
         print(json.dumps({'hooks': wiring.hooks(a.bin)}, indent=2))
         return 0

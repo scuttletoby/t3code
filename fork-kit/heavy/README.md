@@ -1806,9 +1806,9 @@ dies on load (T3 reads tier `unknown`): no writer goes there either way until th
 
 **Rule: the job rules stay off on a machine whose `heavy` runs no jobs.** That is a Mac (`heavy facts` only), Windows
 and a Linux host without systemd. `ruleGuard.testJobs`, `typecheckJobs` and `renderJobs` send an agent's command to
-`heavy`; here `heavy` cannot run it, so with such a rule on every test would be refused and none could run. Such a
-machine must refuse the setting with one clear sentence and never block every test. The guard does not do that yet
-where a `heavy` is on PATH (#3444): until then, do not set them there.
+`heavy`; here `heavy` cannot run it, so with such a rule on every test would be refused and none could run. The
+agent-guards kit asks `heavy` (`heavy reservation --json`) and refuses the setting there, without blocking a test
+([Job rules](../agent-guards/README.md#job-rules-and-the-machine), #3444).
 
 ## One file (`sbin/t3-capacity-pack`)
 

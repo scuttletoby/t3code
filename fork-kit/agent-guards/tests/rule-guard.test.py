@@ -1383,12 +1383,17 @@ class Scripts(unittest.TestCase):
         fx.use_machine(fx.NO_MACHINE)
 
 
-def heavy_on_path(tmp):
-    """PATH with a `heavy` in it (the part's fix runs it): the job parts need one on the machine (#1616)."""
+# what `heavy reservation --json` says where heavy runs jobs, and a Mac's heavy, which only answers facts (#3444)
+RUNS_JOBS = '#!/bin/sh\necho \'{"v": 1, "inHeavy": false}\'\n'
+FACTS_ONLY = '#!/bin/sh\necho "heavy: reservation: cannot read the cgroup of this process" >&2\nexit 1\n'
+
+
+def heavy_on_path(tmp, answer=RUNS_JOBS):
+    """PATH with a `heavy` in it that runs jobs (the part's fix runs it): the job parts need one (#1616, #3444)."""
     os.makedirs(os.path.join(tmp, 'heavy-bin'), exist_ok=True)
     path = os.path.join(tmp, 'heavy-bin', 'heavy')
     with open(path, 'w') as f:
-        f.write('#!/bin/sh\n')
+        f.write(answer)
     os.chmod(path, 0o755)
     return mock.patch.dict(os.environ, {'PATH': os.path.dirname(path) + ':/usr/bin:/bin'})
 
@@ -1494,15 +1499,25 @@ class TestJobs(unittest.TestCase):
         self.assertIn('whole', G.decide('echo "vp test" | bash', self.tmp))
         self.assertIsNone(self.g.decide('echo "vitest run" | tee notes.txt', self.tmp))
 
-    def test_with_no_heavy_on_path_the_part_is_off_and_says_so(self):
-        """#1616: a refusal whose fix (`heavy --kind test ..`) cannot run here helps nobody: the machine file says
-        heavy works, but it is not there. The part keeps its default (off) and the problem is said on every call."""
-        with mock.patch.dict(os.environ, {'PATH': '/nonexistent'}):
-            g = fx.load_hook('rule-guard', self.machine)
-        self.assertIsNone(g.decide('vitest run a.test.ts', self.tmp))
-        self.assertIn('heavy', g.SETTINGS_PROBLEM)
-        self.assertIn('ruleGuard.testJobs', g.SETTINGS_PROBLEM)
-        fx.use_machine(fx.NO_MACHINE)
+    def test_where_heavy_runs_no_jobs_the_command_runs_and_the_hook_says_why_once(self):
+        """#1616, #3444: a refusal whose fix (`heavy --kind test ..`) cannot run here would block every test. No heavy, or
+        one that only answers facts: the test runs, and the session is told once."""
+        folder = os.path.join(self.tmp, 'no-jobs')
+        os.makedirs(folder)
+        event = {'hook_event_name': 'PreToolUse', 'session_id': 'no-jobs', 'tool_name': 'Bash', 'cwd': self.tmp,
+                 'tool_input': {'command': 'vitest run a.test.ts'}}
+        with heavy_on_path(folder, FACTS_ONLY):
+            facts_only = os.environ['PATH']
+        for path, why in ((facts_only, 'cannot read the cgroup'), ('/usr/bin:/bin', 'no `heavy` on PATH')):
+            with self.subTest(why):
+                env = {'PATH': path, 'HOME': folder}
+                r = fx.run_hook('rule-guard', event, self.machine, env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                said = json.loads(r.stdout)['systemMessage']
+                self.assertIn('ruleGuard.testJobs cannot be on here', said)
+                self.assertIn(why, said)
+                r = fx.run_hook('rule-guard', event, self.machine, env=env)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
 
     def test_off_unless_the_machine_file_says_heavy_works_here(self):
         """A host where the agent has no systemd user manager (heavy cannot start a scope there) or no heavy kit:
@@ -1664,7 +1679,7 @@ class RenderJobs(unittest.TestCase):
         self.assertFalse(fx.config.defaults('ruleGuard')['renderJobs'])
         with mock.patch.dict(os.environ, {'PATH': '/nonexistent'}):
             g = fx.load_hook('rule-guard', self.machine)
-        self.assertIn('ruleGuard.renderJobs', g.SETTINGS_PROBLEM)
+        self.assertIn('ruleGuard.renderJobs', g.no_jobs())
         older = {k: v for k, v in self.g.SETTINGS.items() if not k.startswith('render')}
         with mock.patch.object(self.g, 'SETTINGS', older):
             for g in (g, self.g, G):
