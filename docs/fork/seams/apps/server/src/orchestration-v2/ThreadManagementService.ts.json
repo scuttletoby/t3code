@@ -1,5 +1,5 @@
 {
-  "why": "An awaited t3_background_wait on a task that already ended answers with that task under a new \"ended\" field (its status and summary), read from the ended-task memory the Claude adapter fills (fork/backgroundWait.ts), instead of refusing it unmatched (#1094, F7). Additions only. The model policy backstop (fork issue 876, M4): every thread command an agent dispatches through an MCP call (a calling thread here, or a linked machine's agent) that names a model, or forks a thread onto its source's model, is checked against modelPolicy before it is dispatched, unless the call's own route already checked its picks. One import and one step in dispatch, beside upstream's own check of the target instance; the logic is in apps/server/src/fork/modelPolicyBackstop.ts. Since v0.1.18-nightly.20261222 upstream's settle after a run calls settleThreadIfUnchanged instead of dispatch, so two lines before it run the same backstop (ModelPolicyBackstop.settleCheck): an agent's deferred settle of an orchestrator or a parent of open work is still refused (#870, tested in apps/server/src/fork/orchestratorSettleGuard.test.ts).",
+  "why": "An awaited t3_background_wait on a task that already ended answers with that task under a new \"ended\" field (its status and summary), read from the ended-task memory the Claude adapter fills (fork/backgroundWait.ts), instead of refusing it unmatched (#1094, F7). Additions only. The model policy backstop (fork issue 876, M4): every thread command an agent dispatches through an MCP call (a calling thread here, or a linked machine's agent) that names a model, or forks a thread onto its source's model, is checked against modelPolicy before it is dispatched, unless the call's own route already checked its picks. One import and one step in dispatch, beside upstream's own check of the target instance; the logic is in apps/server/src/fork/modelPolicyBackstop.ts. Since v0.1.18-nightly.20261222 upstream's settle after a run calls settleThreadIfUnchanged instead of dispatch, so two lines before it run the same backstop (ModelPolicyBackstop.settleCheck): an agent's deferred settle of an orchestrator or a parent of open work is still refused (#870, tested in apps/server/src/fork/orchestratorSettleGuard.test.ts). Reject a helper’s user-action mark before calling its provider and direct it to the parent or needs_you_step. (#3268) isProviderInstanceEnabledForProject is what the account order, the pacing gate, delegates and the resume at a limit ask for each candidate account; onlyPicked (fork/protectedAccount.ts) leaves a protected project only its picked one.",
   "added": [
     "import * as BackgroundWait from \"../fork/backgroundWait.ts\"; // Fork: background wait (F7)",
     "const ended = yield* BackgroundWait.read(providerThread, input.taskIds, matched); // Fork: background wait (F7)",
@@ -7,6 +7,13 @@
     "import * as ModelPolicyBackstop from \"../fork/modelPolicyBackstop.ts\"; // Fork: model policy backstop",
     "Effect.andThen(ModelPolicyBackstop.check(command, orchestrator, receipts, serverSettings)), // Fork: model policy backstop",
     "const forkSettle = { threadId: input.threadId, expectedLatestRunId: latest.id }; // Fork",
-    "yield* ModelPolicyBackstop.settleCheck(forkSettle, orchestrator, receipts, serverSettings);"
+    "yield* ModelPolicyBackstop.settleCheck(forkSettle, orchestrator, receipts, serverSettings);",
+    "delegated: Schema.optional(Schema.Literal(true)),",
+    "if (this.delegated)",
+    "return \"Subagents cannot set `needsUserAction`. Nothing was marked. Retry ordinary waits without it. For help, return a NEED: line to your parent or use needs_you_step.\";",
+    "const refusal = needsUserAction && BackgroundWait.helperRefusal(records.thread);",
+    "if (refusal) return yield* new ThreadManagementBackgroundWaitError(refusal);",
+    "import { onlyPicked } from \"../fork/protectedAccount.ts\"; // Fork",
+    "onlyPicked(serverSettings, input), // Fork"
   ]
 }

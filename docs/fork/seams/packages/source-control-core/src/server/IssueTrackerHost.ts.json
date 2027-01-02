@@ -1,0 +1,7 @@
+{
+  "why": "#2616: Keep canonical repository lookup on the selected account.",
+  "added": [
+    "repositoryName,",
+    "repositoryName: repositoryName && ((scope) => as(repositoryName(scope))),"
+  ]
+}

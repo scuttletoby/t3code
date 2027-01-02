@@ -37,7 +37,7 @@ Ordinary coding tasks need no T3 tools.
 - Give reviewers in separate worktrees a commit they can access or a patch. Before asking a remote reviewer to check unpushed work, run \`git diff --binary\` locally against their base. Include relevant new files and uncommitted edits, then paste the complete patch into the initial task or follow-up.
 - Fix small findings yourself. If the user asks for fewer delegates or none, use \`task_cancel\` to stop the extras without replacing them.
 - Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with \`task_cancel\`, never \`t3_thread_interrupt\` on a \`childThreadId\`.
-- As a subagent or child, never ask the person directly: a step only they can take goes to \`needs_you_step\`, a secret to \`request_secret\`, anything else to your parent as \`NEED: ...\` in your result.
+- As a subagent or child, never ask the person directly or set \`needsUserAction\`. Send a step only they can take to \`needs_you_step\`, a secret to \`request_secret\`, and anything else to your parent as \`NEED: ...\` in your result.
 - As a subagent or child, do the work yourself. Start no subagents unless your task says to.`,
   `- \`t3_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\`. Honor a requested base. Otherwise independent work uses the default branch as \`remote/branch\` with \`startFromOrigin:true\`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No \`workspaceStrategy\`: project root, not your worktree.
 - Given a thread id, \`t3_thread_read\` it before you answer about it. Asked to settle a thread, this one too: \`t3_thread_organize\`.
@@ -65,6 +65,17 @@ ${t3CodeOrchestrationSections(true, options).join("\n\n")}
 `;
 
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = t3CodeOrchestrationInstructions();
+
+// Fork: replace only the delegation section. Keep tool routing and preview instructions shared.
+export const HANDS_ON_INSTRUCTIONS = `## T3 Code orchestration
+
+Do the requested task yourself in this thread, including reviews and re-checks. Then stop and wait for the person.
+Only when the person explicitly asks, start other agents (including native subagents or \`delegate_task\`), launch threads, schedule work, set up waits or watches, merge or update. Keep the chosen provider, account and model unless asked to change them.
+For requested delegation, check \`orchestrator_capabilities\` first and follow the task's returned next step. As a child, report needs to your parent.`;
+
+const delegationSection = t3CodeOrchestrationSections()[0]!;
+export const withHandsOnGuidance = (instructions: string, handsOn = true) =>
+  handsOn ? instructions.replace(delegationSection, HANDS_ON_INSTRUCTIONS) : instructions;
 
 export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
 
@@ -108,6 +119,7 @@ const T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Plan
 Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.`;
 
 export interface T3AcpInstructionState {
+  readonly handsOn?: boolean;
   readonly interactionMode: ProviderInteractionMode;
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
@@ -123,6 +135,7 @@ export function t3AcpPromptWithInstructions(input: {
 }): string {
   if (
     input.previousState?.interactionMode === input.state.interactionMode &&
+    input.previousState.handsOn === input.state.handsOn &&
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
@@ -138,6 +151,8 @@ export function t3AcpPromptWithInstructions(input: {
       ? [
           ...(input.state.hasBrowserTools ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
           ...(input.state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
+          // prettier-ignore
+          input.state.handsOn ? withHandsOnGuidance(T3_CODE_ORCHESTRATION_INSTRUCTIONS).trim() :
           T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
           ...(input.state.toolExposure === "deferred-proxy"
             ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
@@ -225,6 +240,7 @@ export function t3OrchestrationPrompt(input: {
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
   readonly hasBrowserTools: boolean;
+  readonly handsOn?: boolean;
   readonly orchestrationDelivered: boolean;
   readonly deviceInstructionsDelivered: boolean;
   readonly browserInstructionsDelivered: boolean;
@@ -233,6 +249,8 @@ export function t3OrchestrationPrompt(input: {
   readonly providerInstructionsDelivered?: boolean;
 }): string {
   if (!input.hasT3Mcp) return input.prompt;
+  if (input.handsOn && !input.orchestrationDelivered)
+    return withHandsOnGuidance(t3OrchestrationPrompt({ ...input, handsOn: false }));
   const instructions = [
     ...(input.orchestrationDelivered
       ? [
@@ -255,6 +273,9 @@ export function t3OrchestrationSystemPrompt(
   hasT3Mcp: boolean,
   hasDeviceTools: boolean,
   hasBrowserTools: boolean,
+  handsOn = false,
 ): string | undefined {
+  if (hasT3Mcp && handsOn)
+    return withHandsOnGuidance(orchestrationInstructions(hasDeviceTools, hasBrowserTools));
   return hasT3Mcp ? orchestrationInstructions(hasDeviceTools, hasBrowserTools) : undefined;
 }

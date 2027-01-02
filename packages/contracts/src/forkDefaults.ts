@@ -34,11 +34,11 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "automaticUpdates",
-    default: false,
-    off: true,
+    default: true,
+    off: false,
     reason:
-      "A machine never updates itself unless its owner turned this on. Upstream's setting of the same name defaults on; the fork keeps false through every sync.",
-    decidedIn: "#41",
+      "On by default on new installs: a boot-service server installs newer fork releases when nothing is running, and never when another tool runs updates (`updateCommand`).",
+    decidedIn: "#3249",
   },
   {
     scope: "server",
@@ -100,11 +100,20 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "accountFailover",
+    default: true,
+    off: false,
+    reason:
+      "On by default on new installs: when an account reaches its usage limit and no hand-written account order is set, work moves to another account of the same provider with room once a second account exists (does nothing with one account).",
+    decidedIn: "#3249",
+  },
+  {
+    scope: "server",
     key: "accountOrder",
     default: [],
     off: true,
     reason:
-      "A delegated task stays on its account when that account is spent; none moves by order.",
+      "No hand-written account order is set; with `accountFailover` on, another account of the same provider with room is picked automatically once one exists.",
     decidedIn: "#881",
   },
   {
@@ -117,13 +126,21 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "proactiveDelegation",
+    default: true,
+    off: false,
+    reason:
+      "Suggest delegating reviews and re-checks in new sessions. Review rules remain optional.",
+    decidedIn: "#3249",
+  },
+  {
+    scope: "server",
     key: "waitFor",
     default: { enabled: true },
     fields: true,
     off: false,
-    reason:
-      "On by default: agents can use `wait_for` instead of polling, matching the working setup.",
-    decidedIn: "#1556",
+    reason: "Agents can register waits and receive results, reminders and supervisor turns.",
+    decidedIn: "#3249",
   },
   {
     scope: "server",
@@ -146,12 +163,12 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "handoff",
-    default: { mode: "off", roles: "handoff", source: "none" },
+    default: { mode: "handoff", roles: "handoff", source: "none" },
     fields: true,
     off: false,
     reason:
-      "Role threads hand off with recent context and state. Writing a note costs an extra model turn and requires opt-in.",
-    decidedIn: "#2955",
+      "Ordinary and role threads hand off with recent context and state. Writing a note costs an extra model turn and requires opt-in.",
+    decidedIn: "#3249",
   },
   {
     scope: "server",
@@ -164,20 +181,22 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "modelPolicy",
-    default: { mode: "off", allow: [] },
-    off: true,
-    reason: "Agents pick any model, as upstream's do, until a person sets the policy's mode.",
-    decidedIn: "#268",
+    default: { mode: "advise" },
+    fields: true,
+    off: false,
+    reason:
+      "On in `advise` mode by default on new installs with a short general model list: warns agents about unsuitable or overly costly models without ever refusing.",
+    decidedIn: "#3249",
   },
   {
     scope: "server",
     key: "placement",
-    default: { mode: "off" },
+    default: { mode: "enforce" },
     fields: true,
-    off: true,
+    off: false,
     reason:
-      "No delegated task is placed on another machine by rule; an agent picks a machine as upstream's do. A bad value reads as off.",
-    decidedIn: "#134",
+      "On in `enforce` mode by default on new installs: sends worktree children to a linked computer with more room once one is linked with full access, and does nothing while no computer is linked. A bad value reads as off.",
+    decidedIn: "#3249",
   },
   {
     scope: "server",
@@ -267,21 +286,21 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "assistant",
-    default: { enabled: true },
-    off: false,
-    reason:
-      "On by default: T3 makes and keeps one assistant thread, matching the working setup. No `home` is named by default: the sidebar names the always-on server once it is clear (#1598).",
-    decidedIn: "#1556",
+    default: { enabled: false },
+    fields: true,
+    off: true,
+    reason: "Only create a permanent Assistant thread when the person asks for one.",
+    decidedIn: "#3231",
   },
   {
     scope: "server",
     key: "stopFinishedChildren",
-    default: { enabled: false },
+    default: { enabled: true },
     fields: true,
-    off: true,
+    off: false,
     reason:
-      "A finished delegated child keeps its provider process until upstream's own idle release.",
-    decidedIn: "#925",
+      "On by default on new installs: frees the provider session of a finished delegated child once it has been idle for the grace period.",
+    decidedIn: "#3249",
   },
   {
     scope: "server",
@@ -295,20 +314,29 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "server",
     key: "childPullRequestWatch",
-    default: false,
+    default: true,
+    off: false,
+    reason:
+      "On by default on new installs: pull requests linked by delegated children are watched for their parent thread.",
+    decidedIn: "#3249",
+  },
+  {
+    scope: "server",
+    key: "checkoutCleanupCommand",
+    default: [],
     off: true,
     reason:
-      "A pull request a delegated child links is not watched for its parent unless the parent calls watch_pull_request, as upstream.",
-    decidedIn: "#851",
+      "T3 removes no checkout through another program. A machine with the checkout-cleanup kit names its command here.",
+    decidedIn: "#3016",
   },
   {
     scope: "server",
     key: "limitReportOnce",
-    default: false,
-    off: true,
+    default: true,
+    off: false,
     reason:
-      "Every delegated task that stops on a usage limit wakes its parent with its result, as upstream.",
-    decidedIn: "#881",
+      "On by default on new installs: when several delegated children hit the same account usage limit, the parent is notified once per account and window.",
+    decidedIn: "#3249",
   },
   {
     scope: "server",
@@ -318,6 +346,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     reason:
       "On by default: a delegated child that stopped on a usage limit more than 24 hours before its reset asks its parent to resume or cancel it instead of resuming by itself; its work may have been done another way since. Threads a person started resume as upstream. 0 resumes every child as upstream.",
     decidedIn: "#2542",
+  },
+  {
+    scope: "server",
+    key: "limitResumesPerAccount",
+    default: 3,
+    off: false,
+    reason:
+      "On by default: after a usage reset, stopped threads resume only while fewer than 3 agents are live on their account, a person's threads first. If the account stays that busy, one still goes every 2 minutes, so none waits for ever. All at once they emptied the new window in minutes and stopped again. 0 resumes all at once, as upstream.",
+    decidedIn: "#3169",
   },
   {
     scope: "server",
@@ -484,19 +521,20 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   {
     scope: "client",
     key: "calmSidebarEnabled",
-    default: false,
-    off: true,
-    reason: "Each device shows upstream's thread list until its owner turns the calm view on.",
-    decidedIn: "#139",
+    default: true,
+    off: false,
+    reason:
+      "On by default on new installs: keeps role threads on top and folds other threads cleanly.",
+    decidedIn: "#3249",
   },
   {
     scope: "client",
     key: "desktopUpdatesOncePerDay",
-    default: true,
-    off: false,
+    default: false,
+    off: true,
     reason:
-      "This fork publishes many builds a day, so a new install's desktop app is offered at most one in 24 hours. An app that already ran a fork build saves it off and keeps being offered every build.",
-    decidedIn: "#3009",
+      "Off by default on new installs: every new desktop version is offered right away instead of waiting 24 hours between offers.",
+    decidedIn: "#3249",
   },
   {
     scope: "client",

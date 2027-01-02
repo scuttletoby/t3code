@@ -35,11 +35,18 @@ interface DraftSelectionInput {
 function orderThatApplies(
   settings: ServerSettings,
   projectId: ProjectId | null,
-): ReadonlyArray<ProviderInstanceId> {
+  providers: readonly ServerProvider[],
+): { readonly order: ReadonlyArray<ProviderInstanceId>; readonly automatic: boolean } {
   // Partial settings (an older server, a test) read as no order.
   const own =
     projectId === null ? undefined : settings.projectSettingsOverrides?.[projectId]?.accountOrder;
-  return own ?? settings.accountOrder ?? [];
+  if (own !== undefined && own !== null) return { order: own, automatic: false };
+  const serverOrder = settings.accountOrder ?? [];
+  if (serverOrder.length > 0) return { order: serverOrder, automatic: false };
+  if (settings.accountFailover === true) {
+    return { order: providers.map((entry) => entry.instanceId), automatic: true };
+  }
+  return { order: [], automatic: false };
 }
 
 function sameLogin(identity: AccountIdentity, left: ServerProvider, right: ServerProvider) {
@@ -64,9 +71,10 @@ function standingOf(
   model: string,
   now: number,
   exhausted: ExhaustedWindow,
+  allowNoLimits = true,
 ): Standing {
   const pacing = settings.usagePacing?.[provider.instanceId];
-  if (pacing?.noLimits === true) return { kind: "open" };
+  if (pacing?.noLimits === true) return allowNoLimits ? { kind: "open" } : { kind: "unknown" };
   const limits = provider.usageLimits;
   const checkedAt = limits === undefined ? Number.NaN : Date.parse(limits.checkedAt);
   if (
@@ -115,7 +123,7 @@ export function forkAccountOrderSelection(
   const settings = input.settings;
   if (input.explicitSelection || !selection || !settings) return null;
   const projectId = input.projectId ?? null;
-  const order = orderThatApplies(settings, projectId);
+  const { order, automatic } = orderThatApplies(settings, projectId, input.providers);
   const current = input.providers.find((entry) => entry.instanceId === selection.instanceId);
   if (current === undefined || order.length === 0) return null;
   const standing = standingOf(current, settings, selection.model, input.now, exhausted);
@@ -133,7 +141,8 @@ export function forkAccountOrderSelection(
       !isProviderAvailable(target) ||
       !resolveProjectProviderInstanceEnabled(settings, projectId, target.instanceId) ||
       !listsModel(target, selection.model) ||
-      standingOf(target, settings, selection.model, input.now, exhausted).kind !== "open"
+      standingOf(target, settings, selection.model, input.now, exhausted, !automatic).kind !==
+        "open"
     )
       continue;
     return {

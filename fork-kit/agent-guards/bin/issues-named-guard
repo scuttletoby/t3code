@@ -15,7 +15,8 @@ one line saying why, on purpose: CI still checks the body, and a refusal for a s
 passes. A blob-less clone lacks the check's files at <remote>/<branch> once main moves on: then those exact blobs
 (their ids come from the local trees) are read in one GraphQL query, never by a lazy fetch that writes a pack into
 the clone from inside a hook (#2556 S3). Two GitHub queries at most per call (that one and the check's): only the
-first body of a call is checked.
+first body of a call is checked. For a new pull request it also hands over the files the branch changes against its base
+in the clone, which decide whether the body needs its `## Machines` section (#3374).
 Fail open (exit 1, said on stderr): it saves a CI round, it guards nothing else. Tests: tests/issues-named.test.py
 """
 import io, json, os, re, signal, subprocess, sys, tarfile, tempfile
@@ -65,8 +66,9 @@ def entry(repo):
 
 
 def bodies_of_bash(command, cwd):
-    """[(repo, body or None, number, head, cwd, why the body is not known)] of the `gh pr create|new|edit` commands
-    with a body in a repository of issuesNamed.repos."""
+    """[(repo, body or None, number, head, cwd, why the body is not known, base)] of the `gh pr create|new|edit` commands
+    with a body in a repository of issuesNamed.repos. `base`: only of a new pull request, the branch it goes to ('': the
+    default one)."""
     if 'gh' not in command or not QUICK.search(command):
         return []
     rg = rule_guard()
@@ -108,7 +110,8 @@ def bodies_of_bash(command, cwd):
             why = 'it gives no --body or --body-file (gh fills one in)'
         elif body is None or rg.HID in body:
             why = 'its body is not known whole here (a variable, a command\'s output or stdin)'
-        out.append((repo, None if why else body, number, head, None if cmd.remote else cmd.cwd, why))
+        out.append((repo, None if why else body, number, head, None if cmd.remote else cmd.cwd, why,
+                    None if ws[k + 2] == 'edit' else given.get('--base') or given.get('-B') or ''))
     return out
 
 
@@ -121,12 +124,13 @@ def body_of_tool(name, tool_input, cwd):
     if not entry(repo):
         return []
     if tool_input.get('environmentId'):
-        return [(repo, None, None, None, None, 'it acts in another environment, whose clone is not here')]
+        return [(repo, None, None, None, None, 'it acts in another environment, whose clone is not here', None)]
     number = tool_input.get('number') if name.endswith('update') and type(tool_input.get('number')) is int else None
     head = tool_input.get('head') if name.endswith('create') else None
     if not number and not head:
         head = (rg.git_config(cwd) or {}).get(' head', [''])[0] or None
-    return [(repo, tool_input['body'], number, head, cwd, None)]
+    base = tool_input.get('base') or '' if name.endswith('create') else None
+    return [(repo, tool_input['body'], number, head, cwd, None, base if isinstance(base, str) else None)]
 
 
 def remote_for(rg, top, repo):
@@ -175,7 +179,19 @@ def members(tar):
         return [(m.name, t.extractfile(m).read()) for m in t.getmembers() if m.isfile()]
 
 
-def run_check(repo, body, number, head, cwd):
+def changed_files(top, remote, base, head):
+    """The paths (NUL after each) a new pull request changes, committed in this clone, or None: not known here. Read
+    from the trees alone (no renames, no lazy fetch), as lacking() does."""
+    run = dict(capture_output=True, timeout=5, env=dict(os.environ, GIT_NO_LAZY_FETCH='1'))
+    for tip in ((f'refs/heads/{head}', f'refs/remotes/{remote}/{head}') if head else ('HEAD',)):
+        if subprocess.run(['git', '-C', top, 'rev-parse', '-q', '--verify', f'{tip}^{{commit}}'], **run).returncode == 0:
+            got = subprocess.run(['git', '-C', top, 'diff', '--name-only', '--no-renames', '-z',
+                                  f'refs/remotes/{remote}/{base}...{tip}', '--'], **run)
+            return got.stdout if got.returncode == 0 and got.stdout else None
+    return None
+
+
+def run_check(repo, body, number, head, cwd, base=None):
     """(refusal or None, note or None): the check of `body`, run from the clone's <remote>/<branch>."""
     rg, row = rule_guard(), entry(repo)
     top = cwd and subprocess.run(['git', '-C', cwd, 'rev-parse', '--show-toplevel'], capture_output=True, text=True,
@@ -208,6 +224,17 @@ def run_check(repo, body, number, head, cwd):
         argv = [sys.executable, '-I', '-B', os.path.join(tmp, CHECK), 'check', '--repo', repo, '--config',
                 os.path.join(tmp, row['config']), '--body-file', '-']
         argv += ['--pr', str(number)] if number else ['--head', head] if head else []
+        with open(os.path.join(tmp, CHECK), encoding='utf-8') as f:
+            takes_files = '--files-from' in f.read()   # not in a main from before #3374
+        if takes_files and base is not None and not number:
+            try:
+                changed = changed_files(top, remote, base or row.get('branch', 'main'), head)
+            except subprocess.TimeoutExpired:
+                changed = None   # CI knows them
+            if changed:
+                with open(os.path.join(tmp, 'changed'), 'wb') as f:
+                    f.write(changed)
+                argv += ['--files-from', os.path.join(tmp, 'changed')]
         p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                              cwd=tmp, start_new_session=True,
                              env=dict(env, GITHUB_OUTPUT=out_file))
@@ -226,7 +253,7 @@ def run_check(repo, body, number, head, cwd):
     if status == 'lacking' and p.returncode == 1:
         return (f'Refused by {NAME}: this pull request body fails the "Issues named" check that CI runs on it '
                 f'({ref.removeprefix("refs/remotes/")}\'s {CHECK}):\n' + '\n'.join(lines)
-                + '\nFix the body\'s Issues lines and run it again.'), None
+                + '\nFix the body and run it again.'), None
     if status in ('ok', 'not-checked'):
         return None, None
     if status == 'lacking':   # the check only warns for this pull request
@@ -267,9 +294,9 @@ def main(argv=None):
             found = body_of_tool(name, tool_input, cwd)
         why, note = None, None
         if found:
-            repo, body, number, head, where, note = found[0]
+            repo, body, number, head, where, note, base = found[0]
             if body is not None:
-                why, note = run_check(repo, body, number, head, where)
+                why, note = run_check(repo, body, number, head, where, base)
             if len(found) > 1 and not why:
                 note = '; '.join(filter(None, [note, 'only the first pull request body of a call is checked']))
     except BaseException as e:   # noqa: BLE001 - fail open: it saves a CI round

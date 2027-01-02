@@ -1,0 +1,7 @@
+{
+  "0efb4454314fd41a": "At the usage limit, switch to another account with the same provider. A custom account order takes priority.",
+  "1815b06d5c649004": "Reset automatic account switching",
+  "32c11c5169b43b3a": "Enter the full path of a program to handle manual updates and disable automatic updates.",
+  "4603c6f7308ad3a8": "Update the background service only when agents and terminals are idle. Setting an update program disables automatic updates.",
+  "e002baf8aa71bb99": "Switch accounts automatically"
+}

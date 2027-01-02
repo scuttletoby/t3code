@@ -96,6 +96,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
   AuthOrchestrationOperateScope,
+  LOCAL_MODEL_INSTANCE,
   AuthSourceControlWriteScope,
   AuthPreviewOperateScope,
   AuthTerminalOperateScope,
@@ -431,10 +432,12 @@ import { useForkPlaytestItems } from "./fork/playtest/usePlaytestChipItems"; // 
 import { useForkNoEffortItems } from "./fork/modelPolicy/useForkNoEffortItems"; // Fork (model policy)
 import { useForkUpdatePauseItems } from "./fork/updatePause/useForkUpdatePauseItems"; // Fork (update pause)
 import { useForkHandoffWaitingItems } from "./fork/handoff/useForkHandoffWaitingItems"; // Fork (HO5)
+import { useForkLimitTurnItems } from "./fork/limitTurn/useForkLimitTurnItems"; // Fork (limit turn)
 import { useForkPromptMirrorItems } from "./fork/promptMirror/useForkPromptMirrorItems"; // Fork (prompt mirror)
 import { useForkSendWhenReady } from "./fork/sendWhenReady/useForkSendWhenReady"; // Fork (send when ready)
 import { ForkAssistantCorner } from "./fork/assistantPanel/ForkAssistantCorner"; // Fork (assistant panel)
 import { useForkAssistantPanel } from "./fork/assistantPanel/useForkAssistantPanel"; // Fork (assistant panel)
+import { ForkOpenParentRow } from "./fork/lineagePins/ForkOpenParentRow"; // Fork (open parent)
 import { useForkOrchestratorLink } from "./fork/lineagePins/useForkOrchestratorLink"; // Fork (sub-orchestrator link)
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
@@ -1253,7 +1256,7 @@ export default function ChatView(props: ChatViewProps) {
           }),
     };
   })();
-  const forkLead = useForkOrchestratorLink(activeThread); // Fork (sub-orchestrator link)
+  const forkLead = useForkOrchestratorLink(activeThread, parentPanel?.hostRef); // Fork (open parent)
   // The header's breadcrumb opens a parent in this environment only.
   const headerParentThreadLink =
     parentSubagentThreadRef === null
@@ -1292,6 +1295,9 @@ export default function ChatView(props: ChatViewProps) {
   const runtimeMode =
     composerRuntimeMode ??
     (isServerThread ? activeThread?.runtimeMode : undefined) ??
+    ((composerActiveProvider ?? activeThread?.modelSelection.instanceId) === LOCAL_MODEL_INSTANCE
+      ? "approval-required"
+      : undefined) ?? // Fork (local model)
     defaultRuntimeMode;
   const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
   const canCheckoutPullRequestIntoThread = canWriteSourceControl && isLocalDraftThread;
@@ -3188,6 +3194,7 @@ export default function ChatView(props: ChatViewProps) {
   });
   const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)
   const forkHandoffWaitingItems = useForkHandoffWaitingItems(routeThreadRef); // Fork (HO5)
+  const forkLimitTurnItems = useForkLimitTurnItems(routeThreadRef); // Fork (limit turn)
   const forkUpdatePauseItems = useForkUpdatePauseItems(routeThreadRef); // Fork (update pause)
   const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
     limitRecoveryRun !== null && activeThreadShell !== null
@@ -3305,6 +3312,7 @@ export default function ChatView(props: ChatViewProps) {
         ...systemComposerBannerItems,
         ...handoffItems,
         ...forkNoEffortItems, // Fork (model policy)
+        ...forkLimitTurnItems, // Fork (limit turn)
         ...forkPromptMirrorItems, // Fork (prompt mirror)
       ];
     }
@@ -3323,6 +3331,7 @@ export default function ChatView(props: ChatViewProps) {
       ...systemComposerBannerItems,
       ...handoffItems,
       ...forkNoEffortItems, // Fork (model policy)
+      ...forkLimitTurnItems, // Fork (limit turn)
       ...forkPromptMirrorItems, // Fork (prompt mirror)
       branchMismatchBannerItem(
         {
@@ -4527,6 +4536,7 @@ export default function ChatView(props: ChatViewProps) {
                     }
                   >
                     <ChildThreadApprovals threadRef={activeThreadRef} />
+                    <ForkOpenParentRow lead={forkLead} link={composerMounted && parentThreadLink} />
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host

@@ -1,0 +1,22 @@
+{
+  "why": "Check that a signed-out desktop does not load Clerk on a fresh launch, cancellation or sign-out.",
+  "added": [
+    "import { forkDesktopLaunch, requestForkSignIn } from \"./forkConnect\";",
+    "it(\"leaves Clerk off on a signed-out desktop, including after a cancelled prompt\", () => {",
+    "const session = new Map<string, string>();",
+    "vi.stubGlobal(\"window\", {",
+    "sessionStorage: {",
+    "getItem: (key: string) => session.get(key) ?? null,",
+    "setItem: (key: string, value: string) => session.set(key, value),",
+    "removeItem: (key: string) => session.delete(key),",
+    "}, // Fork prompt lasts one reload.",
+    "localStorage: { getItem: () => null },",
+    "location: { reload: vi.fn() },",
+    "}); // Fork desktop storage",
+    "expect(forkDesktopLaunch()).toBe(\"off\");",
+    "requestForkSignIn();",
+    "expect(forkDesktopLaunch()).toBe(\"prompt\");",
+    "expect(forkDesktopLaunch()).toBe(\"off\");",
+    "}); // Fork sign-in"
+  ]
+}

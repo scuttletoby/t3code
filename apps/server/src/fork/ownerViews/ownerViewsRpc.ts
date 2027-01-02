@@ -25,6 +25,7 @@ import type {
   RoleQuestionsRead,
   ThreadId,
   UpdatePause,
+  WaitingFacts,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -59,6 +60,7 @@ export interface OwnerViewParts {
   readonly drain: Effect.Effect<MachineDrainAnswer>;
   readonly undrain: Effect.Effect<MachineUndrainAnswer>;
   readonly newestBuild: Effect.Effect<NewestBuildRead>;
+  readonly waitingFacts: Effect.Effect<WaitingFacts>;
   readonly updatePause: Stream.Stream<UpdatePause | null>;
   readonly endUpdatePause: (raisedAt: string) => Effect.Effect<EndUpdatePauseAnswer>;
 }
@@ -183,6 +185,12 @@ export const read = (input: ForkOwnerReadInput): Effect.Effect<ForkOwnerReadAnsw
         return parts.newestBuild === undefined
           ? Effect.succeed(unavailableRead("not_run"))
           : orUnavailable(Effect.map(parts.newestBuild, (read) => ({ view: "newestBuild", read })));
+      case "waitingFacts":
+        return parts.waitingFacts === undefined
+          ? Effect.succeed(unavailableRead("not_run"))
+          : orUnavailable(
+              Effect.map(parts.waitingFacts, (facts) => ({ view: "waitingFacts", facts })),
+            );
     }
   });
 

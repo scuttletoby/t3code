@@ -81,6 +81,11 @@ export interface CapacityRule {
    * use (`agentGrowthMb`). Absent: today's rule.
    */
   readonly agentGrowth?: ReadonlyArray<AgentGrowthPoint>;
+  /**
+   * The same, by how many of them were `starting` (`agents` counts those), read only beside
+   * `agentGrowth`. Absent: a starting agent owes its whole debt.
+   */
+  readonly startGrowth?: ReadonlyArray<AgentGrowthPoint>;
   /** What live agents are still likely to grow, counted in owed (README.md "The rule"). */
   readonly growthRoom: {
     readonly trialCapMb: number;
@@ -149,7 +154,8 @@ export interface CapacityPiece {
   readonly unlearned?: boolean;
   /**
    * An agent younger than its reader's settle window (`AGENT_SETTLE_MS`): it owes its cost less its
-   * use outside what all agents share (`agentGrowth`, or the kept growths).
+   * use outside what all agents share (`agentGrowth`, or the kept growths), unless `startGrowth`
+   * says what starting ones were measured to grow.
    */
   readonly starting?: boolean;
   /** Seconds it has run (absent: just started, or the age is not known). Not used by the rule. */
@@ -624,7 +630,7 @@ function agentGrowthMb(points: ReadonlyArray<AgentGrowthPoint>, agents: number):
 /**
  * What live pieces may still grow (README.md "The rule"; "One amount for all agents" with
  * `agentGrowth`, where an agent not read yet still owes its whole debt: starts never share a room; a `starting` one
- * does in both forms).
+ * does in both forms, unless there is `startGrowth`: then it joins the one amount).
  */
 function owedOf(
   rule: CapacityRule,
@@ -647,13 +653,29 @@ function owedOf(
     return piece.group === "job" && piece.owesMb !== null ? Math.min(debt, piece.owesMb) : debt;
   });
   if (rule.agentGrowth !== undefined && rule.agentGrowth.length > 0) {
-    const pooledMb = sumOf(
+    const debtsOf = (starting: boolean) =>
       debts.filter((_, index) => {
         const piece = live[index]!;
-        return piece.group === "agent" && !piece.unread && !piece.starting;
-      }),
-    );
-    const amountMb = agentGrowthMb(rule.agentGrowth, agents);
+        return piece.group === "agent" && !piece.unread && piece.starting === starting;
+      });
+    let pooledMb = sumOf(debtsOf(false));
+    let amountMb = agentGrowthMb(rule.agentGrowth, agents);
+    const measured = rule.startGrowth;
+    if (measured !== undefined && measured.length > 0) {
+      const starting = debtsOf(true).sort((a, b) => a - b);
+      if (starting.length > 0) {
+        const seen = Math.min(starting.length, measured[measured.length - 1]!.agents);
+        const startingMb = sumOf(starting);
+        pooledMb += startingMb;
+        // Above the last point its amount in proportion, but never more than the further ones owe whole,
+        // nor than all of these owe beside the amount of the others.
+        const grownMb = Math.min(
+          agentGrowthMb(measured, starting.length),
+          agentGrowthMb(measured, seen) + sumOf(starting.slice(seen)),
+        );
+        amountMb = Math.max(amountMb, Math.min(grownMb, amountMb + startingMb));
+      }
+    }
     return { owedMb: sumOf(debts) - pooledMb + Math.min(pooledMb, amountMb), debts };
   }
   const usual = live.map((piece, index) => {

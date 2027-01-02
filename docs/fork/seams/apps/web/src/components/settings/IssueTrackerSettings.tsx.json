@@ -1,0 +1,7 @@
+{
+  "why": "#2616: Offer a GitHub repository beside standalone trackers in the current environment.",
+  "added": [
+    "import { GitHubIssueRepositories } from \"./fork/GitHubIssueRepository\";",
+    "<GitHubIssueRepositories environmentId={environmentId} query={query} />"
+  ]
+}

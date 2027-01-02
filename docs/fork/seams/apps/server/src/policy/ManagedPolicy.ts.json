@@ -1,0 +1,10 @@
+{
+  "why": "The loaded policy carries the record of protected projects (fork/protectedRecord.ts), and `telemetry` counts as denied while there is one: upstream's usage events and relay traces already ask deniedBy.",
+  "added": [
+    "import { type ProtectedRecord, protectedRecordOf } from \"../fork/protectedRecord.ts\"; // Fork",
+    "/** Fork: the protected projects (fork/protectedRecord.ts). */",
+    "readonly protectedProjects?: ProtectedRecord | undefined;",
+    "// Fork: no usage events and no relay traces while a protected project is recorded.",
+    "if (capability === \"telemetry\" && protectedRecordOf(policy).kind !== \"none\") return \"T3 Code\";"
+  ]
+}

@@ -2,6 +2,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own settings are English only; upstream's translation catalogs hold no fork keys. */
 import {
   checkModelPolicyPick,
+  modelPolicyCostWarning,
   MODEL_POLICY_DRIVER_ALIASES,
   MODEL_POLICY_START_ROWS,
   type ModelPolicy,
@@ -35,7 +36,8 @@ export const MODEL_POLICY_MODE_OPTIONS: ReadonlyArray<{
   {
     value: "advise",
     label: "Advise",
-    description: "Advise: an agent is told when its pick is not on the list; the pick still runs.",
+    description:
+      "Advise warns about costly picks by default. Saving your own list warns about picks outside it. Both let the pick run.",
   },
   {
     value: "enforce",
@@ -399,13 +401,21 @@ export function personModelPickMarks(
       driverEffortIds: provider === undefined ? {} : { [provider.driver]: effortOptionIds },
     };
     const efforts = modelPolicyPickEfforts(pick);
-    const verdict = checkModelPolicyPick(stance.allow, pick);
+    const verdict =
+      stance.mode === "advise" && policy.costAdviceOnly
+        ? undefined
+        : checkModelPolicyPick(stance.allow, pick);
     return [
       {
         key,
         label,
         pick: `${selection.model}${efforts.length === 0 ? "" : `, effort ${efforts.join(" + ")}`}`,
-        outside: verdict.inside ? null : verdict.why,
+        outside:
+          verdict === undefined
+            ? (modelPolicyCostWarning(pick) ?? null)
+            : verdict.inside
+              ? null
+              : verdict.why,
       },
     ];
   });
@@ -438,14 +448,15 @@ export interface OldClaudeUnderModelPolicy {
 
 /**
  * Each enabled, installed Claude instance on the selected machines whose Claude Code (the version
- * its provider check read with `claude --version`) is older than 2.1.295, while the policy is on.
- * Nothing when the policy is off, and nothing for a version that is unknown or not a version.
+ * its provider check read with `claude --version`) is older than 2.1.295, while the policy is in
+ * enforce mode (advise does not set `onFailure: "block"`). Nothing when off or advise, and nothing
+ * for a version that is unknown or not a version.
  */
 export function oldClaudeUnderModelPolicy(
   policy: ModelPolicy,
   providers: ReadonlyArray<ModelPolicyVersionProvider>,
 ): ReadonlyArray<OldClaudeUnderModelPolicy> {
-  if (modelPolicyStance(policy).mode === "off") return [];
+  if (modelPolicyStance(policy).mode !== "enforce") return [];
   const seen = new Set<string>();
   const old: Array<OldClaudeUnderModelPolicy> = [];
   for (const provider of providers) {

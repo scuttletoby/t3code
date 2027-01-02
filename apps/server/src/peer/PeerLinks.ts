@@ -41,6 +41,7 @@ import { isLocalLoopbackHost, isTailnetHost } from "@t3tools/shared/hostClassifi
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ForkLinkCards from "../fork/linkCards.ts";
 import * as ForkLinkRevoke from "../fork/peerLinkRevoke.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -85,6 +86,8 @@ export interface ResolvedPeerLink {
   /** The first address that answered as this peer. */
   readonly url: string;
   readonly token: string;
+  /** Fork: the version the peer said it runs when it answered (fork/peerAnswer.ts). */
+  readonly serverVersion: string;
   /** What the peer said it can do when it answered. */
   readonly capabilities: ExecutionEnvironmentCapabilities;
 }
@@ -111,6 +114,7 @@ export class PeerLinks extends Context.Service<
     readonly linkUnlessLinked: (
       input: PeerLinkCreateInput,
     ) => Effect.Effect<{ readonly link: PeerLink; readonly alreadyLinked: boolean }, PeerLinkError>;
+    readonly linkCards?: ForkLinkCards.LinkCards;
     readonly list: Effect.Effect<ReadonlyArray<PeerLinkSummary>, PeerLinkError>;
     /** The unexpired links' names, from what is stored, without asking any peer. */
     readonly names: Effect.Effect<ReadonlyArray<PeerLinkName>, PeerLinkError>;
@@ -349,6 +353,8 @@ const make = Effect.gen(function* () {
       Effect.catch(failStorage),
       Effect.map((rows) => Option.fromNullishOr(rows[0])),
     );
+
+  const linkCards = ForkLinkCards.makeLinkCards(readRows, toLink, secrets, failStorage);
 
   /** Signs in to the peer's `/mcp` with a pairing code: register, decide, exchange. */
   const signIn = Effect.fn("PeerLinks.signIn")(
@@ -624,6 +630,7 @@ const make = Effect.gen(function* () {
       `.pipe(Effect.catch(failStorage));
       return previous;
     }).pipe(Effect.onError(() => secrets.remove(secretName).pipe(Effect.ignore)));
+    yield* linkCards.changed;
     // Linking again replaces the old token and ends its session there, as unlinking does.
     // A racing link may leave its own behind; it is unused either way.
     if (Option.isSome(previous) && previous.value.secret_name !== secretName) {
@@ -842,6 +849,7 @@ const make = Effect.gen(function* () {
         link: yield* withLabel(link, peer.label),
         url,
         token: new TextDecoder().decode(stored.value),
+        serverVersion: peer.serverVersion,
         capabilities: peer.capabilities,
       };
     },
@@ -877,6 +885,7 @@ const make = Effect.gen(function* () {
     disabled,
     link,
     linkUnlessLinked,
+    linkCards,
     list,
     names,
     get,

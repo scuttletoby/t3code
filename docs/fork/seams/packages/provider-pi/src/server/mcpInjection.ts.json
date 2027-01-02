@@ -1,0 +1,7 @@
+{
+  "why": "Hands-on defaults (#3231): carry the ordinary thread’s delegation preference into provider instructions.",
+  "added": [
+    "delete environment.T3_MCP_HANDS_ON;",
+    "T3_MCP_HANDS_ON: input.mcpSession.handsOn ? \"1\" : \"0\","
+  ]
+}

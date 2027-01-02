@@ -1135,7 +1135,8 @@ def approval(cmd, what, ev, env):
     return (f' Waiting for owner approval: request {rid} is on the owner\'s list in T3 ({where}). Do not retry, '
             'wait or poll: go on with other work, or end your turn. If the owner approves, T3 wakes this thread or '
             f'the top one ([guard approval {rid}]); then run exactly the same command once, in {here}, and it '
-            'passes.'), rid
+            f'passes. If you finish still needing it, name request {rid} in your last message; if you no longer need '
+            'it, take the card back: t3_pending_request respond with `requestId` and `withdraw`.'), rid
 
 
 def _drop_old_tmp(folder, now):

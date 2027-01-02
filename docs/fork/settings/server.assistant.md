@@ -1,6 +1,6 @@
 # `server.assistant`
 
-Default: `{"enabled":true}`, which differs from upstream's. Decided in [#1556](https://github.com/scuttletoby/t3code/issues/1556).
+Default: `{"enabled":false}`, which leaves the machine as upstream's. Decided in [#3231](https://github.com/scuttletoby/t3code/issues/3231).
 
 With `enabled` on, T3 makes and keeps the assistant's thread itself (**Settings → Fork**, section
 Assistant, shows which one and opens it): it picks the built-in MCP profile `assistant` for a thread

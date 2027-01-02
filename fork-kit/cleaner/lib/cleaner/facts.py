@@ -442,7 +442,8 @@ def read_processes(proc='/proc', me=None, sleep=time.sleep, show=None):
     about a service (service_main when not given).
 
     The list can take a second look (Processes.look_again, #1784): a process that is starting or ending may refuse
-    the read for a moment (likely why two processes read as hidden once were gone after the run; not proven). After
+    the read for a moment. Not every one is done by the second look: the system's crash handler (apport) hides for
+    about a second, and longer while it writes a report (#3330); then the path waits for a later run (rules.HIDDEN). After
     one pause (HIDDEN_PAUSE, `sleep`) it reads every process again, the lock list and the socket list too, and
     merges the two looks: what the first look saw (paths, open files, command lines, environments, locks, sockets)
     still counts, and what changed in the pause counts too (a process that went to work in a folder, one that

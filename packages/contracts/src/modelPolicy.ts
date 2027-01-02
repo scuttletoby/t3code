@@ -37,6 +37,9 @@ export type ModelPolicyRow = typeof ModelPolicyRow.Type;
 const ModelPolicyRules = {
   mode: ModelPolicyMode,
   allow: Schema.Array(ModelPolicyRow),
+  // Only the built-in advice carries this flag. Even an identical list saved by a person
+  // keeps its normal allow-list semantics. Enforce always checks every row.
+  costAdviceOnly: Schema.optionalKey(Schema.Literal(true)),
 };
 
 /**
@@ -45,6 +48,7 @@ const ModelPolicyRules = {
  */
 const ModelPolicyStored = Schema.Struct({
   mode: ModelPolicyRules.mode.pipe(Schema.withDecodingDefault(Effect.succeed("off"))),
+  costAdviceOnly: ModelPolicyRules.costAdviceOnly,
   allow: ModelPolicyRules.allow.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
 });
 
@@ -59,7 +63,90 @@ export const ModelPolicy = Schema.Struct({
 });
 export type ModelPolicy = typeof ModelPolicy.Type;
 
-export const DEFAULT_MODEL_POLICY: ModelPolicy = { mode: "off", allow: [] };
+/** Examples for the editor when a saved policy has no rows. Never fill in a sparse enforce list. */
+export const MODEL_POLICY_START_ROWS: ReadonlyArray<ModelPolicyRow> = [
+  {
+    driver: ProviderDriverKind.make("claudeAgent"),
+    model: "claude-opus-5-5",
+    efforts: ["high", "xhigh"],
+    defaultEffort: "high",
+    useFor: "most work, including planning and code reviews",
+  },
+  {
+    driver: ProviderDriverKind.make("claudeAgent"),
+    model: "claude-opus-5-6",
+    efforts: ["high", "xhigh"],
+    defaultEffort: "high",
+    useFor: "general coding, planning, and reviews",
+  },
+  {
+    driver: ProviderDriverKind.make("claudeAgent"),
+    model: "claude-fable-5-2",
+    efforts: ["high", "xhigh"],
+    defaultEffort: "high",
+    useFor: "creative solutions and difficult investigations where the extra cost is justified",
+  },
+  {
+    driver: ProviderDriverKind.make("antigravity"),
+    model: "gemini-4-neon",
+    efforts: ["high"],
+    defaultEffort: "high",
+    useFor: "general coding, second opinions, and creative alternatives",
+  },
+];
+
+/** Routine work can use lower effort. Expensive choices outside these examples only get a warning. */
+export const DEFAULT_MODEL_POLICY: ModelPolicy = {
+  mode: "advise",
+  costAdviceOnly: true,
+  allow: [
+    {
+      driver: ProviderDriverKind.make("claudeAgent"),
+      model: "claude-sonnet-5-6",
+      efforts: ["low", "medium", "high"],
+    },
+    {
+      driver: ProviderDriverKind.make("claudeAgent"),
+      model: "claude-opus-5-6",
+      efforts: ["low", "medium", "high"],
+      useFor: "complex changes and reviews where the extra cost is justified",
+    },
+    {
+      driver: ProviderDriverKind.make("codex"),
+      model: "gpt-6.3-astra",
+      efforts: ["low", "medium", "high"],
+    },
+    {
+      driver: ProviderDriverKind.make("antigravity"),
+      model: "gemini-4-neon",
+      efforts: ["low", "medium", "high"],
+    },
+  ],
+};
+
+/** A missing row or an unknown effort says nothing about cost. Only flag known costly choices. */
+export function modelPolicyCostWarning(pick: ModelPolicyPick): string | undefined {
+  if (
+    pick.driver === "claudeAgent" &&
+    (pick.model === "fable" || pick.model?.startsWith("claude-fable-"))
+  ) {
+    return "Claude Fable can cost more. Reserve it for difficult work.";
+  }
+  if (
+    !DEFAULT_MODEL_POLICY.allow.some(
+      (row) => row.driver === pick.driver && row.model === pick.model,
+    )
+  ) {
+    return undefined;
+  }
+  const costly = modelPolicyPickEfforts(pick).find((effort) =>
+    ["xhigh", "max", "ultracode"].includes(effort),
+  );
+  return costly === undefined
+    ? undefined
+    : `Using ${costly} effort can cost more. Consider a lower effort for routine work.`;
+}
+
 /** What a bad value in the settings file reads as: every agent pick refused. */
 export const MODEL_POLICY_FAIL_CLOSED: ModelPolicy = { mode: "enforce", allow: [] };
 
@@ -112,44 +199,6 @@ export const ModelPolicyPatch = Schema.Unknown.pipe(
   ),
 );
 export type ModelPolicyPatch = typeof ModelPolicyPatch.Type;
-
-/**
- * The fork's start rows: the rows Settings offers while none are saved, for the owner to
- * change. Not the setting's default: a file without rows keeps meaning no rows, as the writer saves
- * `allow: []` by leaving it out (a default here would widen such a file on update).
- */
-export const MODEL_POLICY_START_ROWS: ReadonlyArray<ModelPolicyRow> = [
-  {
-    driver: ProviderDriverKind.make("claudeAgent"),
-    model: "claude-opus-5-5",
-    efforts: ["high", "xhigh"],
-    defaultEffort: "high",
-    useFor: "most work: building, routine work, review lenses",
-  },
-  {
-    driver: ProviderDriverKind.make("claudeAgent"),
-    model: "claude-opus-5-6",
-    efforts: ["high", "xhigh"],
-    defaultEffort: "high",
-    useFor: "most work: building, routine work, review lenses",
-  },
-  {
-    driver: ProviderDriverKind.make("claudeAgent"),
-    model: "claude-fable-5-2",
-    efforts: ["high", "xhigh"],
-    defaultEffort: "high",
-    useFor:
-      "creative solutions and direction checks: design options, stuck audits, root causes others missed; it costs more, so not routine work",
-  },
-  {
-    driver: ProviderDriverKind.make("antigravity"),
-    model: "gemini-4-neon",
-    efforts: ["high"],
-    defaultEffort: "high",
-    useFor:
-      "second reviewer from another model family; sole reviewer of normal code; new ideas next to Fable; work Claude refuses; writers and other work whenever it fits, to offset Claude usage (owner 12-13); small usage share, flaky login, never wait when out",
-  },
-];
 
 /**
  * The option ids a model's effort control goes by: the same list as the usage pacing gate

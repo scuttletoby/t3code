@@ -30,6 +30,8 @@ import * as CliError from "effect/cli/CliError";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 
+import type { ChildProcessSpawner } from "effect/process";
+import { withBootMode } from "./forkBootMode.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -39,6 +41,7 @@ import * as CliState from "../cloud/CliState.ts";
 import * as CliTokenManager from "../cloud/CliTokenManager.ts";
 import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
 import * as HostEnrollment from "../cloud/HostEnrollment.ts";
+import { requireConnectOwner, withConnectSubject } from "../cloud/forkConnectOwner.ts";
 import * as HoldWorkConnect from "../cloud/holdWorkConnect.ts";
 import { formatReachabilityFailure, PUBLICATION_WAIT } from "../cloud/ConnectReachability.ts";
 import { filterRelayResponse } from "../cloud/relayResponse.ts";
@@ -322,8 +325,11 @@ const runLiveCloudUnlink = Effect.fn("cloud.cli.run_live_unlink")(function* () {
     return { status: "server-gone" } satisfies LiveCloudActionResult;
   }
 
+  // The host request lock can delay us past a server restart. Recheck before the POST.
+  yield* requireConnectOwner(runtimeState.value.forkConnect);
   const result = yield* Effect.exit(
     RunningServer.serverClient(runtimeState.value.origin, [AuthRelayWriteScope]).pipe(
+      Effect.updateService(EnvironmentAuth.EnvironmentAuth, withConnectSubject),
       Effect.flatMap((client) => client.connect.unlink({ headers: {} })),
       Effect.timeout(CLOUD_CLI_LIVE_SERVER_TIMEOUT),
       Effect.scoped,
@@ -395,6 +401,7 @@ export const waitForReachability = Effect.fn("cloud.cli.wait_for_reachability")(
   yield* Effect.sync(() => {
     process.exitCode = 1;
   });
+  return false;
 });
 
 type RelayUnlinkResult =
@@ -547,6 +554,7 @@ export const runCloudCommand = Effect.fn("cloud.cli.run_cloud_command")(function
     | FileSystem.FileSystem
     | Path.Path
     | HttpClient.HttpClient
+    | ChildProcessSpawner.ChildProcessSpawner
     | Prompt.Environment
     | ServerConfig.ServerConfig
     | ServerEnvironment.ServerEnvironmentIdentity
@@ -573,6 +581,7 @@ export const runCloudCommand = Effect.fn("cloud.cli.run_cloud_command")(function
     Layer.provideMerge(ServerConfig.layer(config)),
     Layer.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
   );
+  if ("alwaysOn" in flags && flags.alwaysOn) run = withBootMode(run, BootService.BootService);
   return yield* run.pipe(Effect.provide(layerRuntime));
 });
 

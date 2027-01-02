@@ -8,7 +8,7 @@ from unittest import mock
 
 FORK_KIT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 COMMON = os.path.join(FORK_KIT, 'common')
-GATE = os.path.join(os.path.dirname(FORK_KIT), 'fork-ci', 'actions', 'pr-queue')
+ACTIONS = os.path.join(os.path.dirname(FORK_KIT), 'fork-ci', 'actions')
 ENGINE = os.path.join(COMMON, 'kit_install.py')
 BOOTSTRAP = os.path.join(COMMON, 'bootstrap.sh')
 SHA1, SHA2 = 'a' * 40, 'b' * 40
@@ -232,12 +232,14 @@ class FakeHost(unittest.TestCase):
 
     def copy_kit(self):
         """A source folder of the kit the test may change, laid out as in the fork: its common/ beside it, and the
-        fork's other folders a kit reads from at install (fork-ci/actions/pr-queue: the gardener's gate/) two up."""
+        fork's other folders a kit reads from at install (the actions the gardener's checks import) two up."""
         src = os.path.join(self.root, 'fork-kit', 'src')
         ignore = shutil.ignore_patterns('__pycache__')
         shutil.copytree(self.KIT_DIR, src, ignore=ignore)
         shutil.copytree(COMMON, os.path.join(self.root, 'fork-kit', 'common'), ignore=ignore)
-        shutil.copytree(GATE, os.path.join(self.root, 'fork-ci', 'actions', 'pr-queue'), ignore=ignore)
+        for action in ('pr-queue', 'owner-questions'):
+            shutil.copytree(os.path.join(ACTIONS, action), os.path.join(self.root, 'fork-ci', 'actions', action),
+                            ignore=ignore)
         return src
 
     @staticmethod

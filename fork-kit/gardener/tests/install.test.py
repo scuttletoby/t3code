@@ -105,13 +105,14 @@ class Install(fx.FakeHost):
         self.assertEqual(self.run_main('self-check')[0], 0)
 
     def test_the_installed_checks_run_from_the_release(self):
-        """Each general check in the installed copy finds the kit's lib beside it, and review-tiers the merge gate's
-        code in gate/ (no source tree needed)."""
+        """Each general check in the installed copy finds the kit's lib beside it, review-tiers the merge gate's
+        code in gate/ and efficiency-done the owner-question rule (no source tree needed)."""
         import subprocess
         self.assertEqual(self.install()[0], 0)
         release = self.path(os.readlink(self.path('/usr/local/libexec/gardener/current')))
         self.assertEqual(sorted(os.listdir(os.path.join(release, 'gate'))), sorted(gf.GATE_FILES))
-        for name, options in (('context-budget', {'files': {}}), ('worktrees', {}), ('review-tiers', {})):
+        for name, options in (('context-budget', {'files': {}}), ('worktrees', {}), ('review-tiers', {}),
+                              ('efficiency-done', {'labels': ['x']})):
             ctx = json.dumps({'version': 1, 'project': {'name': 'x', 'repo': '', 'root': self.root}, 'check': 'c',
                               'options': options, 'fix': False, 'today': '2026-11-23', 'gh': 'gh'})
             path = os.path.join(release, 'checks', name)
@@ -119,8 +120,8 @@ class Install(fx.FakeHost):
             r = subprocess.run([sys.executable, '-I', '-B', path], input=ctx, capture_output=True, text=True,
                                cwd=self.root, timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr)
-            if name == 'review-tiers':
-                self.assertIn('review-tiers.no-repo', r.stdout)
+            if name in ('review-tiers', 'efficiency-done'):
+                self.assertIn(f'{name}.no-repo', r.stdout)
 
     def assert_disable_said_first(self, out):
         """Users are told to disable the timer before the units go, not after (no dangling wants link)."""

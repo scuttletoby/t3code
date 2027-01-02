@@ -415,7 +415,7 @@ class Install(Base):
             self.install()
         os.chmod(self.host.path('/usr/bin'), 0o755)
         kf.patch(c, ROOT_UID=os.getuid() + 1)
-        with self.assertRaisesRegex(Refused, 'run this as root'):
+        with self.assertRaisesRegex(Refused, 'run this as root.*fork-align-kits.timer'):
             self.install()
         kf.patch(c, ROOT_UID=os.getuid())
         self.assertFalse(self.exists(c.ETC))

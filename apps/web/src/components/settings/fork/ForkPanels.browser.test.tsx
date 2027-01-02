@@ -119,14 +119,22 @@ const STEPS = {
 };
 
 describe("UpdatesSettings", () => {
-  it("writes automatic updates and the quiet check from an empty settings file", async () => {
+  it("writes automatic updates and the quiet check, and can reset a saved opt-out", async () => {
     setup({});
     await using screen = await render(<UpdatesSettings />);
 
     const toggle = screen.getByRole("switch", { name: "Update automatically" });
-    await expect.element(toggle).not.toBeChecked();
+    const reset = screen.getByRole("button", { name: "Reset automatic updates to default" });
+    await expect.element(toggle).toBeChecked();
+    await expect.element(reset).not.toBeInTheDocument();
     await userEvent.click(toggle);
-    expect(state.update.mock.calls[0]![0]).toEqual({ automaticUpdates: true });
+    expect(state.update.mock.calls[0]![0]).toEqual({ automaticUpdates: false });
+
+    state.settings = decodeServerSettings({ automaticUpdates: false });
+    await screen.rerender(<UpdatesSettings key="upgraded" />);
+    await expect.element(toggle).not.toBeChecked();
+    await userEvent.click(reset);
+    expect(state.update.mock.calls[1]![0]).toEqual({ automaticUpdates: true });
 
     // The quiet check is a rarely changed option, folded under Advanced.
     await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
@@ -134,7 +142,7 @@ describe("UpdatesSettings", () => {
       screen.getByRole("textbox", { name: "Quiet check before an update" }),
       " /usr/local/bin/quiet {Enter}",
     );
-    expect(state.update.mock.calls[1]![0]).toEqual({
+    expect(state.update.mock.calls[2]![0]).toEqual({
       automaticUpdatesQuietCommand: "/usr/local/bin/quiet",
     });
   });
@@ -151,7 +159,7 @@ function HandoffRowsPanel() {
 
 describe("HandoffSettings", () => {
   it("writes the whole value with the new mode, and adds a thread by id", async () => {
-    setup({});
+    setup({ handoff: { mode: "off", roles: "handoff" } });
     await using screen = await render(<HandoffRowsPanel />);
     const empty = state.settings.handoff;
 
@@ -170,9 +178,9 @@ describe("HandoffSettings", () => {
     state.update.mock.calls[1]![1]?.onSaved?.();
     await expect.element(threadId).toHaveValue("");
 
-    // HO6: the role threads' own mode (defaults to Handoff; switch it to Off).
+    // HO6: the role threads' own mode (defaults to Handoff; switch it to When full).
     await userEvent.click(screen.getByRole("combobox", { name: "Handoff mode for role threads" }));
-    await userEvent.click(page.getByRole("option", { name: "Off" }));
+    await userEvent.click(page.getByRole("option", { name: "When full" }));
     expect(state.update.mock.calls[2]![0]).toEqual({ handoff: { ...empty, roles: "off" } });
   });
 
@@ -297,7 +305,7 @@ describe("ForkSettingsPanel", () => {
   it("saves and resets handoff controls on the Fork page while preserving other handoff fields", async () => {
     setup({
       handoff: {
-        mode: "handoff",
+        mode: "off",
         roles: "compact",
         source: "none",
         sizeTokens: 100_000,
@@ -309,7 +317,7 @@ describe("ForkSettingsPanel", () => {
 
     // Save a primary change on the Fork page: other fields (sizeTokens, source, threads) stay intact.
     await userEvent.click(screen.getByRole("combobox", { name: "Handoff mode for role threads" }));
-    await userEvent.click(page.getByRole("option", { name: "Off" }));
+    await userEvent.click(page.getByRole("option", { name: "When full" }));
     expect(state.update.mock.calls[0]![0]).toEqual({
       handoff: { ...initial, roles: "off" },
     });
@@ -317,7 +325,7 @@ describe("ForkSettingsPanel", () => {
     // Resetting mode restores only mode to default, keeping roles, source, sizeTokens, and threads.
     await userEvent.click(screen.getByRole("button", { name: "Reset handoff mode to default" }));
     expect(state.update.mock.calls[1]![0]).toEqual({
-      handoff: { ...initial, mode: "off" },
+      handoff: { ...initial, mode: "handoff" },
     });
 
     // Resetting roles restores only roles to default, keeping mode, source, sizeTokens, and threads.
@@ -376,5 +384,28 @@ describe("ForkSettingsPanel", () => {
       .handoff;
     expect(savedHandoff.mode).toBe("handoff");
     expect("roles" in savedHandoff).toBe(false);
+  });
+
+  it("mounts and reveals the three previously missing search-target controls under Advanced", async () => {
+    for (const [targetId, controlLabel] of [
+      ["update-command", "Program that runs updates"],
+      ["usage-pacing-exempt-lenses", "Exempt lens reviewers"],
+      ["usage-pacing-exempt-labels", "Exempt issue labels"],
+    ] as const) {
+      setup({});
+      await using screen = await render(<ForkSettingsPanel />, {
+        router: `/settings/fork#${targetId}`,
+      });
+      const advanced = screen.getByRole("button", { name: /^Advanced Models,/ });
+      await expect.element(advanced).toHaveAttribute("aria-expanded", "true");
+      await vi.waitFor(() => {
+        expect(document.activeElement?.id).toBe(targetId);
+      });
+      const control =
+        targetId === "usage-pacing-exempt-lenses"
+          ? screen.getByRole("switch", { name: controlLabel })
+          : screen.getByRole("textbox", { name: controlLabel });
+      await expect.element(control).toBeVisible();
+    }
   });
 });

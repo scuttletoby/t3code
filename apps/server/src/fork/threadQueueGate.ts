@@ -3,7 +3,12 @@
  * sends start until it lets go; the rest keeps its order. Asked under the thread's lock before any
  * queued run starts. In memory: a restart forgets holds, the first ask decides again.
  */
-import type { OrchestrationV2Run, RunId, ThreadId } from "@t3tools/contracts";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2ServerCommand,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -34,18 +39,45 @@ export interface ThreadQueueOwner<E> {
   readonly onBlocked?: (threadId: ThreadId, settles: RunId | undefined) => Effect.Effect<void, E>;
 }
 
-export interface ThreadQueueGateShape {
+/** Typed messages that wait for their account's usage (usageHold.ts). */
+export interface ThreadAccountHold {
+  /** Whether `send`, a queued run or a message being sent, waits now. */
+  readonly holds: (
+    threadId: ThreadId,
+    send: ThreadQueueSend | OrchestrationV2Run,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ) => Effect.Effect<boolean>;
+  /** A queued message that waited and now starts ahead of automatic ones. */
+  readonly goesFirst: (run: OrchestrationV2Run) => boolean;
+  /** The usage limit on the thread's last run does not stop this one: `holds` just let it go. */
+  readonly startsPastLimit: (run: OrchestrationV2Run) => boolean;
+  /** A person just pressed Send now or Send anyway on this waiting message. */
+  readonly sentAnyway: (run: OrchestrationV2Run) => boolean;
+  /** `dispatch`, with what the command says about a waiting message known while it runs. */
+  readonly around: <A, E, R>(
+    command: Pick<OrchestrationV2ServerCommand, "type">,
+    dispatch: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R>;
+  /** Whether a typed message whose usage is back is about to start on one of these instances. */
+  readonly typedFirst: (instanceIds: ReadonlySet<string>) => Effect.Effect<boolean>;
+}
+
+export interface ThreadQueueGateShape extends Omit<ThreadAccountHold, "holds" | "goesFirst"> {
+  /** Set once at its start. Unset, no message waits for its account. */
+  readonly setAccountHold: (hold: ThreadAccountHold) => Effect.Effect<void>;
+  /** Asks the thread's queue again, off the caller. */
+  readonly ask: (threadId: ThreadId) => Effect.Effect<void>;
   /** Whether `send`'s run waits now; `latest`: the thread's latest started run. */
   readonly holds: (
     threadId: ThreadId,
-    send: ThreadQueueSend,
+    send: ThreadQueueSend | OrchestrationV2Run,
     runs: ReadonlyArray<OrchestrationV2Run>,
     latest: OrchestrationV2Run | undefined,
   ) => Effect.Effect<boolean>;
   /** Whether `send` is the owner's own, which starts while the queue is held. */
   readonly passes: (
     threadId: ThreadId,
-    send: ThreadQueueSend,
+    send: ThreadQueueSend | OrchestrationV2Run,
     runs: ReadonlyArray<OrchestrationV2Run>,
   ) => boolean;
   /** Called by the orchestrator when a held gate's queued owner send cannot start. */
@@ -86,6 +118,7 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
   /** In-flight `decide()` calls, so a concurrent `release()` before `decide()` returns is never lost. */
   const pending = new Map<ThreadId, { readonly runId: RunId; readonly released: Set<RunId> }>();
   let owner: ThreadQueueOwner<never> | undefined;
+  let account: ThreadAccountHold | undefined;
   let startQueue: ((threadId: ThreadId) => Effect.Effect<void>) | undefined;
 
   const parked = new Map<ThreadId, string>();
@@ -94,17 +127,23 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
     generation.set(threadId, (generation.get(threadId) ?? 0) + 1);
   };
 
-  const passes: ThreadQueueGateShape["passes"] = (threadId, send, runs) =>
+  const ownerPasses: ThreadQueueGateShape["passes"] = (threadId, send, runs) =>
     parked.get(threadId) !== send.userMessageId && owner?.passes(threadId, send, runs) === true;
 
-  const holds = Effect.fn("ThreadQueueGate.holds")(function* (
+  const passes: ThreadQueueGateShape["passes"] = (threadId, send, runs) =>
+    ownerPasses(threadId, send, runs) ||
+    (!held.has(threadId) &&
+      "status" in send &&
+      send.status === "queued" &&
+      account?.goesFirst(send) === true);
+
+  const ownerHolds = Effect.fn("ThreadQueueGate.ownerHolds")(function* (
     threadId: ThreadId,
-    send: ThreadQueueSend,
     runs: ReadonlyArray<OrchestrationV2Run>,
     latest: OrchestrationV2Run | undefined,
   ) {
     const current = owner;
-    if (current === undefined || passes(threadId, send, runs)) return false;
+    if (current === undefined) return false;
     if (held.has(threadId)) return true;
     const ended =
       latest !== undefined &&
@@ -136,6 +175,14 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
     }
     return held.has(threadId);
   });
+
+  const holds: ThreadQueueGateShape["holds"] = Effect.fn("ThreadQueueGate.holds")(
+    function* (threadId, send, runs, latest) {
+      if (ownerPasses(threadId, send, runs)) return false;
+      if (yield* ownerHolds(threadId, runs, latest)) return true;
+      return account !== undefined && (yield* account.holds(threadId, send, runs));
+    },
+  );
 
   // Off the caller: the start takes the thread's lock, and the caller may be an event handler.
   const askQueue = (threadId: ThreadId) =>
@@ -183,6 +230,12 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
     holds,
     passes,
     onBlocked,
+    setAccountHold: (hold) => Effect.sync(() => void (account = hold)),
+    ask: askQueue,
+    startsPastLimit: (run) => account?.startsPastLimit(run) === true,
+    sentAnyway: (run) => account?.sentAnyway(run) === true,
+    around: (command, dispatch) => account?.around(command, dispatch) ?? dispatch,
+    typedFirst: (instanceIds) => account?.typedFirst(instanceIds) ?? Effect.succeed(false),
     setStartQueue: (start) =>
       Effect.sync(() => {
         startQueue = (threadId) =>

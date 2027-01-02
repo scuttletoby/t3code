@@ -627,8 +627,12 @@ class Contract:
         self.assertEqual(self.install(sha='abc')[0], 1)
         self.assertEqual(self.install(source=self.root)[0], 1)
         self.m.ROOT_UID = os.geteuid() + 1
-        self.assertEqual(self.install()[0], 1)
-        self.assertEqual(self.run_main('uninstall')[0], 1)
+        for code, _, err in (self.install(), self.run_main('uninstall')):
+            self.assertEqual(code, 1)
+            self.assertIn('fork-align-kits.timer', err)
+            self.assertIn('Agents must not run installers with sudo', err)
+        for args in (['--help'], ['install', '--help']):
+            self.assertIn('fork-align-kits.timer', self.run_main(*args)[1])
         self.assertFalse(os.path.exists(self.path(self.m.ETC)))
 
 

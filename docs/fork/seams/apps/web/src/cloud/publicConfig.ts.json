@@ -1,0 +1,7 @@
+{
+  "why": "Keep the auth shell and its consumers off until the first desktop sign-in request.",
+  "added": [
+    "import { forkConnectOff } from \"./forkConnect\";",
+    "if (forkConnectOff) return false;"
+  ]
+}

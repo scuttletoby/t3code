@@ -22,6 +22,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
+import { needsInstallation } from "./providerStatus";
 import { SettingsRow } from "./settingsLayout";
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -65,6 +66,7 @@ export function ProviderSetupSection(props: ProviderSetupSectionProps) {
     >
       <SettingsRow
         className="@max-lg/setup:[&>div:first-child]:flex @max-lg/setup:[&>div:first-child]:items-stretch @max-lg/setup:[&>div:first-child]:gap-3"
+        hidden={props.enabled && !props.readOnly && needsInstallation(props.provider)}
         title={gt`Environment`}
         description={gt`Device that runs this provider.`}
         control={
@@ -230,6 +232,7 @@ function ProviderSetupActions({
       </p>
       <SettingsRow
         title={gt`Runtime`}
+        {...(provider.setup?.canInstall ? { title: gt`Installation` } : {})}
         className="@max-lg/setup:[&>div:first-child]:flex @max-lg/setup:[&>div:first-child]:items-stretch @max-lg/setup:[&>div:first-child]:gap-3"
         description={gt`Install and manage ${{ name }}.`}
         status={

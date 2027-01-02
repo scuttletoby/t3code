@@ -1,4 +1,7 @@
 {
-  "why": "#964: the fork's PeerLinks service has recordRevoked (a link the peer revoked ends here too), so upstream's full PeerLinks double in this test names it. Tested in apps/server/src/fork/peerLinkRevoke.test.ts.",
-  "added": ["recordRevoked: () => Effect.void, // Fork: a link the peer revoked ends here too"]
+  "why": "#964: the fork's PeerLinks service has recordRevoked (a link the peer revoked ends here too), so upstream's full PeerLinks double in this test names it. Tested in apps/server/src/fork/peerLinkRevoke.test.ts. #3332: the resolved link double has the version the peer answered with.",
+  "added": [
+    "recordRevoked: () => Effect.void, // Fork: a link the peer revoked ends here too",
+    "serverVersion: box.serverVersion,"
+  ]
 }

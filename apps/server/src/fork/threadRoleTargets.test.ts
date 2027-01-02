@@ -111,7 +111,7 @@ describe("threadRoles save check", () => {
   );
 
   it.effect(
-    "refuses a sub-orchestrator under no orchestrator, of another project, or itself one",
+    "takes a sub-orchestrator of any project, and refuses one under no orchestrator or itself one",
     () =>
       Effect.gen(function* () {
         const orch = { "project-1": "thread-top" };
@@ -119,10 +119,8 @@ describe("threadRoles save check", () => {
           (yield* problemOf(NONE, roles(null, {}, { "thread-top-2": "thread-top" }))) ?? "",
           /threadRoles\.subOrchestrators\["thread-top-2"\] names thread thread-top as its orchestrator, which is no project's orchestrator/u,
         );
-        assert.match(
-          (yield* problemOf(NONE, roles(null, orch, { "thread-other-project": "thread-top" }))) ??
-            "",
-          /which belongs to project project-2: a sub-orchestrator must be a thread of its orchestrator's project/u,
+        assert.isUndefined(
+          yield* problemOf(NONE, roles(null, orch, { "thread-other-project": "thread-top" })),
         );
         assert.match(
           (yield* problemOf(NONE, roles(null, orch, { "thread-top": "thread-top" }))) ?? "",
@@ -338,7 +336,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
       }).pipe(Effect.provide(Layer.merge(layerServerSettings(), targets()))),
     );
 
-    // The assistant is on by default, and while it is on only its keeper moves its pointer
+    // While the assistant is on only its keeper moves its pointer
     // (assistantKeep.ts). A person picks the assistant's thread with the assistant switched off.
     const ASSISTANT_OFF = { assistant: { enabled: false } };
 

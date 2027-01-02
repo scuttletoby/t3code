@@ -68,6 +68,7 @@ import { TimelineRowTimestamp } from "./TimelineRowParts";
 import { FoldedMessageHeader, useScheduledTaskTitle } from "./TimelineUserMessageRow";
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
 import { ForkQueuedDeliveryNote } from "./forkQueuedDeliveryNote"; // Fork (steer in)
+import { usageHoldNote } from "@t3tools/client-runtime/fork/usage-hold"; // Fork (usage hold)
 
 export interface EditQueuedRunRequest {
   readonly runId: RunId;
@@ -315,6 +316,9 @@ export function QueuedRunsControl({
     }
   };
 
+  const handoffWait = workflow?.handoffWait;
+  const usageHold = handoffWait ? null : usageHoldNote(queued); // Fork (usage hold)
+  const canSendQueued = canSendRun; // Fork (usage hold)
   return (
     <section
       aria-label={gt`${plural(
@@ -337,6 +341,7 @@ export function QueuedRunsControl({
           },
         )}`}
       </span>
+      {handoffWait && <small role="status">{handoffWait}</small>}
       <ol className="flex flex-col items-end gap-3" id={queueListId}>
         {visibleItems.map((item, position) => {
           const previewText = isAttachmentOnlyBootstrapPrompt(item.text)
@@ -350,6 +355,14 @@ export function QueuedRunsControl({
           const sending = sendingId !== null && sendingId === item.runId;
           const entry = queued[item.serverIndex ?? -1];
           const isEditing = item.runId !== null && item.runId === props.editingRunId;
+          // Fork (usage hold): the first waiting row's note has the actions.
+          const held = usageHold?.first === entry && {
+            note: usageHold,
+            activeRunId: activeRun?.id ?? null,
+            canAct: props.canOperateThread && !isEditing,
+            canSend: canSendQueued(item.startsOwnTurn) && busyRunId === null,
+          }; // Fork (usage hold)
+          const canSendRun: typeof canSendQueued = (...row) => !held && canSendQueued(...row);
           // The server decides on the agent's text, and a goal command can stop the turn.
           const sentText = { text: item.message?.text ?? item.text, attachments: item.attachments };
           const movesCommandFirst = isSlashCommand(sentText) && parseGoalCommand(sentText) === null;
@@ -538,7 +551,7 @@ export function QueuedRunsControl({
                   </>
                 )}
               </QueuedMessage>
-              <ForkQueuedDeliveryNote entry={entry} sending={sending} />
+              {!handoffWait && <ForkQueuedDeliveryNote entry={entry} sending={sending} {...held} />}
             </li>
           );
         })}

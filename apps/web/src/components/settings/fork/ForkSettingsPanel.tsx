@@ -47,12 +47,17 @@ import { PlacementSettings } from "./PlacementSettings";
 import { unreadablePlacementText } from "./placementSettings.logic";
 import { PlaytestSettings } from "./PlaytestSettings";
 import { StopFinishedChildrenSettings } from "./StopFinishedChildrenSettings";
-import { AutomaticUpdatesQuietCommandRow, AutomaticUpdatesRow } from "./UpdatesSettings";
+import {
+  AutomaticUpdatesQuietCommandRow,
+  AutomaticUpdatesRow,
+  UpdateCommandRow,
+} from "./UpdatesSettings";
 import {
   AccountOrderProjectRow,
   UsagePacingAdvancedRows,
   UsagePacingPrimaryRows,
 } from "./UsagePacingSettings";
+import { ProactiveDelegationRow } from "./ProactiveDelegationRow";
 import { FinishedPullRequestsRow } from "./FinishedPullRequestsRow";
 import { UsageLimitsSettingsSection } from "./UsageLimitsSettings";
 
@@ -79,6 +84,8 @@ const SERVER_ADVANCED_TARGET_IDS: ReadonlyArray<string> = [
   "usage-pacing",
   "usage-pacing-account-thread-rules",
   "usage-pacing-lower-effort",
+  "usage-pacing-exempt-lenses",
+  "usage-pacing-exempt-labels",
   ...AGENT_SLOTS_NUMBER_FIELDS.map((field) => `agentSlots-${field.key}`),
   ...WAIT_FOR_NUMBER_FIELDS.map((field) => `waitFor-${field.key}`),
   "stop-finished-children",
@@ -103,6 +110,7 @@ const SERVER_ADVANCED_TARGET_IDS: ReadonlyArray<string> = [
   "placement-weights",
   "thread-roles",
   "automatic-updates-quiet-command",
+  "update-command",
 ];
 
 export function ForkSettingsPanel() {
@@ -153,6 +161,7 @@ export function ForkSettingsPanel() {
     <SettingsPageContainer>
       <ForkStatusSection />
       <SettingsSection id="fork-agents-section" title="Agents & capacity">
+        <ProactiveDelegationRow />
         <UsagePacingPrimaryRows />
         <AgentSlotsPrimaryRow />
         <WaitForPrimaryRow />
@@ -202,6 +211,7 @@ export function ForkSettingsPanel() {
         <PlaytestSettings isProjectScope={false} />
         <SettingsSection id="updates-advanced-section" title="Automatic updates">
           <AutomaticUpdatesQuietCommandRow />
+          <UpdateCommandRow />
         </SettingsSection>
       </ForkAdvancedSection>
     </SettingsPageContainer>

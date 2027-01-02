@@ -11,10 +11,13 @@ import type {
   GuardApprovalDecideInput,
   GuardApprovals,
   GuardApprovalWake,
+  ProjectId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
 
+import { noProjectTitles, type ProjectTitles } from "../projectTitles.ts";
+import type { Requester } from "./guardRequester.ts";
 import {
   DECISION_VALID_MS,
   FUTURE_MS,
@@ -26,6 +29,7 @@ import {
   OVERRIDE_VALID_MS,
   type OverrideMemoryStore,
   PENDING_MS,
+  type RequestsRead,
   sameDecision,
 } from "./guardApprovalsStore.ts";
 
@@ -40,9 +44,11 @@ const TOP_STEPS_MAX = 32;
 export interface GuardThread {
   /** `null` when the thread is deleted. */
   readonly title: string | null;
+  readonly projectId?: ProjectId;
   readonly parentThreadId: string | null;
   /** Archived: a sub-orchestrator mark never leads to it. Absent: not archived. */
   readonly archived?: boolean;
+  readonly fork?: boolean;
   /**
    * The orchestrator a top thread works for: its sub-orchestrator mark (`threadRoles`, fork issue
    * 2714), the link the prompt mirror's walk reads too. Absent or `null`: none.
@@ -53,7 +59,9 @@ export interface GuardThread {
 export type GuardNotify = "sent" | "held" | "gone" | "failed";
 
 export interface GuardApprovalsWorld {
+  readonly startedBy?: (threadId: string) => Effect.Effect<string | null | undefined>;
   readonly shell: (threadId: string) => Effect.Effect<GuardThread | null>;
+  readonly projectTitles?: ProjectTitles;
   /** One message to the thread through the slot filler's wake; "gone": deleted or archived. */
   readonly notify: (
     threadId: string,
@@ -74,7 +82,7 @@ const waking = new Set<string>();
  * when that orchestrator is there, not deleted and not archived (a stale mark leaves the card where
  * it was). `null`: `shell` is the top.
  */
-const upFrom = Effect.fn("fork.guardApprovals.up")(function* (
+export const upFrom = Effect.fn("fork.guardApprovals.up")(function* (
   world: Pick<GuardApprovalsWorld, "shell">,
   shell: GuardThread,
 ) {
@@ -134,13 +142,8 @@ const lifeMsOf = (request: Pick<GuardRequest, "kind">) =>
 const inLife = (request: GuardRequest, now: number) =>
   request.createdAt > now - lifeMsOf(request) && request.createdAt <= now + FUTURE_MS;
 
-export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function* (
-  store: Pick<GuardApprovalsStore, "read">,
-  world: Pick<GuardApprovalsWorld, "shell">,
-  now: number,
-) {
-  const read = yield* store.read;
-  if (!read.ok) return { state: "unreadable", issue: read.issue } satisfies GuardApprovals;
+/** The undecided requests in their life, newest first, and the files that are not read as one. */
+export const openRequests = (read: Extract<RequestsRead, { readonly ok: true }>, now: number) => {
   const skipped: Array<GuardSkipped> = [...read.skipped];
   const pending: Array<GuardRequest> = [];
   for (const request of read.requests) {
@@ -160,11 +163,42 @@ export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function
     }
   }
   pending.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+  return { pending, skipped };
+};
+
+export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function* (
+  store: Pick<GuardApprovalsStore, "read">,
+  world: Pick<GuardApprovalsWorld, "shell" | "startedBy" | "projectTitles">,
+  now: number,
+) {
+  const read = yield* store.read;
+  if (!read.ok) return { state: "unreadable", issue: read.issue } satisfies GuardApprovals;
+  const { pending, skipped } = openRequests(read, now);
   const shown = pending.slice(0, LIST_MAX);
   const shells = cachedShells(world);
+  const askingThreads = yield* Effect.forEach(shown, ({ threadId }) =>
+    threadId === null ? Effect.succeed(null) : shells.shell(threadId),
+  );
+  const projects = yield* (world.projectTitles ?? noProjectTitles)(
+    askingThreads.flatMap((thread) => thread?.projectId ?? []),
+  );
   const approvals = yield* Effect.forEach(shown, (request) =>
-    topThreadOf(shells, request.threadId).pipe(
-      Effect.map(({ title, top }): GuardApproval => ({
+    Effect.gen(function* () {
+      const id = request.threadId;
+      const asking = id === null ? null : yield* shells.shell(id);
+      const project = asking?.projectId === undefined ? undefined : projects.get(asking.projectId);
+      const starter = id === null || !world.startedBy ? undefined : yield* world.startedBy(id);
+      const parentId =
+        starter === undefined ? (asking?.fork ? null : asking?.parentThreadId) : starter;
+      const parent = parentId ? yield* shells.shell(parentId) : null;
+      const active = asking !== null && asking.title !== null && !asking.archived;
+      const top =
+        active && parentId && parent?.title != null && !parent.archived
+          ? { id: parentId, title: parent.title }
+          : active && id
+            ? { id, title: asking.title }
+            : null;
+      return {
         id: request.id,
         guard: request.guard,
         ...(request.kind === "override"
@@ -182,11 +216,12 @@ export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function
         reason: request.reason,
         createdAt: request.createdAt,
         threadId: request.threadId,
-        threadTitle: title,
+        threadTitle: asking?.title ?? null,
+        ...(project === undefined ? {} : { project }),
         topThreadId: top?.id ?? null,
         topThreadTitle: top?.title ?? null,
-      })),
-    ),
+      } satisfies GuardApproval;
+    }),
   );
   return {
     state: "read",
@@ -467,7 +502,8 @@ const decideLocked = Effect.fn("fork.guardApprovals.decideLocked")(function* (
 });
 
 /**
- * Whether nothing needs the request's file any more. Undecided: its life is over. Decided: the
+ * Whether nothing needs the request's file any more. Undecided: its life is over, or nobody waits
+ * for it (`unwanted`). Decided: the
  * decision's life is over, its override cannot be used (used, or lost in a restart), or its wake
  * went out. An approved command's file stays until then: a long command's wake points at it.
  */
@@ -475,11 +511,12 @@ const requestDone = Effect.fn("fork.guardApprovals.requestDone")(function* (
   store: Pick<GuardApprovalsStore, "ledger">,
   request: GuardRequest,
   now: number,
+  unwanted: boolean,
   overrides?: OverrideMemoryStore,
 ) {
   const recorded = yield* store.ledger(request.id);
   if (recorded.type === "unreadable") return false;
-  if (recorded.type === "none") return request.createdAt <= now - lifeMsOf(request);
+  if (recorded.type === "none") return unwanted || request.createdAt <= now - lifeMsOf(request);
   const { entry } = recorded;
   if (entry.until <= now) return true;
   if (request.kind === "override" && entry.decision === "approved") {
@@ -496,16 +533,65 @@ export const cleanGuardRequests = Effect.fn("fork.guardApprovals.clean")(functio
   store: Pick<GuardApprovalsStore, "read" | "ledger" | "removeRequest">,
   now: number,
   overrides?: OverrideMemoryStore,
+  requester?: (request: GuardRequest) => Effect.Effect<Requester>,
 ) {
+  // Asked outside the lock: a slow read never holds up a tap. A tap meanwhile is in the ledger by
+  // the time the lock is held, and a decided request is kept for its wake.
+  const unwanted = new Map<string, Requester>();
+  const seen = requester === undefined ? null : yield* store.read;
+  if (requester !== undefined && seen?.ok === true) {
+    for (const request of openRequests(seen, now).pending) {
+      const state = yield* requester(request);
+      if (state !== "waits") unwanted.set(request.id, state);
+    }
+  }
   yield* deciding.withPermits(1)(
     Effect.gen(function* () {
       const read = yield* store.read;
       if (!read.ok) return;
       for (const request of read.requests) {
-        if (yield* requestDone(store, request, now, overrides)) {
+        const why = unwanted.get(request.id);
+        if (yield* requestDone(store, request, now, why !== undefined, overrides)) {
           yield* store.removeRequest(request.id);
+          if (why !== undefined)
+            yield* Effect.logInfo("guard approval card cleared: nobody waits for it", {
+              id: request.id,
+              threadId: request.threadId,
+              why,
+            });
         }
       }
+    }),
+  );
+});
+
+/**
+ * Takes an undecided request back for an agent (issue 3364), under the lock a tap takes: whichever
+ * comes first is the one result. It only removes the request's file, so it can allow nothing.
+ * `mayTake` sees the thread the file names now.
+ */
+export const withdrawGuardRequest = Effect.fn("fork.guardApprovals.withdraw")(function* (
+  store: Pick<GuardApprovalsStore, "ledger" | "decision" | "request" | "removeRequest">,
+  id: string,
+  mayTake: (threadId: string | null) => Effect.Effect<boolean>,
+  now: number,
+) {
+  if (!isGuardApprovalId(id)) return "unknown" as const;
+  return yield* deciding.withPermits(1)(
+    Effect.gen(function* () {
+      const recorded = yield* store.ledger(id);
+      if (recorded.type === "read") {
+        return (yield* mayTake(recorded.entry.threadId)) ? recorded.entry.decision : "unknown";
+      }
+      const read = yield* store.request(id);
+      if (read.type !== "read" || !inLife(read.request, now)) return "unknown" as const;
+      if (!(yield* mayTake(read.request.threadId))) return "unknown" as const;
+      if (recorded.type === "unreadable" || (yield* store.decision(id)).type !== "none")
+        return "unreadable" as const;
+      yield* store.removeRequest(id);
+      return (yield* store.request(id)).type === "none"
+        ? ("withdrawn" as const)
+        : ("unreadable" as const);
     }),
   );
 });

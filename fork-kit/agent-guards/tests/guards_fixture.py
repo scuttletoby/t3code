@@ -147,13 +147,16 @@ def bytes_read(mod):
 
 def run_hook(name, event, machine=NO_MACHINE, env=None, cwd=None, timeout=60, args=(), hook=None, parent='claude'):
     """Run bin/<name> (or the file `hook`) in a new process with `event` (a dict, or text) on stdin. Its parent is a
-    stand-in Claude Code with nothing else under it (parent='claude'), or it has no `claude` above it (parent=None).
+    stand-in Claude Code with nothing else under it (parent='claude'), this test process (parent='test'), or it has
+    no `claude` above it (parent=None).
     The whole process group is killed afterwards; past `timeout` that raises subprocess.TimeoutExpired."""
     text = event if isinstance(event, str) else json.dumps(event)
     argv = [sys.executable, '-I', '-B', '-c', FAST_RUNNER if VIA == 'fast' else RUNNER, LIB, machine,
             str(os.geteuid()), hook or os.path.join(BIN, name), *args]
     if parent == 'claude':
         argv, exe = ['claude', '-c', STAND_IN, 'claude', *argv], '/bin/sh'
+    elif parent == 'test':    # one parent that stays alive across several hook calls
+        exe = None
     elif parent is None:
         argv, exe = [sys.executable, '-I', '-B', '-c', ORPHAN, *argv], None
     else:

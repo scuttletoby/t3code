@@ -9,7 +9,7 @@ const workflow = ` ${AGENT_WORKFLOW_INSTRUCTIONS}`;
  * there and not here stops matching, and upstream's budget test fails until this list follows.
  */
 const forkInstructionLines = [
-  "- As a subagent or child, never ask the person directly: a step only they can take goes to `needs_you_step`, a secret to `request_secret`, anything else to your parent as `NEED: ...` in your result.\n",
+  "- As a subagent or child, never ask the person directly or set `needsUserAction`. Send a step only they can take to `needs_you_step`, a secret to `request_secret`, and anything else to your parent as `NEED: ...` in your result.\n",
 ];
 
 export const bytesInRuntime = (text: string): number =>

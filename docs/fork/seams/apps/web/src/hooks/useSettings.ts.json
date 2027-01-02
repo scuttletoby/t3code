@@ -1,8 +1,10 @@
 {
-  "why": "Typed messages steer (#3062): an old saved Queue default is switched to Steer once (fork/typedSteer/followUpDefaultReset.ts); a later pick is noted first.",
+  "why": "Typed messages steer (#3062): an old saved Queue default is switched to Steer once (fork/typedSteer/followUpDefaultReset.ts); a later pick is noted first. #3239: Keep the reset confirmation and save device-only, label changed settings and make failed changes recoverable.",
   "added": [
+    "import { deviceSaveFailed } from \"../components/settings/fork/scopedSaveFailure\";",
     "import * as FollowUpReset from \"~/components/fork/typedSteer/followUpDefaultReset\"; // Fork",
     "void FollowUpReset.resetOldDefault(persistedSettings, persistClientSettingsPatch); // Fork",
-    "FollowUpReset.noteFollowUpPick(patch); // Fork (typed steer)"
+    "FollowUpReset.noteFollowUpPick(patch); // Fork (typed steer)",
+    "void deviceSaveFailed(() => void persistClientSettingsPatch({}));"
   ]
 }

@@ -1,0 +1,5 @@
+- Change: After each release, the published Windows installer is installed, started, updated, killed half-way, run over stock T3 Code and uninstalled on a clean hosted Windows machine (`.github/workflows/fork-windows-install.yml`). It reports a failure as a red run and one issue and never holds a release back.
+- Why: The build checks start the unpacked app; nothing ran the installer the way a new user does.
+- Setting: none
+- Default: after every release, and by hand for any tag
+- PR: [#3227](https://github.com/scuttletoby/t3code/issues/3227)

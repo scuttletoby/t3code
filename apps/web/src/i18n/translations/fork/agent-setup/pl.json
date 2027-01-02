@@ -1,0 +1,20 @@
+{
+  "00076a37ff0bd84b": "Użyj subskrypcji Claude lub konta Anthropic Console.",
+  "0af7f2aa07a7e954": "Skonfiguruj agenta, aby wysłać wiadomość",
+  "1260ea865206c8d2": "Użyj danych logowania do Muse lub klucza API Meta.",
+  "3cd0100b64ca899b": "Działa na tym komputerze bez konta.",
+  "4f86b22d88ffc4fa": "Użyj danych logowania do ChatGPT lub klucza API OpenAI.",
+  "604e61386d0e6b9b": "Po skonfigurowaniu agenta zobaczysz tutaj dane o użyciu.",
+  "64e3f6958eb0cef8": "Zaloguj się do fx za pomocą konta dostawcy modelu.",
+  "6e3bf40d2282b365": "Na tym urządzeniu pokazuj najpierw główny wątek każdego projektu, a pozostałe grupuj w sekcji Inne wątki.",
+  "7bd5da90d2e2729d": "Użyj konta Google lub klucza API Gemini.",
+  "8647f687030ac54f": "Użyj konta Kiro.",
+  "887251e3e92b9c57": "Wymaga płatnego planu Grok Build.",
+  "94e44b4d8e600fd7": "Skonfiguruj model lokalny",
+  "aa78a8ca0a26b798": "Instalacja",
+  "c0d61b5c2d3c9d8f": "Asystent może czytać wątki z różnych projektów, wysyłać wiadomości i rozpoczynać zadania. Nowy asystent używa domyślnego trybu uprawnień. Możesz go zmienić w wątku. Do odpowiedzi służy Twoje konto Claude lub Codex. Twoje własne serwery MCP są w tym wątku wyłączone. Wyłącz tę opcję, aby ukryć skrót i móc zmienić nazwę wątku, zarchiwizować go lub usunąć.",
+  "d0830e72c983ddbe": "Jeszcze nie zainstalowano",
+  "d2d38ff226712364": "Otwórz zgłoszenia na tym urządzeniu, aby zobaczyć pytania, logowania i inne czynności wymagające Twojej uwagi. Wyłącz tę opcję, aby otwierać pełną listę zgłoszeń.",
+  "dffe3a6195e26938": "Wymagania dotyczące konta zależą od agenta.",
+  "e3655766e6657b7d": "Wymagania dotyczące konta zależą od wybranego modelu."
+}

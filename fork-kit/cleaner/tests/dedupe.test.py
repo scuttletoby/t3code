@@ -1467,7 +1467,7 @@ MUTATIONS = {
                            Gaps, 'test_folder_inside_a_git_work_tree'),
     'a .git that cannot be read': ('guard', "if at('.git') is not None:",
                                    "if os.path.lexists(os.path.join(here, '.git')):", Gaps, 'test_a_marker_above_that_cannot_be_read_keeps_it'),
-    'the folders above on its own filesystem': ('guard', 'stack.extend((place, True) for place in reversed(places))', 'pass',
+    'the folders above on its own filesystem': ('guard', 'stack.extend((place, True, optional_top) for place in reversed(places))', 'pass',
                                                 Gaps, 'test_a_git_folder_above_a_bind_mount_on_its_own_filesystem'),
     'the folders above, with the mount list': ('dedupe', 'refusal = guard.above_refusal(path, mounts, folder.layered)',
                                                "refusal = guard.above_refusal(path, type(mounts)(lines=[('/', '0:0', '/')]), folder.layered)",

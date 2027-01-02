@@ -11,6 +11,7 @@ import {
   type EnvironmentId,
   type ModelSelection,
   ProviderInstanceId,
+  LOCAL_MODEL_INSTANCE,
   type ServerProvider,
   type ThreadId,
   RuntimeMode,
@@ -244,6 +245,8 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       if (options?.focusComposer !== false) scheduleComposerFocus();
       return;
     }
+    if (instanceId === LOCAL_MODEL_INSTANCE && shownInstanceId !== instanceId)
+      handleRuntimeModeChange("approval-required");
     setComposerDraftModelSelection(composerDraftTarget, nextModelSelection, {
       explicit: true,
       replaceOptions: true,

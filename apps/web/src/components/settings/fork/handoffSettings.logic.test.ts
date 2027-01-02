@@ -122,7 +122,7 @@ describe("the role threads' mode (HO6)", () => {
 
   it("labels the choice, including Same as above", () => {
     expect(handoffRolesLabel("inherit")).toBe("Same as above");
-    expect(handoffRolesLabel("off")).toBe("Off");
+    expect(handoffRolesLabel("off")).toBe("When full");
     expect(handoffRolesLabel("handoff")).toBe("Handoff");
   });
 });

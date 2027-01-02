@@ -272,6 +272,9 @@ describe("GitHubIssueTracker", () => {
         stateReason: null,
       };
       const http = HttpClient.make((request) => {
+        const renamed = Response.json({ full_name: "acme/web" });
+        if (request.method === "GET" && request.url === "https://api.github.com/repos/acme/old")
+          return Effect.succeed(HttpClientResponse.fromWeb(request, renamed));
         if (request.body._tag !== "Uint8Array") return Effect.die("Expected a JSON request.");
         const text = new TextDecoder().decode(request.body.body);
         let response: unknown = {};
@@ -348,6 +351,7 @@ describe("GitHubIssueTracker", () => {
         );
       });
       const api = yield* GitHubIssueTracker.make.pipe(Effect.provide(transport(http)));
+      expect(yield* api.repositoryName("acme/old")).toBe("acme/web");
       const target = { cwd: "/w", host: "github.com", scope: "acme/web", key: "42" };
       expect(
         yield* api.create({

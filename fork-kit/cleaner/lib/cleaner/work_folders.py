@@ -148,7 +148,7 @@ def decide(cfg, facts, root, row):
     if rules._hidden_unread(processes):
         processes.look_again()
     if rules._hidden_unread(processes):
-        return Refusal('could not read', 'a running process hides its open files')
+        return Refusal(rules.HIDDEN, 'a running process hides its open files')
     look = guard.examine(cfg, facts, path, 'clone' if row.kind == 'clone' else 'path', folders=True)
     if look.refusal:
         return look.refusal
@@ -229,7 +229,7 @@ def listing(cfg, facts, root, say):
         row = inspect(view, facts, root, path, path in interrupted)
         if row is not None:
             say(row.line())
-            failed |= row.reason.code == 'could not read'
+            failed |= row.reason.code in ('could not read', rules.HIDDEN)
     return int(failed)
 
 

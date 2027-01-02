@@ -12,6 +12,7 @@ fork build), with a cold copy of the data first and a way back. It is built in s
 | `check`, `settle` | `lib/golive/check.py`       | read only: may this home move to the target build now?       |
 | OS adapter        | `lib/golive/osadapter.py`   | systemd user units only; other systems refuse until written  |
 | `copy`, restore   | `lib/golive/coldcopy.py`    | the practice stop: a cold copy; the restore primitive        |
+| `copy-database`   | `lib/golive/dbcopy.py`      | the live database copied to look at, while T3 runs           |
 | `rehearse`        | `lib/golive/rehearse.py`    | the target build tried on a clone of a copy (R0-R5)          |
 | `stage`           | `lib/golive/stage.py`       | download, verify and extract a release into `stageDir`       |
 | `back`, `status`  | `lib/golive/back.py`        | the way back (W1-W3); read only: is T3 up and right?         |
@@ -190,10 +191,15 @@ terminal included; `--here` runs it in the calling process and is refused inside
    state's `activeVersion` or a pending update changed during the wait (the auto-updater keeps the same quiet
    contract and may have moved T3 to a newer build), it refuses. Then the **pre-copy** (step `pre-copy`, while T3
    still runs): everything step 6 takes, into the new copy folder, with no fsync per file but one `syncfs` of the
-   backup disk at the end, then every copied file read back from disk. What T3 removes or replaces by another kind
-   while it is walked is left out (only "no such file", "not a folder" and "not a link" are forgiven while T3 runs;
-   any other error still refuses; each folder is listed through a handle checked to be the folder it was, so one
-   T3 swaps for a link is never walked through), and T3's own temp folders (`t3-write-XXXXXX`, upstream's atomic writes) are
+   backup disk at the end, then every copied file read back from disk. On Linux each file is cloned 1 MiB at a time
+   (`CLONE_RANGE`), never in one call: btrfs before Linux 6.10 locks the file for the whole of a clone call, and for a
+   database in millions of pieces T3 waited minutes for it (#3459). What T3 writes between two calls may be in the
+   pre-copy or not, as in a plain copy; step 6 writes the changed parts. The journal's `pre-copy` line says per file how
+   it was copied, in how many seconds, and the longest single clone call (`copied`). What T3 removes or replaces by
+   another kind while it is walked is left out (only "no such file", "not a folder" and "not a link" are forgiven
+   while T3 runs; any other error still refuses; each folder is listed through a handle checked to be the folder it
+   was, so one T3 swaps for a link is never walked through), and T3's own temp folders (`t3-write-XXXXXX`, upstream's
+   atomic writes) are
    never taken, live or stopped. A refusal or error that ends the run before step 6 began removes this run's own
    pre-copy (step `drop-pre-copy`), after a stop only once T3 runs again, verified (no home-sized delete ever runs
    while T3 may be down); from step 6 on the folder is kept as before. A kill, or a removal that failed or was
@@ -372,6 +378,20 @@ a T3 ran on it after the stop, run the restore again instead (it keeps what that
 removes kept files; `kept_files` lists them, and a restore's refusal for free disk names them, with the ones the
 record of a restore stopped half-way names listed apart as files that must stay.
 
+## `t3-golive copy-database <new file>`: a copy to look at, while T3 runs
+
+For a person or an agent that wants to read the live database. Never copy it with `cp`, `rsync` or `dd`: `cp` may clone
+the file in one call, which on btrfs before Linux 6.10 keeps every read and write of T3 waiting for minutes (#3459), and
+a database copied while it is written is torn. agent-guards refuses such a copy (`ruleGuard.liveDatabases`).
+
+The copy is one moment of the database in one file (no `-wal`), readable by any SQLite program. It is made inside a
+read transaction on the live database, the file cloned 1 MiB at a time and its WAL after it, so it takes little disk
+where the disk clones; elsewhere it is a full copy, and it needs the room for that. T3 keeps reading and writing; only
+its WAL grows until the copy is done. It refuses, and leaves nothing, when the disk would go below the kit's floor, the
+file (or its `-wal`) exists, its folder is in the T3 home, or the database is not in WAL mode. It is made in
+`<new file>.partial/` and gets its name last; a killed run leaves that folder, and the next run to the same name
+removes it. Delete the copy when you are done: it holds what the live one holds.
+
 ## `t3-golive switch [--owner-says-go]`: the move
 
 Runs detached (a transient unit `t3-golive-switch-<time>`) unless `--here`. `--here` is what that unit runs: it is
@@ -512,8 +532,10 @@ it with no arguments and `T3CODE_UPDATE_TARGET_VERSION` (the build asked for), `
 - **Following newer releases (`golive.releaseBaseUrl` set):** any newer exact version T3 asks for is accepted
   (not only the pin in `golive.targetVersion`). If that version is already staged and freshly rehearsed from the
   live build, `update-request` starts `t3-golive switch` detached (both: once every run is paused at the
-  update barrier; manual: SSH clients included, as `--ssh-clients-ok`. A live build without the barrier: manual goes
-  now, as `--owner-says-go`; automatic waits for the quiet point, which needs `quietCommand`). An automatic one runs
+  update barrier, with SSH clients accepted for manual requests). Each copy and switch checks the running build
+  under its lock. When an upstream or older fork release has no barrier, a manual update skips the quiet wait and
+  an automatic update needs `quietCommand`. Only an explicit `--owner-says-go` can override a busy or unreadable
+  barrier. An automatic update runs
   with `--automatic`: when runs are still busy after `pauseWaitSeconds`, it lifts the barrier, waits until the calls it
   named end (T3 says so from its own events, `POST /api/fork/update-barrier/ended`; no timer, and nobody is paused
   meanwhile) and starts the switch again. A live build without that question: it refuses, naming them. Otherwise, once
@@ -1326,8 +1348,12 @@ The state question. _Paused twice:_ the hooks run again (each must be safe to ru
 the same owner's newer run and time replace the older. _Killed half-way:_ the watch starts under the lock before the
 marker is written and looks only after it, so no owned marker is ever without a watch; killed between the post hooks
 and the marker's end, it runs the hooks again. _A run killed inside a held pause:_ its guard keeps the pause, and
-`resume` works once the guard is done, also before `settle`. _A marker a killed run left:_ the next run takes it over
-and its post hooks end it. _An empty or damaged marker:_ it counts as held, so no run ends it; `resume` does. _A
+`resume` works once the guard is done, also before `settle`. _A marker a killed run left:_ once a copy or switch
+attempts to stop T3, its normal post hooks can take over and end an earlier run's pause. Before that point, a
+refusal or error leaves earlier and manual pauses alone. The worker and its guard check the marker's command and
+run ID under the hooks lock. If the run only wrote its marker and never entered its first pre hook, cleanup
+removes just that marker. Older journals without this distinction keep their original recovery rules.
+_An empty or damaged marker:_ it counts as held, so no run ends it; `resume` does. _A
 reboot:_ the marker stays, but systemd starts the paused units that are enabled again, so the jobs run although the
 marker says paused. An owned pause is then ended by its watch, which starts at boot (its owner's run is gone). One
 without an owner stays as it is: run `pause` again to stop the jobs again, or `resume`. _The pause ends while nobody

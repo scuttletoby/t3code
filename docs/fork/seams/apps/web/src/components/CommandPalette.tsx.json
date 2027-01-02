@@ -1,0 +1,4 @@
+{
+  "added": ["...addProjectEntryGroups(), // Fork: choose a source or an existing project."],
+  "why": "Global New thread opens Sources and existing projects, even with zero or one project. Explicit project actions still create directly."
+}

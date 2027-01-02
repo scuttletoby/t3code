@@ -38,7 +38,7 @@ describe("Fork settings help: the default it names", () => {
       NodeFS.readFileSync(file, "utf8")
         .split("\n")
         .flatMap((line, index) =>
-          /Default: (?!\$\{)/.test(line)
+          /\bDefault: (?!\$\{)/.test(line)
             ? [`${NodePath.relative(settingsDir, file)}:${index + 1}`]
             : [],
         ),
@@ -55,6 +55,7 @@ describe("Fork settings help: the default it names", () => {
       );
     }
     expect(FORK_DEFAULT_TEXT.automaticUpdates).toBe(pinned("automaticUpdates") ? "on" : "off");
+    expect(FORK_DEFAULT_TEXT.accountFailover).toBe(pinned("accountFailover") ? "on" : "off");
   });
 
   it("names the dropdowns' default option by its label", () => {
@@ -67,6 +68,6 @@ describe("Fork settings help: the default it names", () => {
     expect(FORK_DEFAULT_TEXT.reviewRules).toBe(pinned("reviewRules").preset);
     expect(FORK_DEFAULT_TEXT.mcpProfile).toBe(DEFAULT_SERVER_SETTINGS.mcpProfile);
     expect(FORK_DEFAULT_TEXT.mcpSubagentProfile).toBe(DEFAULT_SERVER_SETTINGS.mcpSubagentProfile);
-    expect(defaultIs("handoff")).toBe("Default: Off.");
+    expect(defaultIs("handoff")).toBe("Default: Handoff.");
   });
 });

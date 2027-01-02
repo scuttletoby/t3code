@@ -25,7 +25,7 @@ import { isNativeMaintenanceCommand } from "../orchestration-v2/CommandPolicy.ts
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../serverActivation.ts";
-import { isHandoffSend } from "./handoff/handoffFacts.ts";
+import { carriesMovedTurn, isHandoffSend } from "./handoff/handoffFacts.ts";
 import { refuseOverseerWait } from "./overseerProviders.ts";
 
 /**
@@ -120,6 +120,10 @@ type MessageFields = Pick<
   | "delegatedCompletion"
 >;
 
+/** No message joins a handoff's turns, but for a moved turn's own run: it is ordinary work. */
+const waitsBehindHandoff = (...[threadId, target, runs]: Parameters<typeof isHandoffSend>) =>
+  isHandoffSend(threadId, target, runs) && !carriesMovedTurn(threadId, target);
+
 /**
  * The person steers parked for an earlier run that join `target`'s turn, in queue order.
  * Upstream delivers the ones parked for `target` itself.
@@ -138,7 +142,7 @@ function steersToPromote(input: {
   }
   // Never promote parked steers into a handoff write turn (or its restart continuation) or a
   // handoff run: they wait cleanly behind the fresh-context handoff turn.
-  if (isHandoffSend(input.threadId, input.target, input.allRuns)) return [];
+  if (waitsBehindHandoff(input.threadId, input.target, input.allRuns)) return [];
   const messageOf = (id: OrchestrationV2Run["userMessageId"]) =>
     input.messages.find((message) => message.id === id);
   // A compaction or sign-out takes no steer: promoting into it would skip the compaction.
@@ -396,7 +400,7 @@ export const make = Effect.fn("SteerIn.make")(function* () {
       target.restartContinuationOfRunId === undefined
         ? runs
         : (yield* threads.getThreadRecords(threadId, ["runs"])).runs;
-    if (isHandoffSend(threadId, target, allRuns)) return undefined;
+    if (waitsBehindHandoff(threadId, target, allRuns)) return undefined;
     const active = new Set(runs.filter((run) => run.status !== "queued").map((run) => run.id));
     const parked = runs.filter(
       (run) =>

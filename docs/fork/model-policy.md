@@ -126,7 +126,8 @@ The hook leaves `delegate_task` and `create_threads` to T3 only while all of the
 
 - the file is root-owned, not writable by group or others, and not a link;
 - it locks `modelPolicy` at the hook's mode or a stricter one, with no row or effort the hook's own
-  rows do not cover (a locked row without `efforts` is covered only by a hook row without them);
+  rows do not cover (a locked row without `efforts` is covered only by a hook row without them, and
+  a hook row with `roles` covers none: T3 would allow that model for any job);
 - T3 reads the locked value as written: only `mode` and `allow`, both given, and rows with only
   T3's keys (`driver`, `model`, `efforts`, `defaultEffort`, `useFor`; not the hook's `aliases` or
   option ids), at least one effort in a row's `efforts`, a `defaultEffort` among them, and no
@@ -171,28 +172,28 @@ umask 022 && mkdir -p /etc/t3code
             "model": "claude-opus-5-5",
             "efforts": ["high", "xhigh"],
             "defaultEffort": "high",
-            "useFor": "most work: building, routine work, review lenses"
+            "useFor": "most work, including planning and code reviews"
           },
           {
             "driver": "claudeAgent",
             "model": "claude-opus-5-6",
             "efforts": ["high", "xhigh"],
             "defaultEffort": "high",
-            "useFor": "most work: building, routine work, review lenses"
+            "useFor": "general coding, planning, and reviews"
           },
           {
             "driver": "claudeAgent",
             "model": "claude-fable-5-2",
             "efforts": ["high", "xhigh"],
             "defaultEffort": "high",
-            "useFor": "creative solutions and direction checks: design options, stuck audits, root causes others missed; it costs more, so not routine work"
+            "useFor": "creative solutions and difficult investigations where the extra cost is justified"
           },
           {
             "driver": "antigravity",
             "model": "gemini-4-neon",
             "efforts": ["high"],
             "defaultEffort": "high",
-            "useFor": "second reviewer from another model family; sole reviewer of normal code; new ideas next to Fable; work Claude refuses; writers and other work whenever it fits, to offset Claude usage (owner 12-13); small usage share, flaky login, never wait when out"
+            "useFor": "general coding, second opinions, and creative alternatives"
           }
         ]
       }

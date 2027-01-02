@@ -19,6 +19,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as ForkPeerAnswer from "../fork/peerAnswer.ts";
 import * as ForkLinkRevoke from "../fork/peerLinkRevoke.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -372,8 +373,11 @@ const make = Effect.gen(function* () {
               }),
         );
       }
+      input = { ...input, success: ForkPeerAnswer.asSent(input.success) }; // Fork: the peer's own codec
+      const versions = { here: yield* environment.getDescriptor, there: resolved }; // Fork: for a refusal
       const success = Schema.fromJsonString(input.success);
       return yield* Schema.decodeEffect(success)(text).pipe(
+        Effect.tapError(ForkPeerAnswer.logUnreadable(input, versions)), // Fork: where it failed
         Effect.map(Result.succeed),
         Effect.mapError(
           () =>
@@ -384,6 +388,7 @@ const make = Effect.gen(function* () {
                 "The linked environment's answer did not match this version. Update both environments.",
             }),
         ),
+        Effect.mapError(ForkPeerAnswer.unreadable(versions)), // Fork: no update when both are the same
       );
     },
     (effect, input) =>

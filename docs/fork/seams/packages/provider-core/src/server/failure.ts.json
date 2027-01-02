@@ -1,4 +1,4 @@
 {
-  "why": "MCP profiles part 2: the refusal of a Claude turn by its MCP profile says why and how to fix it, so its message is shown.",
-  "added": ["case \"ClaudeMcpProfileError\":"]
+  "why": "MCP profiles part 2: the refusal of a Claude turn by its MCP profile says why and how to fix it, so its message is shown. `ProtectedAccountError` joins the errors whose message a person sees as it is, so a refused session of a protected project says why.",
+  "added": ["case \"ClaudeMcpProfileError\":", "case \"ProtectedAccountError\":"]
 }

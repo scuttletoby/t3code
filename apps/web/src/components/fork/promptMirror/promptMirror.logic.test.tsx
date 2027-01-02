@@ -12,7 +12,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 const env = vi.hoisted(() => ({ primary: "env-a" as string | null }));
-const rpc = vi.hoisted(() => ({ readOwnerView: vi.fn(), actOwnerView: vi.fn() }));
+const rpc = vi.hoisted(() => ({
+  readOwnerView: vi.fn(),
+  actOwnerView: vi.fn(),
+  watchOwnerMachines: vi.fn(),
+}));
 
 vi.mock("../../../state/environments", () => ({
   readPrimaryEnvironmentId: () => env.primary,
@@ -20,8 +24,9 @@ vi.mock("../../../state/environments", () => ({
 vi.mock("../ownerViews/ownerViewsApi", () => rpc);
 
 const { readPromptMirror } = await import("./promptMirrorApi");
-const { PROMPT_MIRROR_CARDS_SHOWN, entriesNotShownHere, promptIndexShownWhere, promptMirrorItems } =
+const { PROMPT_MIRROR_CARDS_SHOWN, entriesNotShownHere, promptMirrorItems } =
   await import("./promptMirrorItems");
+const { accountWaitItem } = await import("./accountWaitItem");
 const { PromptMirrorAnswer, PromptMirrorMachineName } = await import("./PromptMirrorAnswer");
 const {
   nextPromptMirrorRead,
@@ -129,29 +134,9 @@ describe("prompt mirror cards", () => {
     expect(text(launched!.description)).toBe(
       "Answer it here or in its own thread. It goes from this app straight to Studio; no agent is woken for it.",
     );
-    expect(offline).toMatchObject({
-      title: "Thread “box work” on Build box waits on a secret: Box key",
-      description:
-        "Machine offline, cannot be answered now. This was open when it last answered; the card goes or updates once it is back.",
-    });
-    expect(offline!.children).toBeUndefined();
+    expect(offline).toBeUndefined();
     // The offline card was never offered an answer.
     expect(offered.map((value) => value.status)).toEqual(["open"]);
-  });
-
-  it("a Waiting on you row says which thread shows it, or that none does", () => {
-    const launched = entry({ taskId: null, task: "nightly build" });
-    const reading = { environmentId: "env-a", threadId: "thread-orchestrator", title: "Fleet" };
-    expect(promptIndexShownWhere({ entry: launched, reading } as never)).toBe("Shown in “Fleet”.");
-    expect(promptIndexShownWhere({ entry: launched, reading: null })).toMatch(
-      /^No thread shows it/,
-    );
-    expect(
-      promptIndexShownWhere({
-        entry: entry({ taskId: null, status: "offline" }),
-        reading,
-      } as never),
-    ).toMatch(/^Machine offline, cannot be answered now/);
   });
 
   it("a secret or pairing card says only the owner answers it, and never asks for its value", () => {
@@ -200,8 +185,7 @@ describe("prompt mirror cards", () => {
     ]);
     expect(items[0]!.children).toEqual(<span>card</span>);
     expect(items[2]!.children).toBeUndefined();
-    // A question or approval is answered on upstream's own cards; the answer card is not asked.
-    expect(asked.map((value) => value.kind)).toEqual(["secret", "pairing"]);
+    expect(asked.map((value) => value.kind)).toEqual(["secret", "pairing", "question"]);
   });
 
   it("a secret card answered there keeps its text and holds no card", () => {
@@ -236,10 +220,10 @@ describe("prompt mirror cards", () => {
       },
     });
     expect(promptMirrorAnswerCard(REF, ["env-a"] as never)(linked)).toBeNull();
-    expect(promptMirrorAnswerCard(REF, connected)(entry())).toBeNull();
+    expect(promptMirrorAnswerCard(REF, connected)(entry())).not.toBeNull();
   });
 
-  it("needs-you steps share one block, each whole with its reason, and never count as prompts", () => {
+  it("steps start collapsed and do not count as prompts", () => {
     const step = (machine: unknown, patch: Partial<Record<keyof MirrorEntry, unknown>> = {}) =>
       entry({
         taskId: null,
@@ -259,24 +243,9 @@ describe("prompt mirror cards", () => {
       entry({ promptId: `req-${index}` }),
     );
     const items = cards([...prompts, linked, step(null, { promptId: "step-2", label: long })]);
-    expect(items.map((item) => item.id).slice(-2)).toEqual([
-      "fork-prompt-mirror:more",
-      "fork-prompt-mirror:steps",
-    ]);
-    expect(items.at(-2)!.title).toBe("1 more prompt waits in delegated tasks");
-    const block = items.at(-1)!;
-    expect(block.title).toBe("2 steps only you can take");
-    // No line that cuts the step off, so no hover to read it.
-    expect(block.description).toBeUndefined();
-    const shown = text(block.children);
-    for (const part of [
-      "Allow the disk access prompt",
-      "the backup reads the photos folder",
-      long,
-      "Recorded by “back up photos” on Build box. Only a person there can do it; mark it done on that machine's Waiting on you page.",
-    ]) {
-      expect(shown).toContain(part);
-    }
+    expect(items.at(-3)!.title).toBe("1 more prompt waits in delegated tasks");
+    expect(items.at(-1)!.children).toBeNull();
+    expect(text(items.at(-1)!.title)).toContain(long);
     // This machine's step: its Done goes to this app's own server, and it opens the thread that
     // recorded it, unless that is the thread shown.
     const props = (parent: ScopedThreadRef) =>
@@ -299,23 +268,18 @@ describe("prompt mirror cards", () => {
     );
   });
 
-  it("a task whose prompts are not known shows a card with the reason, never nothing", () => {
-    const [unknown] = cards([
-      entry({
-        status: "unknown",
-        kind: null,
-        label: null,
-        promptId: null,
-        reason: "unreachable",
-        machine: { environmentId: "env-b", label: "Build box" },
-      }),
-    ]);
-    expect(unknown).toMatchObject({
-      variant: "warning",
-      title: "Task “fix the login test” on Build box: what it waits on is not known",
-      description:
-        "Not known because its machine cannot be reached now. It may be waiting on you; look in its thread.",
-    });
+  it("older servers' unreadable task entries never become cards", () => {
+    expect(
+      cards([
+        entry({
+          status: "unknown",
+          kind: null,
+          label: null,
+          promptId: null,
+          reason: "unreachable",
+        }),
+      ]),
+    ).toEqual([]);
   });
 
   it("shows the first cards one by one and counts the rest in one card", () => {
@@ -333,30 +297,6 @@ describe("prompt mirror cards", () => {
       title: "1 more prompt waits in delegated tasks",
     });
     expect(cards([])).toEqual([]);
-  });
-
-  it("the count card counts tasks whose prompts are not known apart from waiting prompts", () => {
-    const notKnown = (taskId: string) =>
-      entry({
-        taskId,
-        status: "unknown",
-        kind: null,
-        label: null,
-        promptId: null,
-        reason: "older",
-      });
-    const shown = Array.from({ length: PROMPT_MIRROR_CARDS_SHOWN }, (_, index) =>
-      entry({ promptId: `req-${index}` }),
-    );
-    // On main: "3 more prompts wait" and "1 more prompt waits", the not-known tasks counted as prompts.
-    expect(
-      cards([...shown, entry({ promptId: "req-x" }), notKnown("t-a"), notKnown("t-b")]).at(-1),
-    ).toMatchObject({
-      title: "1 more prompt waits in delegated tasks, and 2 more tasks may be waiting (not known)",
-    });
-    expect(cards([...shown, notKnown("t-a")]).at(-1)).toMatchObject({
-      title: "1 more delegated task may be waiting (not known)",
-    });
   });
 
   it("a linked machine this app is not connected to: the card says the prompt is answered there", () => {
@@ -482,6 +422,18 @@ describe("cards upstream already shows in the parent", () => {
     );
     expect(entriesNotShownHere([], PARENT_ENV, upstream([child("env-a", "thread-child")]))).toEqual(
       [],
+    );
+  });
+});
+
+describe("automatic messages that wait for the thread's account", () => {
+  it("names the account and when it opens, or that other threads go first", () => {
+    const at = (resetsAt: string) => `<${resetsAt}>`;
+    const spent = accountWaitItem({ name: "Codex 2", resetsAt: "T" }, at);
+    expect(spent.title).toBe("Automatic messages wait for Codex 2");
+    expect(spent.description).toBe("It is out of usage until <T>. Your own message goes at once.");
+    expect(accountWaitItem({ name: "Codex 2", resetsAt: null }, at).description).toBe(
+      "Its usage is back; waiting threads go a few at a time. Your own message goes at once.",
     );
   });
 });

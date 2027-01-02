@@ -275,6 +275,32 @@ elif [[ -n "$issue" ]]; then
     && note="Closed issue #$issue." || { note="Could not close issue #$issue."; failed=true; }
 fi
 
+# Only after an upstream update has landed. A missing place or a failed
+# advisory check must never block the release or change its result.
+report_settings_places() {
+  local file path files missing existing subject="Give new settings a subject"
+  path="repos/$REPOSITORY/contents/apps/web/src/components/settings"
+  files="$(
+    for file in settingsSearch.ts fork/subjects/rows.json; do
+      gh api "$path/$file?ref=$CANDIDATE" || exit 1
+    done | jq -s .
+  )" || return 1
+  missing="$(node "$(dirname "${BASH_SOURCE[0]}")/fork-settings-places.cjs" <<< "$files")" || return 1
+  [[ -n "$missing" ]] || return 0
+  printf '\n%s\n' "$missing" >> "$SUMMARY"
+  existing="$(gh issue list --repo "$REPOSITORY" --state open --search "\"$subject\" in:title" \
+    --json number,title --jq "map(select(.title == \"$subject\"))[0].number // empty")" || return 1
+  if [[ -n "$existing" ]]; then
+    gh issue edit "$existing" --repo "$REPOSITORY" --body "$missing"
+  else
+    gh issue create --repo "$REPOSITORY" --title "$subject" --body "$missing"
+  fi
+}
+if [[ "${has_issues:-}" == true && "${ADVANCE_RESULT:-}" == success &&
+      -n "${CANDIDATE:-}" && "${series_now:-}" == "$CANDIDATE" ]]; then
+  report_settings_places || echo "::warning::Could not check new settings or update their issue."
+fi
+
 {
   cat "$body"
   [[ -z "$note" ]] || printf '\n%s\n' "$note"

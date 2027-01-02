@@ -43,6 +43,7 @@ import {
   revealSettingsSearchTarget,
   useSearchableSetting,
 } from "./settingsSearch";
+import { useForkTypographyReveal } from "./fork/useForkTypographyReveal"; // Fork
 
 let fontDefaultFamilies: { readonly sans: string | null; readonly code: string | null } | undefined;
 
@@ -368,6 +369,16 @@ export function TypographySection() {
   useEffect(() => {
     if (searchTargetId !== null) revealSettingsSearchTarget(searchTargetId);
   }, [searchTargetId]);
+  const forkReveal = useForkTypographyReveal(advanced, setAdvanced, searchTargetId); // Fork
+  if (forkReveal.active)
+    return forkReveal.render(
+      gt`Typography`,
+      <FontSettingsGroup />,
+      <WordWrapRow />,
+      <SeparateFontsRow checked={advanced} onCheckedChange={forkReveal.onSeparateFontsChange} />,
+      <FontSmoothingRow />,
+      [searchableSetting("separate-fonts").id, searchableSetting("font-smoothing").id],
+    ); // Fork
   const showAdvanced =
     advanced || (searchTargetId !== null && isAdvancedTypographyTarget(searchTargetId));
   return (

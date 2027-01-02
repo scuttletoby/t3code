@@ -1,0 +1,5 @@
+- Change: T3's local pipes and sockets prove a key before T3 sends anything there. `t3 app` sends the project's path, and the managed ChatGPT token helper its request, only after the other end answered a random question with T3's own key; a listener that cannot is refused. The desktop app makes its key once in its state folder, the server makes a new one at each start.
+- Why: On Windows another account on the computer can take a pipe's name while T3 is not running and read what T3 sends first.
+- Setting: none
+- Default: always; an app that has not made a key yet (an older one) is reached as before
+- PR: [#3229](https://github.com/scuttletoby/t3code/issues/3229)

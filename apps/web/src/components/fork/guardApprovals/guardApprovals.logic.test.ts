@@ -1,5 +1,6 @@
 // The top orchestrator thread's banner shows the commands its sub-agents' guards refused.
 import type { GuardApproval } from "@t3tools/contracts";
+import { mSource } from "gt-react";
 import { describe, expect, it } from "vite-plus/test";
 
 import { approvalsForThread, commandSize, shownParts } from "./guardApprovals.logic";
@@ -20,13 +21,11 @@ const approval = (id: string, threadId: string, topThreadId: string): GuardAppro
 });
 
 describe("approvalsForThread", () => {
-  it("shows a grandchild's request in the root thread, not in the child or the grandchild", () => {
-    const approvals = [approval("aaaaaaaaaaaaaaaa", "grandchild", "root")];
-    expect(approvalsForThread(approvals, "root").map((each) => each.id)).toEqual([
-      "aaaaaaaaaaaaaaaa",
-    ]);
-    expect(approvalsForThread(approvals, "child")).toEqual([]);
-    expect(approvalsForThread(approvals, "grandchild")).toEqual([]);
+  it("shows the request at home and in its direct parent", () => {
+    const approvals = [approval("aaaaaaaaaaaaaaaa", "grandchild", "child")];
+    expect(approvalsForThread(approvals, "root")).toEqual([]);
+    expect(approvalsForThread(approvals, "child")).toEqual(approvals);
+    expect(approvalsForThread(approvals, "grandchild")).toEqual(approvals);
   });
 
   it("shows a one-time override request in both its requesting thread and its top thread", () => {
@@ -59,6 +58,6 @@ describe("shownParts", () => {
       "\\u{2028}",
     ]);
     expect(parts.map((part) => part.text).join("")).toContain("x\\u{2028}\ny");
-    expect(commandSize(command).text).toBe("2 lines, 20 characters");
+    expect(commandSize(command, mSource).text).toBe("2 lines, 20 characters");
   });
 });

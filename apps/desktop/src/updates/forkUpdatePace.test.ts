@@ -81,48 +81,52 @@ const showing = (version: string) =>
   });
 
 describe("how often the desktop app offers an update", () => {
-  it.effect("offers one build a day unless the person asks", () => {
-    let newest = 1;
-    const settings = makeSettings();
-    const harness = makeHarness({
-      appVersion: build(0),
-      env: { T3CODE_HOME: "/new-install" },
-      checkForUpdates: Effect.sync(() =>
-        harness.emit("update-available", { version: build(newest) }),
-      ),
-      downloadUpdate: Effect.sync(() =>
-        harness.emit("update-downloaded", { version: build(newest) }),
-      ),
-    });
-    harness.deletedFiles.add(`/new-install/userdata/${PORT_FILE}`);
-    return Effect.scoped(
-      Effect.gen(function* () {
-        const updates = yield* DesktopUpdates.DesktopUpdates;
-        const downloaded = Effect.map(updates.getState, (state) => state.downloadedVersion);
-        yield* updates.configure;
-        yield* TestClock.adjust("15 seconds");
-        assert.equal(yield* downloaded, build(1));
-        newest = 2;
-        yield* TestClock.adjust("20 hours");
-        assert.equal(harness.checkCount(), 1);
+  it.effect(
+    "offers every build by default and once a day when desktopUpdatesOncePerDay is turned on",
+    () => {
+      let newest = 1;
+      const settings = makeSettings();
+      settings.choose(true);
+      const harness = makeHarness({
+        appVersion: build(0),
+        env: { T3CODE_HOME: "/new-install" },
+        checkForUpdates: Effect.sync(() =>
+          harness.emit("update-available", { version: build(newest) }),
+        ),
+        downloadUpdate: Effect.sync(() =>
+          harness.emit("update-downloaded", { version: build(newest) }),
+        ),
+      });
+      harness.deletedFiles.add(`/new-install/userdata/${PORT_FILE}`);
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          const downloaded = Effect.map(updates.getState, (state) => state.downloadedVersion);
+          yield* updates.configure;
+          yield* TestClock.adjust("15 seconds");
+          assert.equal(yield* downloaded, build(1));
+          newest = 2;
+          yield* TestClock.adjust("20 hours");
+          assert.equal(harness.checkCount(), 1);
 
-        yield* updates.check("web-ui");
-        yield* updates.download;
-        assert.equal(yield* downloaded, build(2));
-        newest = 3;
-        yield* TestClock.adjust("23 hours");
-        assert.equal(yield* downloaded, build(2));
-        yield* TestClock.adjust("2 hours");
-        assert.equal(yield* downloaded, build(3));
-      }),
-    ).pipe(
-      Effect.provide(
-        Layer.merge(TestClock.layer(), harness.layer.pipe(Layer.provide(settings.layer))),
-      ),
-    );
-  });
+          yield* updates.check("web-ui");
+          yield* updates.download;
+          assert.equal(yield* downloaded, build(2));
+          newest = 3;
+          yield* TestClock.adjust("23 hours");
+          assert.equal(yield* downloaded, build(2));
+          yield* TestClock.adjust("2 hours");
+          assert.equal(yield* downloaded, build(3));
+        }),
+      ).pipe(
+        Effect.provide(
+          Layer.merge(TestClock.layer(), harness.layer.pipe(Layer.provide(settings.layer))),
+        ),
+      );
+    },
+  );
 
-  it.effect("remembers the day's offer over a restart", () =>
+  it.effect("remembers the day's offer over a restart when once-per-day is enabled", () =>
     Effect.gen(function* () {
       const { start, settings } = yield* makeComputer();
       const state = yield* showing(build(1));
@@ -131,23 +135,15 @@ describe("how often the desktop app offers an update", () => {
 
       const idle = { ...state, status: "idle", availableVersion: null } as const;
       const restarted = yield* start;
+      // Default on fresh installs is off: every new build is offered right away.
+      assert.isFalse(yield* restarted.holds(idle));
+      settings.choose(true);
       assert.isTrue(yield* restarted.holds(idle));
       settings.choose(false);
       assert.isFalse(yield* restarted.holds(idle));
       settings.choose(true);
       yield* TestClock.adjust("24 hours");
       assert.isFalse(yield* restarted.holds(idle));
-    }).pipe(Effect.scoped, Effect.provide(layer)),
-  );
-
-  it.effect("keeps every build for an app that ran a fork build before, asked once", () =>
-    Effect.gen(function* () {
-      const { start, settings } = yield* makeComputer({ [PORT_FILE]: '{"port":3773}\n' });
-      yield* start;
-      assert.equal(settings.oncePerDay(), false);
-      settings.choose(true);
-      yield* start;
-      assert.equal(settings.oncePerDay(), true);
     }).pipe(Effect.scoped, Effect.provide(layer)),
   );
 

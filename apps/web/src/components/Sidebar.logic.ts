@@ -1045,7 +1045,10 @@ export function shouldCreateNewThreadInCurrentProject(
   hasEnvironmentFilter: boolean,
   openProjectGroupCount: number,
   projectGroupCount: number,
+  projectScopeSize?: number,
 ): boolean {
+  // Fork: a global action always offers Sources, even with only one available project.
+  if (projectScopeSize === 0) return false;
   return !hasEnvironmentFilter && (openProjectGroupCount === 1 || projectGroupCount === 0);
 }
 

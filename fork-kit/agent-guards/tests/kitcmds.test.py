@@ -19,6 +19,10 @@ GIT_ENV = {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL
 LOGGER = ('import json, os, sys\n'
           'open(os.environ["FAKE_LOG"], "a").write(json.dumps([os.path.basename(sys.argv[0]), os.getcwd()]'
           ' + sys.argv[1:]) + "\\n")\n')
+# a `heavy` that runs jobs: it says so when asked (`heavy reservation --json`, #3444), and runs what it is given
+RUNS_JOBS = ('import subprocess\n'
+             'if sys.argv[1] == "reservation": sys.exit(print(json.dumps({"inHeavy": False})))\n'
+             'sys.exit(subprocess.run(sys.argv[sys.argv.index("--") + 1:]).returncode)')
 
 
 def write(path, text, mode=0o644):
@@ -518,6 +522,95 @@ class Precheck(Base):
         self.assertNotIn('FAILED', r.stdout + r.stderr)
         self.assertNotIn('No database schema changes', r.stdout + r.stderr, 'a passing check prints nothing')
 
+    def test_catalog_inputs_include_removals_and_push_rechecks_after_an_interruption(self):
+        source = 'apps/mobile-nitro/src/screen.tsx'
+        catalog = 'apps/web/src/i18n/translations/en.json'
+        git('add', '-A', cwd=self.repo)
+        self.commit(
+            {
+                'scripts/i18n-check.ts': 'console.log("checked catalogs");\n'
+                'if (process.env.FAKE_STOP) process.kill(process.pid, "SIGTERM");\n',
+                source: 'old',
+                catalog: '{}',
+            }
+        )
+        # The generator excludes tests and does not read server code or docs.
+        self.commit(
+            {
+                'apps/web/src/screen.test.tsx': 'test',
+                'apps/server/src/api.ts': 'server',
+                'fork-kit/demo/README.md': 'docs',
+            }
+        )
+        r = self.precheck('--base', 'HEAD~', '--no-fork-checks')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn('checked catalogs', r.stdout)
+        git('rm', '-q', source, cwd=self.repo)
+        git('commit', '-qm', 'remove screen', cwd=self.repo)
+        for env, expected in (({'FAKE_STOP': '1'}, 1), ({}, 0)):
+            r = self.precheck('--push', '--base', 'HEAD~', '--no-fork-checks', env=env)
+            self.assertEqual(r.returncode, expected, r.stdout + r.stderr)
+            self.assertEqual(r.stdout.count('checked catalogs'), 1)
+            if expected:
+                self.assertIn('vp run i18n:generate', r.stdout + r.stderr)
+                self.assertIn('rerun only what failed', r.stdout)
+        self.assertEqual(len(self.calls('vp')), 3, 'a deletion alone must never format or lint the entire tree')
+        write(os.path.join(self.repo, catalog), '{"new":1}')
+        r = self.precheck('--base', 'HEAD', '--no-fork-checks')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count('checked catalogs'), 1)
+
+    def test_settings_schema_adds_both_contract_checks_once(self):
+        report, docs = 'apps/server/src/golive/forkReport.test.ts', 'packages/shared/src/forkDocs.test.ts'
+        git('add', '-A', cwd=self.repo)
+        self.commit({report: 'report', docs: 'docs'})
+        for name in ('forkSettings', 'settings', 'forkDefaults'):
+            schema = f'packages/contracts/src/{name}.ts'
+            self.commit({schema: 'schema', **({report: 'changed'} if name == 'settings' else {})})
+            r = self.precheck('--base', 'HEAD~', '--no-fork-checks')
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertCountEqual(self.words('vp')[-1], ['test', 'run', report, docs])
+
+    def test_kit_change_runs_only_its_whole_suite_and_rename_rechecks_both_kits(self):
+        self.capacity()
+        git('add', '-A', cwd=self.repo)
+        cmd = 'fork-kit/one/bin/tool'
+        gone = 'fork-kit/one/tests/old.test.py'
+        self.commit(
+            {
+                cmd: 'tool',
+                gone: 'raise AssertionError()',
+                'fork-kit/one/tests/a.test.py': 'print("one a")',
+                'fork-kit/one/tests/b.test.sh': 'echo "one b"',
+                'fork-kit/one/tests/skipped.test.rb': 'raise',
+                'fork-kit/two/tests/c.test.py': 'print("two c")',
+                'fork-kit/other/tests/d.test.py': 'raise AssertionError()',
+            }
+        )
+        git('rm', '-q', gone, cwd=self.repo)
+        r = self.precheck('--base', 'HEAD', '--no-fork-checks')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('one a', r.stdout)
+        self.assertIn('one b', r.stdout)
+        self.assertNotIn('two c', r.stdout)
+        self.assertIn('skipped.test.rb: no runner', r.stdout)
+        git('commit', '-qm', 'remove test', cwd=self.repo)
+        git('mv', cmd, 'fork-kit/two/tool', cwd=self.repo)
+        write(os.path.join(self.repo, 'fork-kit/two/tests/new.test.py'), 'print("two new")')
+        for _ in range(2):
+            r = self.precheck('--base', 'HEAD', '--no-fork-checks')
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            for message in ('one a', 'one b', 'two c', 'two new'):
+                self.assertEqual(r.stdout.count(message), 1, r.stdout)
+        git('add', '-A', cwd=self.repo)
+        git('commit', '-qm', 'move tool', cwd=self.repo)
+        write(os.path.join(self.repo, 'fork-kit/empty/lib/code.py'), 'code')
+        write(os.path.join(self.repo, 'fork-kit/other/README.md'), 'docs')
+        r = self.precheck('--base', 'HEAD', '--no-fork-checks')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('no test file', r.stdout)
+        self.assertEqual(len(self.calls('t3-capacity')), 3)
+
     def test_a_failure_keeps_the_run_folder_and_prints_what_reruns_only_the_failed(self):
         """#2387: fix in place and rerun only what failed. The run folder is kept with rerun.sh (vitest's report
         narrows its run to the failed files; a failed fork check reruns the base's script copied there); a run
@@ -625,40 +718,41 @@ class Precheck(Base):
         self.assertIn('note: no t3-capacity on this machine', r.stdout)
         self.assertIn(['test', 'run', 'src/a.test.ts'], self.words('vp'))
 
-    def test_where_test_runs_are_heavy_jobs_the_touched_tests_run_through_heavy_and_never_bare(self):
+    def test_where_test_runs_are_heavy_jobs_the_touched_tests_run_through_heavy(self):
         """#1538: the machine file's ruleGuard.testJobs is on, so each test runs as `heavy --kind test --mb N --`;
-        with no heavy on PATH they do not run (a failure, not a bare run)."""
+        where heavy runs no jobs (none on PATH, or a Mac's, which only answers facts: #3444) they run without it."""
         machine = fx.machine_file(self.tmp, {'ruleGuard': {'testJobs': True, 'testMb': 1024}})
         self.only_these_tools()
-        r = self.precheck('--no-fork-checks', machine=machine)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn('never run bare', r.stdout)
-        self.assertNotIn(['test', 'run', 'src/a.test.ts'], self.words('vp'))
-        self.assertNotIn('x ok 2', r.stdout)
-        self.fake('heavy', 'import subprocess\n'
-                           'sys.exit(subprocess.run(sys.argv[sys.argv.index("--") + 1:]).returncode)')
+        for facts_only in (False, True):
+            if facts_only:
+                self.fake('heavy', 'sys.exit(1)')
+            r = self.precheck('--no-fork-checks', machine=machine)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('ruleGuard.testJobs cannot be on here', r.stdout)
+            self.assertIn('x ok 2', r.stdout)
+        os.unlink(self.log)
+        self.fake('heavy', RUNS_JOBS)
         r = self.precheck('--no-fork-checks', machine=machine)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        jobs = self.words('heavy')
+        jobs = [j for j in self.words('heavy') if j[:1] != ['reservation']]
         self.assertEqual([j[:5] for j in jobs], [['--kind', 'test', '--mb', '1024', '--']] * 2)
         self.assertEqual(sorted(j[5:][-1] for j in jobs), ['src/a.test.ts', 'tools/x.test.py'])
         self.assertIn(['test', 'run', 'src/a.test.ts'], self.words('vp'))
         self.assertIn('x ok 2', r.stdout)
 
-    def test_where_type_checks_are_heavy_jobs_the_lint_runs_through_heavy_and_never_bare(self):
+    def test_where_type_checks_are_heavy_jobs_the_lint_runs_through_heavy(self):
         """ruleGuard.typecheckJobs: vp lint type checks (typeAware; 12-18 a plain-heavy tsgo grew to 12 GB), so it runs
-        as `heavy --kind typecheck --` (no --mb: the learned need); with no heavy on PATH it fails, never bare."""
+        as a lint of named files (config.LINT_FILES, #2840); where no heavy runs jobs, as it is (#3444)."""
         machine = fx.machine_file(self.tmp, {'ruleGuard': {'typecheckJobs': True}})
         self.only_these_tools()
         r = self.precheck('--no-fork-checks', '--no-tests', machine=machine)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn('lint did not run', r.stdout)
-        self.assertFalse([w for w in self.words('vp') if w[:1] == ['lint']])
-        self.fake('heavy', 'import subprocess\n'
-                           'sys.exit(subprocess.run(sys.argv[sys.argv.index("--") + 1:]).returncode)')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('ruleGuard.typecheckJobs cannot be on here', r.stdout)
+        self.assertTrue([w for w in self.words('vp') if w[:1] == ['lint']])
+        self.fake('heavy', RUNS_JOBS)
         r = self.precheck('--no-fork-checks', '--no-tests', machine=machine)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual([j[:3] for j in self.words('heavy')], [['--kind', 'typecheck', '--']])
+        self.assertEqual([j[:5] for j in self.words('heavy') if j[:1] != ['reservation']], [['--kind', 'typecheck.files', '--mb', '1536', '--']])
         self.assertTrue([w for w in self.words('vp') if w[:1] == ['lint']])
 
     def test_a_lint_failure_still_runs_the_tests_and_fails_at_the_end(self):
@@ -721,7 +815,8 @@ class Precheck(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         head, main = git('rev-parse', 'HEAD', cwd=self.repo), git('rev-parse', 'origin/main', cwd=self.repo)
         self.assertEqual([c[2:] for c in self.calls() if c[0].endswith('.cjs')], [
-            [mb, head], ['--config-ref', main, mb, head, UPSTREAM_FILES], ['--config-ref', main, mb, head],
+            ['--config-ref', main, mb, head], ['--config-ref', main, mb, head, UPSTREAM_FILES],
+            ['--config-ref', main, '--approvals-ref', main, mb, head],
             [mb, head]])
         self.assertEqual([c[0] for c in self.calls() if c[0].endswith('.cjs')],
                          ['fork-schema-check.cjs', 'fork-upstream-files-check.cjs', 'fork-seam-check.cjs',

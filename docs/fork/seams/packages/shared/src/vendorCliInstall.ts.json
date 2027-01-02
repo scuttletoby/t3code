@@ -1,0 +1,7 @@
+{
+  "why": "Use the same checked download command in setup and the terminal, then verify the Codex executable.",
+  "added": [
+    "import { codexInstallCommand } from \"./forkCodexInstall.ts\";",
+    "if (driver === \"codex\") return codexInstallCommand(platform === \"windows\");"
+  ]
+}

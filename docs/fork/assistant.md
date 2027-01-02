@@ -10,7 +10,7 @@ tools ([#879](https://github.com/scuttletoby/t3code/issues/879)).
 
 ## Making it
 
-**Keep an assistant thread** is on by default in **Settings → Fork → Assistant**.
+**Keep an assistant thread** starts off on new installs in **Settings → Fork → Assistant**.
 T3 makes the thread itself ([#1528](https://github.com/scuttletoby/t3code/issues/1528)); there is no
 button. The server's keeper (`apps/server/src/fork/assistantKeep.ts`) runs at start, after every
 settings change, when a provider becomes usable and every 5 minutes. When no thread holds the role, it:
@@ -37,7 +37,7 @@ Settings shows which thread it is, with **Open**.
   has [its own places](#on-the-phone).
 - It cannot be archived, deleted, settled (manually or automatically) or renamed: the server refuses
   those commands for it from every client, agent and tool (and automatic settlement skips it), with
-  a text that says to switch the assistant off first. The thread menu has no Role entry for it, and
+  a text that says to switch the assistant off first. The thread menu's Role entry says so for it, and
   the server refuses a settings save that moves or clears `threadRoles.assistant` (only the keeper's
   own save may). The menus still show Archive, Delete, Settle and Rename for it for now (hiding them
   needs new lines in upstream files, a later pull request); the server refuses each.
@@ -302,6 +302,10 @@ the settings again, and runs one at a time.
   never reused, so a deleted thread's receipt is never replayed).
 - **Stops half-way:** after the pick only, the next run makes the thread. After the thread is made
   but before the role, the next run finds it and names it the assistant.
+- **Between the thread and its role:** web, desktop and phone read a thread with a keeper id as the
+  assistant while the switch is on here and no thread is named yet, or the server's settings are
+  not loaded yet, so it is never an ordinary row on its way in ([#3340](https://github.com/scuttletoby/t3code/issues/3340)). The keeper clears a
+  pointer to a thread that is gone before it makes the next one, so that holds then too.
 - **A second machine:** each server keeps its own settings, so a machine makes an assistant only if
   the switch is on there. Moving the settings with the database keeps the thread: the pointer names
   a thread that exists. Copying only the settings to a machine without the thread is the next case.

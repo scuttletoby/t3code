@@ -1,0 +1,8 @@
+{
+  "why": "#3227: Check missing and broken agents separately.",
+  "added": [
+    "const setup = { canInstall: true, canAuthenticate: true };",
+    "const missing = { ...provider, status: \"error\", installed: false, setup } as const;",
+    "expect(getProviderSummary(missing)).toEqual({ headline: \"Not installed yet\", detail: null });"
+  ]
+}

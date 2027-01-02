@@ -8,6 +8,7 @@ import {
   type ThreadId,
   type ThreadRoleSubject,
   type ThreadRoles,
+  subOrchestratorLead,
   threadRoleProblem,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -45,14 +46,14 @@ function heldRole(roles: ThreadRoles, thread: SettledThread): HeldRole | null {
       threadId === thread.id && threadRoleProblem(thread, projectId) === null,
   );
   if (holdsOrchestrator) return "orchestrator";
-  // A sub-orchestrator or gardener holds its role only while its orchestrator is its own project's orchestrator.
-  const ledBy = (leader: string | undefined) =>
-    leader !== undefined &&
-    roles.orchestrators[thread.projectId as keyof ThreadRoles["orchestrators"]] === leader &&
-    threadRoleProblem(thread, thread.projectId) === null;
-  if (ledBy(roles.subOrchestrators?.[thread.id])) return "subOrchestrator";
-  if (ledBy(roles.gardeners?.[thread.id])) return "gardener";
-  return null;
+  if (threadRoleProblem(thread, null) !== null) return null;
+  if (subOrchestratorLead(roles, thread.id) !== null) return "subOrchestrator";
+  // A gardener holds its role only while its orchestrator is its own project's orchestrator.
+  const gardenerOf = roles.gardeners?.[thread.id];
+  return gardenerOf !== undefined &&
+    roles.orchestrators[thread.projectId as keyof ThreadRoles["orchestrators"]] === gardenerOf
+    ? "gardener"
+    : null;
 }
 
 export const refusalMessage = (role: HeldRole) =>

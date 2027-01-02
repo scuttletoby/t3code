@@ -172,7 +172,8 @@ afterEach(() => {
 });
 
 describe("Hand off now in the thread menu hook (HO5)", () => {
-  it("off (the default) opens at once, with no read", async () => {
+  it("compact opens at once, with no read", async () => {
+    state.settings = withHandoff({ mode: "compact" });
     openMenu();
     // Promises only: no time passes.
     await vi.advanceTimersByTimeAsync(0);
@@ -182,7 +183,7 @@ describe("Hand off now in the thread menu hook (HO5)", () => {
 
     // Preserved assistant pointer with assistant.enabled off: treated as ordinary thread (no read).
     state.show.mockClear();
-    state.settings = withHandoff({}, "thread", false);
+    state.settings = withHandoff({ mode: "compact" }, "thread", false);
     openMenu();
     await vi.advanceTimersByTimeAsync(0);
     expect(state.show).toHaveBeenCalledOnce();
@@ -191,8 +192,8 @@ describe("Hand off now in the thread menu hook (HO5)", () => {
   });
 
   it.each([
-    ["on for the server", withHandoff({ mode: "handoff" })],
-    ["on for the thread's role", withHandoff({ roles: "handoff" }, "thread")],
+    ["on by default", DEFAULT_SERVER_SETTINGS],
+    ["on for the thread's role", withHandoff({ mode: "compact", roles: "handoff" }, "thread")],
     ["not known yet", null],
   ])("%s: reads first and shows the item", async (_name, settings) => {
     state.settings = settings;

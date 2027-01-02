@@ -2,7 +2,7 @@ name: owner-questions
 description: >-
   Lists a repository's open owner questions (an issue with the rule's label, or a title starting "Owner question" or
   "<Topic> Q<n>:", that no "Owner decision:" comment answers), as the job summary and outputs. In label mode it also
-  puts the rule's label on each waiting question and takes it off each answered one. It also names the parts of the
+  puts the rule's label on each waiting question and comments before removing it from resolved or closed issues. It also names the parts of the
   owner-question template each waiting question lacks (report only). The project's config file (optional) names the
   repositories and may rename the rule. GitHub only; needs gh and python3. Usage: README.md next
   to this file.
@@ -12,7 +12,7 @@ inputs:
     required: false
     default: .t3code/issues.json
   mode:
-    description: list (reads only) or label (also changes labels; the token needs issues write).
+    description: list (reads only) or label (also changes labels and records removals; the token needs issues write).
     required: false
     default: list
   template:
@@ -24,7 +24,7 @@ inputs:
     required: false
     default: ${{ github.repository }}
   token:
-    description: A token that can read the repositories' issues (and write their labels in label mode).
+    description: A token that can read the repositories' issues (and write their labels and comments in label mode).
     required: false
     default: ${{ github.token }}
 outputs:

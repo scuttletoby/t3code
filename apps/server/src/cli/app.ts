@@ -13,6 +13,8 @@ import {
 } from "@t3tools/contracts";
 import {
   MACOS_SOCKET_RECLAIM_INTERVAL_MS,
+  readPipeKey, // Fork
+  requirePipeProof, // Fork
   resolveDesktopAppControlAddress,
   type DesktopAppControlAddress,
 } from "@t3tools/shared/desktopAppControl";
@@ -124,8 +126,12 @@ async function sendDesktopAppActivationRequest(
       throw new Error("The desktop app socket directory is not private or owned by this user.");
     }
   }
+  // Fork: once the app has made a key, whoever answers must prove it before the request is sent.
+  const { stateDir } = input.address;
+  const pipeKey = stateDir === undefined ? undefined : await readPipeKey(stateDir, input.userId);
   return new Promise((resolve, reject) => {
     const socket = NodeNet.createConnection(input.address.address);
+    if (pipeKey !== undefined) requirePipeProof(socket, pipeKey); // Fork
     socket.setEncoding("utf8");
     let buffer = "";
     let settled = false;

@@ -14,6 +14,7 @@ ok(){ if [ "$2" = "$3" ]; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fa
 setup(){
   T="$ROOT/$1"; mkdir -p "$T/bin" "$T/s"; export FAKE="$T/fake"; mkdir -p "$FAKE"; : >"$FAKE/calls.log"; : >"$FAKE/merged"
   echo tip1 >"$FAKE/tip"; use_config "$FORK_CFG"
+  echo '{"workflow_runs":[{"id":900}]}' >"$FAKE/nightly.json"
   cat >"$T/bin/gh" <<'GH'
 #!/bin/bash
 echo "$*" >>"$FAKE/calls.log"; args=("$@")
@@ -33,6 +34,7 @@ case "$*" in
     echo "$3" >>"$FAKE/merged"
     a=""; case " $* " in *" --admin "*) a=" admin";; esac; echo "$3 $(flag --match-head-commit)$a" >>"$FAKE/merge_calls";;
   "pr comment"*) { echo -n "$3 "; cat "$(flag --body-file)"; } >>"$FAKE/comments"
+    if [ -e "$FAKE/lost_reply" ]; then jq -n --rawfile b "$(flag --body-file)" '[[{body:$b}]]' >"$FAKE/posted"; exit 1; fi
     [ -e "$FAKE/off_on_comment" ] && echo "map(if .number==$3 then .labels|=map(select(.name!=\"fork:merge-ready\")) else . end)" >"$FAKE/view_pre"; true;;
   "run rerun"*) echo "$3" >>"$FAKE/reruns";;
   "run list"*) c=$(flag --commit); cat "$FAKE/runs/$c.json" 2>/dev/null || echo '[]';;
@@ -40,16 +42,17 @@ case "$*" in
     [ -e "$f" ] && { cat "$f" >&2; exit 1; }; echo "$*" >>"$FAKE/dispatches";;
   "api repos/$REPO/actions/jobs/"*/logs*) j=${2%/logs}; cat "$FAKE/jobs/${j##*/}.log" 2>/dev/null;;
   "api repos/$REPO/actions/jobs/"*) j=${2##*/}; jq -r "$(flag --jq)" "$FAKE/jobs/$j.json";;
-  "api repos/$REPO/actions/workflows/$NIGHTWF/runs"*) jq -rn "{workflow_runs:[{id:900}]}|$(flag --jq)";;
+  "api repos/$REPO/actions/workflows/$NIGHTWF/runs"*) jq -r "$(flag --jq)" "$FAKE/nightly.json";;
   "api repos/$REPO/actions/runs/900/jobs"*) jq -r "$(flag --jq)" "$FAKE/mainjobs.json";;
+  "api repos/$REPO/issues/"*/comments*) cat "$FAKE/posted";;
   "api repos/$REPO/issues/"*/events*) e=${2#repos/$REPO/issues/}; e=${e%%/*}
     if [ -e "$FAKE/events/$e.json" ]; then jq -r "$(flag --jq)" "$FAKE/events/$e.json" 2>/dev/null; else echo '[]' | jq -r "$(flag --jq)"; fi;;
   "api -X PUT repos/$REPO/pulls/"*/update-branch*) [ -e "$FAKE/update_fail" ] && { echo "HTTP 422: merge conflict" >&2; exit 1; }
     p=${4#repos/$REPO/pulls/}; echo "${p%%/*} $(flag -f)" >>"$FAKE/updates";;
   "issue list"*) cat "$FAKE/issues.json" 2>/dev/null || echo "[]";;
   "issue create"*) n=$(( $(jq length "$FAKE/issues.json" 2>/dev/null || echo 0) + 100 ))
-    jq --arg t "$(flag --title)" --argjson n "$n" '. + [{number:$n,title:$t}]' "$FAKE/issues.json" 2>/dev/null >"$FAKE/i.tmp" \
-      || jq -n --arg t "$(flag --title)" --argjson n "$n" '[{number:$n,title:$t}]' >"$FAKE/i.tmp"; mv "$FAKE/i.tmp" "$FAKE/issues.json"
+    jq --arg t "$(flag --title)" --argjson n "$n" --arg body "$(cat "$(flag --body-file)")" '. + [{number:$n,title:$t,body:$body}]' "$FAKE/issues.json" 2>/dev/null >"$FAKE/i.tmp" \
+      || jq -n --arg t "$(flag --title)" --argjson n "$n" --arg body "$(cat "$(flag --body-file)")" '[{number:$n,title:$t,body:$body}]' >"$FAKE/i.tmp"; mv "$FAKE/i.tmp" "$FAKE/issues.json"
     echo "https://github.com/o/r/issues/$n";;
   "issue comment"*) echo "$3" >>"$FAKE/issue_comments";;
   *) echo "unexpected gh $*" >&2; exit 1;;
@@ -139,37 +142,39 @@ ok "merge refused: not counted" "$(jq -c 'select(.merged)' "$T/s/review-deferred
 rm "$FAKE/merge_fail"; fast >/dev/null
 ok "merge refused: next run merges" "$(cat "$FAKE/merge_calls")" "3 head3"
 
-# 5b. Red PRs (owner 12-18 addendum). A failed check is re-run once; after the rerun's own job fails again: bypass when main fails at the same step, left red otherwise, never
-#     for the secret scan; a PR that is green after the rerun merges normally and gets a flaky issue.
+# 5b. Judge the first red. A failure shared with main can merge, an unrun test or an unknown failure cannot.
 job(){ jq -nc --arg c "$2" --arg f "$3" '{conclusion:$c,steps:([{name:"Set up job",conclusion:"success"}]+(if $f=="" then [] else [{name:$f,conclusion:"failure"}] end))}' >"$FAKE/jobs/$1.json"; }
 setup red; mkdir -p "$FAKE/jobs"; echo on >"$T/s/merge-fast-bypass"
 jq -nc '{jobs:[{name:"Tests / Test 1",conclusion:"failure",steps:[{name:"Run tests",conclusion:"failure"}],html_url:"https://x/main/1"},
               {name:"Tests / Test 2",conclusion:"success",steps:[],html_url:"https://x/main/2"}]}' >"$FAKE/mainjobs.json"
-# 20: Test 1 red as on main; 21: Test 2 red, green on main (the change); 22: secret scan red; 23: flaky; 24: cheap tier only;
-# 25: a job, even a test job, failing at Checkout (network) is infra
+for x in 2001:"Run tests" 2101:"Run tests" 2401:"Run tests" 2501:"Checkout"; do job "${x%%:*}" failure "${x#*:}"; done
+job 2301 failure ""   # no failed step or other infra sign
+job 2601 cancelled ""; job 2701 timed_out ""; job 2801 cancelled ""
 jq -s . <(pr 20 green MERGEABLE '[]' false "Test 1" 2001) <(pr 21 green MERGEABLE '[]' false "Test 2" 2101) \
   <(pr 22 green MERGEABLE '[]' false "Secret scan" 2201) <(pr 23 green MERGEABLE '[]' false "c" 2301) \
-  <(pr 24 green MERGEABLE '[]' false "Test 1" 2401 cheapfail) <(pr 25 green MERGEABLE '[]' false "Test Web 1" 2501) >"$FAKE/prs.json"
+  <(pr 24 green MERGEABLE '[]' false "Test 1" 2401 cheapfail) <(pr 25 green MERGEABLE '[]' false "Test Web 1" 2501) \
+  <(pr 26 green MERGEABLE '[]' false "Record" 2601) <(pr 27 green MERGEABLE '[]' false "Publish" 2701) \
+  <(pr 28 green MERGEABLE '[]' false "Test 3" 2801) >"$FAKE/prs.json"
 fast >/dev/null
-ok "red: one rerun per failed run, none for the secret scan" "$(sort "$FAKE/reruns" | tr '\n' ' ')" "120 121 123 124 125 "
-ok "red: nothing merged before the rerun" "$(cat "$FAKE/merge_calls" 2>/dev/null | wc -l)" "0"
+ok "red: no rerun calls or records" "$(grep -c '^run rerun ' "$FAKE/calls.log") $(grep -hc ' rerun ' "$T/s/merge-fast-reruns")" "0 0"
+ok "red: main failure and explicit non-test infra merge immediately, unrun tests and unknowns stay red" "$(tr '\n' ' ' <"$FAKE/merge_calls")" "20 head20 admin 26 head26 admin 27 head27 admin "
+ok "red: bypass labels, merge-ready for the cheap tier" "$(sort "$FAKE/labels" | tr '\n' ' ')" "20 ci:bypass-unrelated 20 review:deferred-nightly 24 fork:merge-ready 26 ci:bypass-unrelated 26 review:deferred-nightly 27 ci:bypass-unrelated 27 review:deferred-nightly "
+ok "red: evidence in the PR" "$(grep -c 'main fails at the same step (Run tests)\|infra cancelled\|infra timed_out' "$FAKE/comments") $(grep -c 'rerun' "$FAKE/comments")" "3 0"
+ok "red: follow-up issues" "$(jq -r '[.[].title]|join("|")' "$FAKE/issues.json")" "CI unrelated failure: Test 1|CI unrelated failure: Record|CI unrelated failure: Publish"
+ok "red: jsonl has the bypass" "$(jq -c 'select(.bypass)|[.pr,.merged]' "$T/s/review-deferred.jsonl" | tr '\n' ' ')" "[20,false] [20,true] [26,false] [26,true] [27,false] [27,true] "
 fast >/dev/null
-ok "red: the old job still showing = rerun not started, nothing judged" "$(cat "$FAKE/merge_calls" 2>/dev/null | wc -l) $(wc -l <"$FAKE/reruns")" "0 5"
-# The rerun's jobs: 20/21/24 fail again (new job ids), 23 passes (flaky).
-for x in 2002:"Run tests" 2102:"Run tests" 2402:"Run tests" 2502:"Checkout"; do job "${x%%:*}" failure "${x#*:}"; done
-jq -s . <(pr 20 green MERGEABLE '[]' false "Test 1" 2002) <(pr 21 green MERGEABLE '[]' false "Test 2" 2102) \
-  <(pr 22 green MERGEABLE '[]' false "Secret scan" 2201) <(pr 23 green MERGEABLE) \
-  <(pr 24 green MERGEABLE '[]' false "Test 1" 2402 cheapfail) <(pr 25 green MERGEABLE '[]' false "Test Web 1" 2502) >"$FAKE/prs.json"
-: >"$FAKE/labels"; fast >/dev/null
-ok "red: bypass for main-red, normal merge for the flaky one" "$(tr '\n' ' ' <"$FAKE/merge_calls")" "20 head20 admin 23 head23 25 head25 admin "
-ok "red: one head run for the one without a full run" "$(cut -d' ' -f7 "$FAKE/dispatches" | tr '\n' ' ')" "b24 "
-ok "red: bypass labels, merge-ready for the cheap-tier one" "$(sort "$FAKE/labels" | tr '\n' ' ')" "20 ci:bypass-unrelated 20 review:deferred-nightly 23 review:deferred-nightly 24 fork:merge-ready 25 ci:bypass-unrelated 25 review:deferred-nightly "
-ok "red: bypass recorded in the PR" "$(grep -c '^20 .*CI bypass (owner, unrelated failure).*Test 1.*main fails at the same step (Run tests)' <(tr '\n' ' ' <"$FAKE/comments"))" "1"
-ok "red: follow-up issues (unrelated, flaky)" "$(jq -r '[.[].title]|join("|")' "$FAKE/issues.json")" "CI unrelated failure: Test 1|CI flaky: c|CI unrelated failure: Test Web 1"
-ok "red: jsonl has the bypass" "$(jq -c 'select(.bypass)|[.pr,.merged]' "$T/s/review-deferred.jsonl" | tr '\n' ' ')" "[20,false] [20,true] [25,false] [25,true] "
-ok "red: the change's own failure stays red, judged once" "$(grep -c '#21 fast: red at .* caused by the change' "$T/s/conveyor.log")" "1"
-fast >/dev/null
-ok "red: run again: no new merge, no second judgement" "$(wc -l <"$FAKE/merge_calls") $(grep -c '#21 fast: red at .* caused by the change' "$T/s/conveyor.log")" "3 1"
+ok "red: one judgement per head and failed run set, one cheap dispatch" "$(grep -cE 'actions/jobs/(2101|2401) ' "$FAKE/calls.log") $(cut -d' ' -f7 "$FAKE/dispatches")" "2 b24"
+# The run ID survived, but a replacement job has a different failure. Never carry the old bypass across.
+job 2402 failure "New failure"
+jq 'map(if .number==24 then .labels=[{name:"fork:merge-ready"}] |
+  .statusCheckRollup |= map(if .name=="Test 1" then .detailsUrl |= sub("2401$"; "2402")
+    elif (.name|startswith("fork-full-result")) then .name="fork-full-result" | .conclusion="FAILURE" else . end)
+  else . end)' "$FAKE/prs.json" >"$T/new.json"
+mv "$T/new.json" "$FAKE/prs.json"; fast >/dev/null
+ok "red: new job on the same run cannot inherit the bypass" "$(grep -c 'actions/jobs/2402 ' "$FAKE/calls.log") $(wc -l <"$FAKE/merged")" "1 3"
+jq 'map(select(.number==21)) | .[].statusCheckRollup[].detailsUrl |= sub("/121/"; "/321/")' "$FAKE/prs.json" >"$T/new.json"
+mv "$T/new.json" "$FAKE/prs.json"; fast >/dev/null
+ok "red: a different failed run on the same head is judged" "$(grep -c 'actions/jobs/2101 ' "$FAKE/calls.log")" "2"
 
 # 5b2. Night-only failures (owner 12-18): a night-only check, or a failed night-only step, is bypassed at once (no rerun);
 #      the secret scan never is.
@@ -190,22 +195,13 @@ jq -s . <(pr 30 green MERGEABLE '[]' false "No database schema changes" 3001) \
   <(pr 35 green MERGEABLE '[]' false "Workflow lint and upstream drift" 3501) \
   <(pr 36 green MERGEABLE '[]' false "Workflow lint and upstream drift" 3601) >"$FAKE/prs.json"
 fast >/dev/null
-ok "night: only daytime test, seam and approval failures are retried" "$(tr '\n' ' ' <"$FAKE/reruns")" "134 135 136 "
 ok "night: only night failures bypassed, secrets and PR guards stay red" "$(tr '\n' ' ' <"$FAKE/merge_calls")" "30 head30 admin 31 head31 admin 33 head33 admin "
 ok "night: recorded in the PR as night-only" "$(grep -c 'CI bypass (owner, unrelated failure).*Workflow lint and upstream drift.: night-only step (Lint fork workflows' <(tr '\n' ' ' <"$FAKE/comments"))" "1"
 ok "night: follow-up issue titles" "$(jq -r '[.[].title]|join("|")' "$FAKE/issues.json")" "Night-only check failed at a fast-lane merge: No database schema changes|Night-only check failed at a fast-lane merge: Workflow lint and upstream drift"
-job 3502 failure "Check pull request seams"
-job 3602 failure "Check pull request upstream approvals"
-jq 'map(if .number >= 35 then .statusCheckRollup |= map(.detailsUrl |= sub("01$"; "02")) else . end)' "$FAKE/prs.json" >"$T/next.json"
-mv "$T/next.json" "$FAKE/prs.json"
-fast >/dev/null
-ok "night: repeated seam failure stays red" "$(grep -c '#35 fast: red at .* caused by the change' "$T/s/conveyor.log")" "1"
-ok "night: repeated approval failure stays red" "$(grep -c '#36 fast: red at .* caused by the change' "$T/s/conveyor.log")" "1"
-ok "night: run again: no second merge" "$(wc -l <"$FAKE/merge_calls")" "3"
+ok "night: daytime tests, seams and approvals stay red on first failure" "$(grep -cE '#3[456] fast: red at .*left red' "$T/s/conveyor.log")" "3"
 
 # 5b3. Superseded run (12-18, #2124/#2126): opened run 140 (cancelled matrix job, a failed job of its own), labeled
-#      run 240 newer. Only 240 is re-run (a rerun of 140 would cancel 240's in their shared concurrency group); 140's
-#      cancelled job is not a failure and its failed job is judged without waiting for a rerun that never comes.
+#      run 240 newer. The old cancellation is gone but its distinct failure still counts.
 setup superseded; mkdir -p "$FAKE/jobs"; echo on >"$T/s/merge-fast-bypass"; echo '{"jobs":[]}' >"$FAKE/mainjobs.json"
 sp(){ # <Lint job id>: PR 40's rollup
   jq -nc --argjson lj "$1" 'def r($n; $c; $run; $j): {__typename:"CheckRun",name:$n,status:"COMPLETED",conclusion:$c,workflowName:"Fork tests",
@@ -214,14 +210,11 @@ sp(){ # <Lint job id>: PR 40's rollup
       statusCheckRollup:[r("Test ${{ matrix.shard }}";"CANCELLED";140;4001), r("Check record";"FAILURE";140;4003),
         r("a";"SUCCESS";240;4010), r("Secret scan";"SUCCESS";240;4011), r("Test 1";"SUCCESS";240;4013), r("Lint";"FAILURE";240;$lj),
         r("fork-ci-result";"FAILURE";240;4015), r("fork-full-result";"FAILURE";240;4016)]}]' >"$FAKE/prs.json"; }
-sp 4002; fast >/dev/null
-ok "superseded: only the newer run is re-run" "$(tr '\n' ' ' <"$FAKE/reruns" 2>/dev/null)" "240 "
-ok "superseded: logged" "$(grep -c '#40 fast: superseded runs not re-run .*: 140$' "$T/s/conveyor.log")" "1"
 job 4012 failure "Check"; job 4003 failure "Write record"; sp 4012; fast >/dev/null
-ok "superseded: judged after the newer run's rerun, not waiting on the old run" "$(grep -c '#40 fast: red at head40 after the rerun' "$T/s/conveyor.log") $(grep -c 'Test \${{ matrix.shard }}' "$T/s/conveyor.log")" "1 0"
+ok "superseded: judge both failures, ignore the old cancellation" "$(grep -oE 'actions/jobs/40[0-9]+ ' "$FAKE/calls.log" | sort | tr -d '\n')" "actions/jobs/4003 actions/jobs/4012 "
 
 # 5b4. Only the aggregate is red (#2186, 12-19): every other job passed, fork-ci-result failed at Checkout and
-#      fork-full-result followed it. Judged through fork-ci-result: rerun once, then bypassed (infra); a fork-ci-result
+#      fork-full-result followed it. Judged through fork-ci-result: bypassed for infra; a fork-ci-result
 #      failing at its own check step stays red.
 setup aggonly; mkdir -p "$FAKE/jobs"; echo on >"$T/s/merge-fast-bypass"; echo '{"jobs":[]}' >"$FAKE/mainjobs.json"
 ag(){ # <n> <fork-ci-result job id>: one PR whose only reds are the two aggregates
@@ -230,12 +223,10 @@ ag(){ # <n> <fork-ci-result job id>: one PR whose only reds are the two aggregat
     {number:$n,author:{login:"scuttletoby"},isDraft:false,isCrossRepository:false,baseRefName:"main",state:"OPEN",headRefOid:"head\($n)",mergeable:"MERGEABLE",labels:[{name:"fork:merge-ready"}],
       statusCheckRollup:[r("a";"SUCCESS";1), r("b";"SUCCESS";2), r("Test 1";"SUCCESS";3), r("Secret scan";"SUCCESS";4),
         r("fork-ci-result";"FAILURE";$cj), r("fork-full-result";"FAILURE";$cj+1)]}'; }
-jq -s . <(ag 50 5001) <(ag 51 5101) >"$FAKE/prs.json"; fast >/dev/null
-ok "aggregate only: re-run once, nothing merged yet" "$(sort "$FAKE/reruns" | tr '\n' ' ') $(cat "$FAKE/merge_calls" 2>/dev/null | wc -l)" "150 151  0"
 job 5011 failure "Checkout"; job 5111 failure "Require every job green"
 jq -s . <(ag 50 5011) <(ag 51 5111) >"$FAKE/prs.json"; fast >/dev/null
 ok "aggregate only: Checkout = infra, bypassed; its own check step left red" "$(tr '\n' ' ' <"$FAKE/merge_calls")" "50 head50 admin "
-ok "aggregate only: judged through fork-ci-result alone" "$(jq -r '[.[].title]|join("|")' "$FAKE/issues.json") $(grep -c '#51 fast: red at head51 after the rerun, caused by the change' "$T/s/conveyor.log")" "CI unrelated failure: fork-ci-result 1"
+ok "aggregate only: judged through fork-ci-result alone" "$(jq -r '[.[].title]|join("|")' "$FAKE/issues.json") $(grep -c '#51 fast: red at head51.*left red' "$T/s/conveyor.log")" "CI unrelated failure: fork-ci-result 1"
 
 # 5c. GitHub refuses a head read green ("base branch policy prohibits"): one --admin merge, recorded first.
 setup policy
@@ -361,6 +352,44 @@ ok "ready comment: commented, no --admin merge" "$(cut -d' ' -f1 "$FAKE/comments
 rm "$FAKE/off_on_comment" "$FAKE/view_pre"; fast >/dev/null
 ok "ready comment: label back = merged, no second comment" "$(sort "$FAKE/merge_calls" | tr '\n' ' ')$(cut -d' ' -f1 "$FAKE/comments" | grep -cE '^5[12]$')" "51 head51 admin 52 head52 admin 2"
 
+# GitHub accepted the issue and comment, but the reply never reached the conveyor.
+setup resume; mkdir -p "$FAKE/jobs"; echo on >"$T/s/merge-fast-bypass"; job 5301 failure "Checkout"
+jq -s . <(pr 53 green MERGEABLE '[]' false "Record" 5301) >"$FAKE/prs.json"
+touch "$FAKE/lost_reply"; fast >/dev/null
+ok "resume: no merge without confirmed comment" "$(wc -l <"$FAKE/merged")" "0"
+rm "$FAKE/lost_reply"; fast >/dev/null
+ok "resume: judgement, follow-up, comment and merge each happen once"   "$(grep -c 'actions/jobs/5301 ' "$FAKE/calls.log") $(grep -c '^issue create' "$FAKE/calls.log") $(grep -c '^issue comment' "$FAKE/calls.log") $(grep -c '^pr comment' "$FAKE/calls.log") $(cat "$FAKE/merge_calls")" "1 1 0 1 53 head53 admin"
+
+# A failed read must leave the head red without saving a verdict. Restore only the missing responses.
+setup unreadable; mkdir -p "$FAKE/jobs"; echo on >"$T/s/merge-fast-bypass"
+job 5501 failure "Run tests"
+jq -s . <(pr 54 green MERGEABLE '[]' false "Record" 5401) <(pr 55 green MERGEABLE '[]' false "Test 1" 5501) >"$FAKE/prs.json"
+fast >/dev/null
+ok "resume: unreadable job and base jobs leave no merge or verdict" "$(wc -l <"$FAKE/merged") $(grep -c ' judged ' "$T/s/merge-fast-reruns")" "0 0"
+job 5401 failure "Checkout"
+cp "$ROOT/red/fake/mainjobs.json" "$FAKE/mainjobs.json"
+fast >/dev/null
+ok "resume: both failures qualify once the job and base jobs can be read" "$(tr '\n' ' ' <"$FAKE/merge_calls")" "54 head54 admin 55 head55 admin "
+
+setup unreadablelog; mkdir -p "$FAKE/jobs"; echo on >"$T/s/merge-fast-bypass"; use_config "$ROOT/night/night.json"
+echo '{"jobs":[]}' >"$FAKE/mainjobs.json"
+job 5601 failure "Fork script tests"
+jq -s . <(pr 56 green MERGEABLE '[]' false "Workflow lint and upstream drift" 5601) >"$FAKE/prs.json"
+fast >/dev/null
+ok "resume: unreadable test log leaves no merge or verdict" "$(wc -l <"$FAKE/merged") $(grep -c ' judged ' "$T/s/merge-fast-reruns")" "0 0"
+cp "$ROOT/night/fake/jobs/3301.log" "$FAKE/jobs/5601.log"
+fast >/dev/null
+ok "resume: the recovered log proves the failure is night-only" "$(cat "$FAKE/merge_calls")" "56 head56 admin"
+
+# No failed files and no nightly run are valid answers. An unavailable run list is not.
+setup unreadablerun; mkdir -p "$FAKE/jobs"; echo on >"$T/s/merge-fast-bypass"
+job 5701 failure "Fork script tests"; : >"$FAKE/jobs/5701.log"
+jq -s . <(pr 57 green MERGEABLE '[]' false "Workflow lint and upstream drift" 5701) >"$FAKE/prs.json"
+rm "$FAKE/nightly.json"; fast >/dev/null; fast >/dev/null
+ok "resume: repeated run list failures logged once without a verdict" "$(grep -c '#57 fast: .*unreadable' "$T/s/conveyor.log") $(grep -c ' judged ' "$T/s/merge-fast-reruns")" "1 0"
+echo '{"workflow_runs":[]}' >"$FAKE/nightly.json"; fast >/dev/null; fast >/dev/null
+ok "resume: empty log and no completed run give a lasting verdict" "$(grep -c '^57 head57 157 judged related$' "$T/s/merge-fast-reruns") $(grep -c "workflows/$NIGHTWF/runs" "$FAKE/calls.log") $(wc -l <"$FAKE/merged")" "1 3 0"
+
 # 5d. Owner-only fast lane in the public fork (owner 12-18): an outside author's PR, green, red or cheap, is never merged,
 #     labelled, re-run or bypassed (logged once per head); an owner App's PR (gh prints "app/<slug>") merges. In a
 #     private repo (ownerOnly false) the lane is everyone's.
@@ -400,12 +429,12 @@ ok "config: missing or unreadable = nothing read or merged, exit 1" "$(fast) $(w
 
 # 8. One pass reads each thing once (#2229 follow-up, API savings): the PR list's rows serve every PR (no `pr view` but
 #    the re-reads right before a merge call or a head run's dispatch, and the merge read-back), main's tip once until a
-#    merge moves it, main's jobs once, each job once. 80, 81: red as on main after their rerun (bypass); 82: a night-only step (bypass at once); 83:
+#    merge moves it, main's jobs once, each job once. 80, 81: red as on main with old rerun records; 82: a night-only step (bypass at once); 83:
 #    judged related before (left red); 84, 85: conflicting; 86: a cheap head (its head run).
 setup reads; mkdir -p "$FAKE/jobs"; echo on >"$T/s/merge-fast-bypass"
 jq -nc '{jobs:[{name:"Tests / Test 1",conclusion:"failure",steps:[{name:"Run tests",conclusion:"failure"}],html_url:"https://x/main/1"}]}' >"$FAKE/mainjobs.json"
 for x in 8001 8101; do job "$x" failure "Run tests"; done; job 8201 failure "Lint fork workflows (actionlint)"
-printf '%s\n' "80 head80 180 rerun 7999 Test_1" "81 head81 181 rerun 7998 Test_1" "83 head83 183 rerun 8300 Test_2" \
+printf '%s\n' "80 head80 180 rerun 8001 Test_1" "81 head81 181 rerun 8101 Test_1" "83 head83 183 rerun 8300 Test_2" \
   "83 head83 183 judged related" >"$T/s/merge-fast-reruns"
 jq -s . <(pr 80 green MERGEABLE '[]' false "Test 1" 8001) <(pr 81 green MERGEABLE '[]' false "Test 1" 8101) \
   <(pr 82 green MERGEABLE '[]' false "Lint" 8201) <(pr 83 green MERGEABLE '[]' false "Test 2" 8301) \

@@ -1,7 +1,6 @@
 {
-  "why": "The queued list shows only what a person typed (fork issue 2107): messages an agent, the system or a scheduled task sent stay queued and the server delivers them in order, but they are left out of the visible list, as upstream does for delegated completions and notifications. One import and one call that adds those message ids to upstream's hidden set (forkThreadQueue.ts). Tested in forkThreadQueue.test.ts. Drop it if upstream hides machine-sent messages itself. Also #2689 (part of #2333 list-only seam sync): derives promoteEndsFinishedRun when the active running run's attempt or provider turn already ended so the client offers Send now. Typed messages steer (#3062): whether the provider takes a typed message without stopping work, for every client.",
+  "why": "The queued list shows only what a person typed (fork issue 2107): messages an agent, the system or a scheduled task sent stay queued and the server delivers them in order, but they are left out of the visible list, as upstream does for delegated completions and notifications. One import and one call that adds those message ids to upstream's hidden set (forkThreadQueue.ts). Tested in forkThreadQueue.test.ts. Drop it if upstream hides machine-sent messages itself. Also #2689 (part of #2333 list-only seam sync): derives promoteEndsFinishedRun when the active running run's attempt or provider turn already ended so the client offers Send now. Typed messages steer (#3062): whether the provider takes a typed message without stopping work, for every client. #3288: Explain the wait and keep Send now out of a session handoff.",
   "added": [
-    "import { addMachineSentMessageIds } from \"./forkThreadQueue.ts\"; // Fork (queued list)",
     "addMachineSentMessageIds(automaticCompletionMessageIds, projection.messages); // Fork (queued list)",
     "/** The active run's attempt already ended, so promoting closes the run and starts the message. */",
     "readonly promoteEndsFinishedRun: boolean;",
@@ -32,6 +31,9 @@
     "/** Fork: false where a typed message would stop the agent's work instead of waiting its step. */",
     "readonly withoutStopping?: boolean;",
     "if (input.withoutStopping && turns && !steersWithoutStopping(turns)) return false; // Fork",
-    "steersWithoutStopping: capabilities === undefined || steersWithoutStopping(capabilities), // Fork"
+    "steersWithoutStopping: capabilities === undefined || steersWithoutStopping(capabilities), // Fork",
+    "import { addMachineSentMessageIds, handoffQueueState } from \"./forkThreadQueue.ts\"; // Fork (queued list)",
+    "readonly handoffWait?: string; // Fork: fresh session",
+    "...(queuedRuns.length > 0 && !stopRequested && handoffQueueState(projection, activeRun)),"
   ]
 }

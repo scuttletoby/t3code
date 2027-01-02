@@ -51,6 +51,13 @@ install -d -m 755 /etc/fork-kit && install -m 644 /dev/stdin /etc/fork-kit/machi
 EOF
 ```
 
+## Kits one user installs
+
+`bin/<kit>-user-install` of checkout-cleanup, nightly-audit, gh-cache, caretaker, log-archive and slot-filler share
+[user_kit.py](user_kit.py): the new copy is made and tried beside the installed one, the whole folder is switched in one
+step, an error puts every file back, and only a first install starts a systemd timer. log-archive keeps a folder per
+version and switches the job instead, so a job never names a file that is not there.
+
 ## The alert channel
 
 One command per machine that every kit with something to say runs: the machine file's `"alert"` section, read

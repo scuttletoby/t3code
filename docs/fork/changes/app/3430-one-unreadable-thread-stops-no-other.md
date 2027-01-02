@@ -1,0 +1,5 @@
+- Change: After a restart, a thread whose stored data cannot be read is logged with its id and left out. Every other thread still resumes after a usage limit, gets its subagent results and is recovered at startup.
+- Why: One damaged row made the whole read fail, so no thread resumed and startup recovery stopped.
+- Setting: none
+- Default: always
+- PR: [#3430](https://github.com/scuttletoby/t3code/issues/3430)

@@ -144,6 +144,7 @@ import {
   resolveAttachmentPathById,
 } from "../../attachmentStore.ts";
 import * as CodexMcpProfile from "../../fork/codexMcpProfile.ts"; // Fork: MCP profiles
+import * as CodexSupervisedMcp from "../../fork/codexSupervisedMcp.ts"; // Fork: issue 3229
 import * as McpStartupRemoved from "../../fork/mcpStartupRemoved.ts"; // Fork: issue 2101
 import * as RoleQuestionSeat from "../../fork/roleQuestionSeat.ts"; // Fork: role-thread questions
 import * as PortScanner from "../../preview/PortScanner.ts";
@@ -998,6 +999,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
     readonly agentFeedback?: AgentFeedbackMode;
     readonly browserToolsAvailable?: boolean;
     readonly deviceToolsAvailable?: boolean;
+    readonly handsOn?: boolean;
     readonly homeWidgetsAvailable?: boolean;
     readonly subscriptionSharing?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterTurnInput["appContext"];
@@ -1045,6 +1047,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
               device: input.deviceToolsAvailable ?? false,
               nativeSubagents: input.subscriptionSharing !== true,
               homeWidgets: input.homeWidgetsAvailable === true,
+              handsOn: input.handsOn === true,
             },
           )
         : undefined;
@@ -1881,6 +1884,7 @@ interface CodexMcpServerNames {
    * to compact at that limit, so a background start above it would never run.
    */
   readonly defaultCompactLimit: boolean;
+  readonly config?: unknown; // Fork: issue 3229, the config as read
 }
 
 const NO_CODEX_MCP_SERVER_NAMES: CodexMcpServerNames = {
@@ -1896,6 +1900,7 @@ function codexMcpServerNames(config: {
 }): CodexMcpServerNames {
   const defaultCompactLimit = config.model_auto_compact_token_limit == null;
   const mcpServers = config.mcp_servers;
+  if (mcpServers == null) return { ...NO_CODEX_MCP_SERVER_NAMES, defaultCompactLimit, config }; // Fork: issue 3229
   if (mcpServers === null || typeof mcpServers !== "object")
     return { ...NO_CODEX_MCP_SERVER_NAMES, defaultCompactLimit };
   // Codex splits config override keys on every dot.
@@ -1917,6 +1922,7 @@ function codexMcpServerNames(config: {
     ),
     all: entries.map(([name]) => name),
     defaultCompactLimit,
+    config, // Fork: issue 3229
   };
 }
 
@@ -1929,6 +1935,8 @@ function codexThreadRuntimeParams(input: {
   readonly reasoningEffort?: string | undefined;
   readonly backgroundCompaction: boolean;
   readonly lateBackgroundCompaction: boolean;
+  /** Fork: issue 3229, every tool server asks (Supervised), these plugins' too. */
+  readonly asks: CodexSupervisedMcp.Asks;
 }): {
   readonly cwd?: string;
   readonly model?: string;
@@ -2030,6 +2038,8 @@ function codexThreadRuntimeParams(input: {
               config: tools.disabledSkills.map((name) => ({ name, enabled: false })),
             },
           }),
+      // Fork: issue 3229, over the entries above
+      ...CodexSupervisedMcp.over(mcpServerConfig, input.mcpServerNames?.config, input.asks),
     },
   };
 }
@@ -2567,6 +2577,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         let compactionKeepsAdditionalContext = false;
         let supportsRestartSteerReceipts = false;
         let supportsCompactionThreshold = false;
+        const supervisedMcp = CodexSupervisedMcp.make(client, input); // Fork: issue 3229
         // Older Codex drops client developer messages during compaction but only resends additionalContext
         // when it changes. Restore after turn/completed: items injected mid-turn make the turn sample again.
         const restoreAdditionalContext = Effect.fn("CodexAdapter.restoreAdditionalContext")(
@@ -2656,6 +2667,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               );
             const version = userAgent && /\/(\S+)/u.exec(userAgent)?.[1];
             const parsedVersion = version ? parseSemver(version) : null;
+            supervisedMcp.version(parsedVersion); // Fork: issue 3229
             if (parsedVersion) {
               compactionKeepsAdditionalContext =
                 parsedVersion.major > 0 || parsedVersion.minor >= 171;
@@ -9158,6 +9170,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             Effect.tap(() =>
               Effect.sync(() => {
                 archivedThreads.delete(threadId);
+                // Fork: issue 3229, an in-place resume keeps the asks the thread has
+                if (!loadedConfig.has(threadId))
+                  supervisedMcp.loaded(threadId, params.config, mcpServerNames.config);
                 recordLoad(
                   threadId,
                   mcpServerNames,
@@ -9270,12 +9285,30 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   backgroundCompaction: asyncCompaction,
                   lateBackgroundCompaction: supportsCompactionThreshold,
                   threadId: turnInput.threadId,
+                  asks: supervisedMcp.asks(turnInput.threadId, turnInput.runtimePolicy, threadId), // Fork: issue 3229
                   mcpSession,
                   mcpServerNames,
                   reasoningEffort: codexReasoningEffort(models, turnInput.modelSelection),
                 }),
               }).pipe(withAppServerDeadline("thread/resume"));
             }
+            // Fork: issue 3229, the thread's servers ask exactly when this turn is in Supervised
+            const askTurn = { threadId, turnInput, config, mcpSession };
+            const askNames = mcpServerNames ?? NO_CODEX_MCP_SERVER_NAMES;
+            const askEffort = codexReasoningEffort(models, turnInput.modelSelection);
+            const askLate = { lateBackgroundCompaction: supportsCompactionThreshold };
+            const askCompaction = { backgroundCompaction: asyncCompaction, ...askLate };
+            const askThread = { ...askCompaction, threadId: turnInput.threadId, mcpSession };
+            const askLoad = { ...askThread, mcpServerNames: askNames, reasoningEffort: askEffort };
+            const askParams = (asks: CodexSupervisedMcp.Asks) =>
+              codexThreadRuntimeParams({ ...askLoad, asks });
+            const askResume = (asks: CodexSupervisedMcp.Asks) =>
+              resumeNativeThread(threadId, askNames, { excludeTurns: true, ...askParams(asks) });
+            const askForget = Effect.sync(() => loadedConfig.delete(threadId));
+            const askUnload = Effect.andThen(unsubscribeNativeThread(threadId), askForget);
+            const askReload = (asks: CodexSupervisedMcp.Asks) =>
+              withAppServerDeadline("thread/resume")(Effect.andThen(askUnload, askResume(asks)));
+            yield* supervisedMcp.beforeTurn(askTurn, askReload);
             const turnStartParams = yield* buildCodexTurnStartParams({
               cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
               models,
@@ -9287,6 +9320,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               agentFeedback: turnInput.agentFeedback ?? "off",
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
+              handsOn: mcpSession?.handsOn === true,
               homeWidgetsAvailable: Option.exists(
                 yield* Effect.serviceOption(FeatureFlags.FeatureFlags),
                 (flags) => flags.homeWidgets,
@@ -9734,6 +9768,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                       backgroundCompaction,
                       lateBackgroundCompaction: supportsCompactionThreshold,
                       threadId: providerThread.appThreadId,
+                      asks: supervisedMcp.asksAgain(providerThread.appThreadId, threadId), // Fork: issue 3229
                       mcpSession,
                       mcpServerNames,
                     }),
@@ -9937,6 +9972,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                       mcpServerNames,
                       modelSelection: threadInput.modelSelection,
                       runtimePolicy: threadInput.runtimePolicy,
+                      asks: supervisedMcp.asks(threadInput.threadId, threadInput.runtimePolicy), // Fork: issue 3229
                       reasoningEffort: codexReasoningEffort(models, threadInput.modelSelection),
                     }),
                     threadSource: IdAllocator.isDelegatedTaskThread(threadInput.threadId)
@@ -9954,8 +9990,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                         );
                       }),
                     ),
+                    // Fork: issue 3229
+                    Effect.tap(supervisedMcp.started(threadInput, mcpServerNames, mcpSession)),
                   ),
               ),
+              Effect.retry({ times: 1, while: CodexSupervisedMcp.codexStartsAgain }), // Fork: issue 3229
               Effect.tap((response) => {
                 appThreadByNativeThread.set(response.thread.id, threadInput.threadId);
                 return reportStartupPhase().pipe(
@@ -9996,6 +10035,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   backgroundCompaction: asyncCompaction,
                   lateBackgroundCompaction: supportsCompactionThreshold,
                   threadId: appThreadId,
+                  asks: supervisedMcp.asks(appThreadId, threadInput.runtimePolicy, nativeThreadId), // Fork: issue 3229
                   mcpSession: yield* readMcpSession(appThreadId),
                   mcpServerNames,
                   ...(threadInput.modelSelection === undefined
@@ -11348,6 +11388,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     backgroundCompaction: asyncCompaction,
                     lateBackgroundCompaction: supportsCompactionThreshold,
                     threadId: threadInput.providerThread.appThreadId,
+                    asks: supervisedMcp.asksAgain(threadInput.providerThread.appThreadId, threadId), // Fork: issue 3229
                     mcpSession: yield* readMcpSession(threadInput.providerThread.appThreadId),
                     mcpServerNames,
                   }),
@@ -11397,6 +11438,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               const mcpServerNames = yield* readMcpServerNames(threadInput.runtimePolicy?.cwd);
               const forkBackgroundCompaction = yield* backgroundCompactionEnabled;
               const mcpSession = yield* mcpSessions.read(threadInput.targetThreadId);
+              // Fork: issue 3229
+              const forkPolicy = threadInput.runtimePolicy;
+              const asks = supervisedMcp.asks(threadInput.targetThreadId, forkPolicy);
               const fork = client.request("thread/fork", {
                 threadId,
                 excludeTurns: true,
@@ -11405,6 +11449,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   backgroundCompaction: forkBackgroundCompaction,
                   lateBackgroundCompaction: supportsCompactionThreshold,
                   threadId: threadInput.targetThreadId,
+                  asks, // Fork: issue 3229
                   mcpSession,
                   mcpServerNames,
                   ...(threadInput.modelSelection === undefined
@@ -11444,6 +11489,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     }),
                 ),
               );
+              // Fork: issue 3229
+              supervisedMcp.forked(response.thread.id, mcpServerNames.config, asks, mcpSession);
               recordLoad(
                 response.thread.id,
                 mcpServerNames,

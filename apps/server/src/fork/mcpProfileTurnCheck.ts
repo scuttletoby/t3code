@@ -39,7 +39,7 @@ type TurnIds = Pick<
  * access: a spread would freeze a getter (ACP, Pi and OpenCode v2 replace `providerSession` as the
  * session changes). Over an empty target, so a frozen `source` or a prototype method still works.
  */
-const withOverrides = <T extends object>(source: T, overrides: Partial<T>): T => {
+export const withOverrides = <T extends object>(source: T, overrides: Partial<T>): T => {
   const overridden = (key: PropertyKey): key is keyof T => Object.hasOwn(overrides, key);
   return new Proxy({} as T, {
     get: (_, key) => (overridden(key) ? overrides[key] : Reflect.get(source, key, source)),

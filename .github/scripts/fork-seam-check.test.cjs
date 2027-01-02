@@ -4565,7 +4565,7 @@ test("fork-checks checks fork lines counted from upstream on main's full history
   assert.equal(tipFetch.length, 1);
   assert.doesNotMatch(tipFetch[0], /--depth/);
   assert.deepEqual(runs(read("fork-tests.yml")), [
-    '        run: node .github/scripts/fork-seam-check.cjs --config-ref "$SEAM_REF" --no-upstream HEAD^1 HEAD',
+    '        run: node .github/scripts/fork-seam-check.cjs --config-ref "$SEAM_REF" ${MAIN_SHA:+--approvals-ref "$MAIN_SHA"} --no-upstream HEAD^1 HEAD',
   ]);
   // Fork tests full calls it.
   assert.match(
@@ -5171,4 +5171,68 @@ process.on("exit", () => process.stderr.write("GIT_CALLS " + n + "\\n"));`,
       fs.rmSync(counter, { force: true });
     }
   });
+});
+
+// .github/fork-schema-approvals.json on main: one exact edit of a migration may take upstream lines out.
+test("only an approved edit, read from main's list, lets a migration's upstream lines go", () => {
+  const FILE = "apps/server/src/persistence/Migrations/001_A.ts";
+  const OLD = 'import { KEY } from "../key.ts";\nexport const ddl = `INDEX ${KEY}`;\n';
+  const NEW = "export const ddl = `INDEX id`;\n";
+  const [LINE] = NEW.split("\n");
+  const entry = { why: "test", added: [LINE] };
+  const gone = /001_A\.ts: \d upstream lines? deleted, moved or re-indented by this change/;
+  withRepo(({ git, commit, run }) => {
+    const blob = (rev) => git("rev-parse", `${rev}:${FILE}`).trim();
+    const start = commit({ [FILE]: OLD, ...seams({ files: {} }) }, "main");
+    const edit = { [FILE]: NEW, ...seams({ files: { [FILE]: entry } }) };
+    const head = commit(edit, "the edit");
+    const approvals = JSON.stringify({
+      approvals: [{ file: FILE, old: blob(start), new: blob(head), why: "same index" }],
+    });
+    const list = { ".github/fork-schema-approvals.json": approvals };
+    const main = commit(list, "main with the approval");
+    const light = (base, tip, ...ref) =>
+      run("--config-ref", tip, ...ref, "--no-upstream", base, tip);
+    const approved = ["--approvals-ref", main];
+    const on = (base, files) => {
+      git("checkout", "-q", "-f", "--detach", base);
+      return commit(files, "a change");
+    };
+
+    const passed = light(start, head, ...approved);
+    assert.equal(passed.status, 0, passed.stderr);
+    assert.match(passed.stdout, /Approved edit .*001_A\.ts: same index/);
+
+    const otherOld = on(start, { [FILE]: `${OLD}// more\n` });
+    const ownList = on(start, { ...edit, ...list });
+    const refused = {
+      "another new text": light(start, on(start, { ...edit, [FILE]: `${LINE}\n\n` }), ...approved),
+      "another old text": light(otherOld, on(otherOld, edit), ...approved),
+      "no list, as a stacked pull request": light(start, head),
+      "a list only in the pull request": light(start, ownList, "--approvals-ref", start),
+      "a list only in the stacked pull request": light(start, ownList),
+    };
+    for (const [label, result] of Object.entries(refused)) {
+      assert.equal(result.status, 1, `${label}: ${result.stdout}${result.stderr}`);
+      assert.match(result.stderr, gone, label);
+      assert.doesNotMatch(result.stdout, /Approved edit/, label);
+    }
+    // The fork's line still needs its entry, and a malformed list stops the run.
+    const unlistedLine = light(start, on(start, { [FILE]: NEW }), ...approved);
+    assert.equal(unlistedLine.status, 1, unlistedLine.stdout);
+    assert.match(unlistedLine.stderr, /001_A\.ts: upstream file with 1 fork line but no entry/);
+    const bad = on(start, { ".github/fork-schema-approvals.json": "{}" });
+    const stopped = light(start, head, "--approvals-ref", bad);
+    assert.equal(stopped.status, 3, stopped.stdout);
+    assert.match(stopped.stderr, /fork-schema-approvals\.json at \S+ cannot be read: no approvals/);
+  });
+  // On the light lane --config-ref is the pull request's own head, so the approvals have a ref of their own.
+  const workflow = fs.readFileSync(
+    path.join(REPO_ROOT, ".github/workflows/fork-tests.yml"),
+    "utf8",
+  );
+  assert.equal(
+    workflow.match(/^ {10}MAIN_SHA: \$\{\{ needs\.changes\.outputs\.tested_main \}\}$/gm).length,
+    3,
+  );
 });

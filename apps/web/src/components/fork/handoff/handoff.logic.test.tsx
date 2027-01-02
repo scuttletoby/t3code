@@ -207,7 +207,7 @@ describe("handoff minimap preview (HO5)", () => {
       freshContext: true,
     });
     const retry = minimapRow({
-      id: `handoff:${threadId}:run-7:retry1`,
+      id: `handoff:${threadId}:run-7:turn:loud:retry1`,
       text: handoffText,
       runId: "run-9",
       freshContext: true,

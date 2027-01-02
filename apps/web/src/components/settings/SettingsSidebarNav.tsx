@@ -1,3 +1,4 @@
+import { BrowseSubjects, SubjectList, useResultRow, useSubject } from "./fork/subjects/navigation";
 import {
   lazy,
   Suspense,
@@ -150,6 +151,8 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const navArea = workspaceAreaProps("settings-nav", 0, gt`Settings sections`);
   const navigate = useNavigate();
   const preloadSection = useSettingsSectionPrefetch();
+  const subject = useSubject(pathname);
+  const resultRow = useResultRow();
   const currentHash = useLocation({ select: (location) => location.hash });
   const activePath = SETTINGS_DETAIL_PAGE_PARENTS[pathname] ?? pathname;
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -157,6 +160,8 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const [query, setQuery] = useState("");
   // Below md the nav is an icon rail; searching expands it over the page.
   const [compactSearchOpen, setCompactSearchOpen] = useState(false);
+  const showSubjects = () => setCompactSearchOpen(true);
+  const closeSubjects = () => setCompactSearchOpen(false);
   const isNarrow = useMediaQuery("(width < 48rem)");
   const [activeResultIndex, setActiveResultIndex] = useState(0);
   const [scrollActiveResult, setScrollActiveResult] = useState(true);
@@ -309,6 +314,8 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
     <nav
       {...navArea}
       role="navigation"
+      data-subjects={subject ?? undefined}
+      data-compact-open={compactSearchOpen || undefined}
       onKeyDown={handleNavKeyDown}
       onBlur={(event) => {
         if (!isSearching && !event.currentTarget.contains(event.relatedTarget)) {
@@ -440,6 +447,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                             {m(SETTINGS_SECTION_LABELS[item.to])}
                           </span>
                         }
+                        {...(subject && resultRow(item))}
                       />
                     </SidebarMenuButton>
                   </SidebarMenuItem>
@@ -449,6 +457,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
               <div className="flex flex-col gap-4">
                 {compactSearchOpen ? null : (
                   <SidebarMenu className="md:hidden">
+                    {subject && <BrowseSubjects open={showSubjects} />}
                     <SidebarMenuItem>
                       <SidebarMenuButton
                         ref={compactSearchButtonRef}
@@ -512,9 +521,11 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                       </SidebarMenu>
                     );
                   })}
+                  {subject && <SubjectList active={subject} close={closeSubjects} />}
                   {navGroups.map((group, index) => (
                     <div
                       key={group.heading}
+                      hidden={Boolean(subject)}
                       className="flex flex-col gap-1 max-md:border-t max-md:border-sidebar-border max-md:pt-4 max-md:first:border-t-0 max-md:first:pt-0"
                     >
                       <h3

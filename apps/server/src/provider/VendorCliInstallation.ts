@@ -1,3 +1,4 @@
+import * as Codex from "../fork/codexInstall.ts";
 import { ProviderDriverKind, type ProviderInstallState } from "@t3tools/contracts";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -194,6 +195,7 @@ export const make = Effect.fn("VendorCliInstallation.make")(function* (
       Effect.provideService(Path.Path, path),
     );
     if (executablePath === null) return yield* missing();
+    if (driver === "codex") return yield* Codex.verify(executablePath, env, home, spawner, failure);
     const spawn = yield* resolveSpawnCommand(executablePath, ["--version"], { env });
     const output = yield* Effect.gen(function* () {
       const child = yield* spawner.spawn(
@@ -251,6 +253,7 @@ export const make = Effect.fn("VendorCliInstallation.make")(function* (
       return Number(yield* child.exitCode);
     }).pipe(
       Effect.scoped,
+      Effect.tap(Codex.checkDownload(driver, platform, options.scriptCommand, failure)),
       Effect.timeoutOrElse({
         duration: SCRIPT_TIMEOUT,
         orElse: () =>

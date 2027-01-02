@@ -162,7 +162,7 @@ const PendingRequestTool = Tool.make("t3_pending_request", {
     ...ForkApprovals.parameterFields, // Fork: task approvals
   }),
   success: Schema.Union([
-    ForkApprovals.ListSuccess, // Fork: task approvals
+    ForkApprovals.ForkSuccess, // Fork: task approvals
     Schema.Struct({ requestIds: Schema.Array(RuntimeRequestId) }),
     Schema.Struct({ requestId: RuntimeRequestId, questions: Schema.Array(question) }),
     OrchestrationV2DispatchCommandResult,

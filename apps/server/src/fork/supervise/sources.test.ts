@@ -245,6 +245,27 @@ describe("supervisor sources", () => {
       [],
     );
     assert.deepStrictEqual(keys({ ...parts, reads: [{ reader: "p", task: "t", at: 2_000 }] }), []);
+    // A child in a linked environment: its run ended when its task did.
+    const linked = {
+      threads: [thread("p")],
+      tasks: [
+        task("t", {
+          child: null,
+          remote: { environmentId: "mac", threadId: "c", runId: "c-r1" },
+          delivery: "pending",
+          result: true,
+          endedAt: 1_000,
+        }),
+      ],
+    };
+    assert.deepStrictEqual(
+      keys({ ...linked, reads: [{ reader: "p", thread: "c", at: 999 }] }),
+      owed,
+    );
+    assert.deepStrictEqual(
+      keys({ ...linked, reads: [{ reader: "p", thread: "c", at: 1_000 }] }),
+      [],
+    );
   });
 
   it("judges an alarmed PR by the head the forge shows now, not the stored watch", () => {

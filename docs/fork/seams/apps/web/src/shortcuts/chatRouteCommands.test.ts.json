@@ -1,0 +1,12 @@
+{
+  "added": [
+    "// Fork: check the global action first, then the current-project shortcut.",
+    "if (!scenario.picker && scenario.command === \"chat.new\") {",
+    "expect(openPicker).toHaveBeenCalledExactlyOnceWith({ open: \"new-thread-in\" });",
+    "expect(startLocal).toHaveBeenCalledTimes(0);",
+    "openPicker.mockClear();",
+    "commands[\"chat.newLocal\"]!(event);",
+    "} // End the global action check."
+  ],
+  "why": "Covers the global project picker and project-local quick creation."
+}

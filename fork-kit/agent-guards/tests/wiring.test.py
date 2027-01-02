@@ -7,12 +7,15 @@ is read or changed.
 
   python3 -I -B fork-kit/agent-guards/tests/wiring.test.py
 """
-import io, json, os, shutil, subprocess, sys, tempfile, unittest
+import io, json, os, shutil, stat, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
 from guards_fixture import wiring  # noqa: E402
-from agent_guards import check, issuedup, leak  # noqa: E402
+from agent_guards import check, issuedup, jobrules, leak  # noqa: E402
+
+RUNS_JOBS = jobrules.runs_jobs
 
 BASH = {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'tool_input': {'command': 'ls'}, 'session_id': 's'}
 STAND_IN = '''import runpy, sys
@@ -68,6 +71,9 @@ class Entries(unittest.TestCase):
                                  ('PreToolUse', 'Bash', [60]), ('PreToolUse', 'Read', [60]),
                                  ('PreToolUse', '', [60]), ('PostToolUse', '', [60]),   # overseer-guard
                                  ('PostToolUseFailure', '', [60]),
+                                 ('PostToolUseFailure', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),
+                                 ('PermissionDenied', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),
+                                 ('PostToolBatch', '', [60]), ('Stop', '', [60]), ('SessionEnd', '', [60]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),
                                  ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [60]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),   # budgeted-files-guard
@@ -462,10 +468,17 @@ class Command(unittest.TestCase):
     """bin/agent-guards as a module: root is this test's user (ROOT_UID)."""
 
     def setUp(self):
+        # not this machine's own heavy: with one that runs jobs, a missing machine file is a problem (#3444)
+        no_jobs = mock.patch.object(jobrules, 'runs_jobs', lambda *a, **k: (False, 'a test'))
+        no_jobs.start()
+        self.addCleanup(no_jobs.stop)
         self.cli = load_cli()
         self.tmp = tempfile.mkdtemp(prefix='agent-guards-cli-')
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.cli.ROOT_UID = os.geteuid()
+        self.cli.subprocess = mock.Mock(SubprocessError=subprocess.SubprocessError)
+        self.sudo = self.cli.subprocess.run.return_value
+        self.sudo.returncode, self.sudo.stdout, self.sudo.stderr = 0, '(root) ALL', ''
         self.machine = fx.own_machine(self.tmp)   # not the machine's own pattern file
         fx.use_machine(self.machine)
 
@@ -502,6 +515,44 @@ class Command(unittest.TestCase):
             self.cli.read_settings(link)
         self.cli.ROOT_UID = os.geteuid() + 1          # not root: the user's own file, as it is
         self.assertEqual(self.cli.read_settings(os.path.join(self.tmp, 'w.json')), '{"hooks": {}}')
+
+    def test_sudo_warns_unless_every_passwordless_rule_is_narrow(self):
+        helper = '/usr/local/sbin/site-helper'
+        prefix = '(root) NOPASSWD: '
+        self.cli.grp = mock.Mock()
+        self.cli.grp.getgrnam.side_effect = KeyError
+        self.cli.pwd = mock.Mock()
+        self.cli.pwd.getpwnam.return_value.pw_uid = 99
+        modes = {helper: stat.S_IFREG | 0o755}
+
+        def entry(path):
+            kind = stat.S_IFREG if path.startswith('/usr/local/bin/') else stat.S_IFDIR
+            return mock.Mock(st_uid=self.cli.ROOT_UID, st_mode=modes.get(path, kind | 0o755))
+
+        with mock.patch.object(os, 'lstat', entry):
+            for args in (' status', ' ""', ' on, ' + helper + ' off'):
+                self.sudo.stdout = prefix + helper + args + '\n    (ghrun) NOPASSWD: /usr/local/libexec/gh-apps/gh-as'
+                self.assertEqual(self.cli.root_ways('agent'), [])
+            for command in ('ALL', '/bin/sh -i', '/usr/local/bin/python3.12 -', '/usr/local/bin/vim secret',
+                            helper, helper + ' *', helper + ' [a-z]', helper + ' on, ALL', 'ALIAS', 'SETENV: ' + helper):
+                with self.subTest(command=command):
+                    self.sudo.stdout = prefix + helper + ' on\n' + prefix + command
+                    self.assertTrue(self.cli.root_ways('agent'))
+            self.sudo.stdout = prefix + helper + ' secret'
+            for path, mode in ((helper, stat.S_IFREG | 0o775), (helper, stat.S_IFLNK | 0o777),
+                               ('/usr/local', stat.S_IFDIR | 0o777)):
+                with mock.patch.dict(modes, {path: mode}):
+                    warnings = self.cli.root_ways('agent')
+                    self.assertTrue(warnings)
+                    self.assertNotIn('secret', str(warnings))
+            with mock.patch.object(os, 'lstat', side_effect=OSError('secret')):
+                warnings = self.cli.root_ways('agent')
+                self.assertTrue(warnings)
+                self.assertNotIn('secret', str(warnings))
+            self.sudo.stdout = '(ALL : ALL) NOPASSWD: ALL'
+            self.assertTrue(self.cli.root_ways('agent'))
+            self.sudo.stdout, self.sudo.returncode = '', 1
+            self.assertTrue(self.cli.root_ways('agent'))
 
     def test_self_check_names_links_and_root_ways(self):
         self.cli.root_ways = lambda user: [f'{user} is in the docker group (a container can write any root file)']
@@ -578,6 +629,66 @@ class Command(unittest.TestCase):
             code = self.cli.self_check(fx.BIN, os.path.join(self.tmp, 'none.json'), self.tmp)
         self.assertEqual(code, 1)
         self.assertIn("PROBLEM: machine file: agent-guards: unknown key 'gardener'", out.getvalue())
+
+    def test_self_check_and_the_job_rules(self):
+        """#3444: with a heavy that runs jobs, a job rule the kit's example has on and the machine file leaves out is a
+        problem (also in an old, empty or missing file), true and false are decisions; with one that only answers
+        facts, a rule left out is fine and one that is on is refused."""
+        import contextlib
+        self.addCleanup(fx.use_machine, fx.NO_MACHINE)
+        jobrules.runs_jobs = RUNS_JOBS
+        systemd = mock.patch.object(jobrules, 'SYSTEMD', self.tmp)   # a CI container has none
+        systemd.start()
+        self.addCleanup(systemd.stop)
+        heavy = os.path.join(self.tmp, 'heavy')
+        runs, facts_only = '#!/bin/sh\necho \'{"inHeavy": false}\'\n', '#!/bin/sh\necho "heavy: no cgroup" >&2\nexit 1\n'
+        on, off = dict.fromkeys(jobrules.JOBS, True), dict.fromkeys(jobrules.JOBS, False)
+        old = {'ruleGuard': {'testJobs': True, 'renderJobs': True}}   # from before typecheckJobs
+        none, every = 'missing', ['testJobs', 'typecheckJobs', 'renderJobs']
+        for name, says, section, want in (
+                ('old file', runs, old, ['typecheckJobs']), ('empty section', runs, {}, every),
+                ('no section', runs, None, every), ('no file', runs, none, every),
+                ('left out, a heavy from before the question', '#!/bin/sh\nexit 127\n', {}, every),
+                ('off on purpose', runs, {'ruleGuard': off}, []), ('on', runs, {'ruleGuard': on}, []),
+                ('left out, facts only', facts_only, {}, []), ('off, facts only', facts_only, {'ruleGuard': off}, []),
+                ('on, facts only', facts_only, old, 'refused')):
+            with self.subTest(name):
+                with open(heavy, 'w') as f:
+                    f.write(says)
+                os.chmod(heavy, 0o755)
+                fx.use_machine(fx.NO_MACHINE if section == none else fx.machine_file(self.tmp, section))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), mock.patch.dict(os.environ, {'PATH': f'{self.tmp}:/usr/bin:/bin'}), \
+                        mock.patch.object(os, 'geteuid', lambda: 1000):
+                    self.cli.self_check(fx.BIN, os.path.join(self.tmp, 'none.json'), self.tmp)
+                said = [li for li in out.getvalue().splitlines() if li.startswith('PROBLEM: machine file: ruleGuard.')]
+                if want == 'refused':
+                    self.assertEqual(len(said), 1, said)
+                    self.assertIn('ruleGuard.testJobs, ruleGuard.renderJobs cannot be on here', said[0])
+                else:
+                    self.assertEqual([li.split('ruleGuard.')[1].split(' ')[0] for li in said], want)
+
+    def test_compare_names_the_rules_one_machine_file_lacks(self):
+        """#3444: a host move compares the two files: rules apart from host facts, names only; exit 1 while a rule of the
+        other file is missing here."""
+        self.addCleanup(fx.use_machine, fx.NO_MACHINE)
+        other = os.path.join(self.tmp, 'other.json')
+        with open(other, 'w') as f:
+            json.dump({'version': 1, 'agent-guards': {'ruleGuard': {'testJobs': True, 't3Binaries': ['/opt/old/t3']}},
+                       'heavy': {'disk': {'floorGb': 25}, 'sweep': {'stop': False}}}, f)
+        fx.use_machine(fx.machine_file(self.tmp, {'ruleGuard': {'renderJobs': False}}))
+        said = []
+        self.assertEqual(jobrules.compare(other, said.append), 1)
+        self.assertEqual(said, [
+            'Rules missing here:', '  agent-guards.ruleGuard.testJobs', '  heavy.sweep.stop',
+            f'Rules missing in {other}:', '  agent-guards.ruleGuard.renderJobs',
+            'Host facts missing here:', '  agent-guards.ruleGuard.t3Binaries', '  heavy.disk.floorGb',
+            f'Host facts missing in {other}:', '  none'])
+        fx.use_machine(fx.machine_file(self.tmp, text=open(other).read()))
+        self.assertEqual(jobrules.compare(other, said.append), 0)
+        fx.use_machine(fx.NO_MACHINE)                                     # no file here yet: every rule is missing
+        self.assertEqual(jobrules.compare(other, said.append), 1)
+        self.assertEqual(jobrules.compare(other + '.none', said.append), 2)
 
 
 if __name__ == '__main__':

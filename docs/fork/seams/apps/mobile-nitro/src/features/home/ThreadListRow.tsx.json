@@ -1,0 +1,8 @@
+{
+  "why": "A thread row's long-press menu gets the Role entry, the same as on the web (#3308; fork/threadRoles/forkThreadRoleMenu.ts): one import, the entry and its pick.",
+  "added": [
+    "import * as ForkRoles from \"../../fork/threadRoles/forkThreadRoleMenu.ts\"; // Fork (thread roles)",
+    "if (ForkRoles.runIfForkRolePick(thread, id)) return; // Fork (thread roles)",
+    "ForkRoles.addForkRoleEntry(menu, thread); // Fork (thread roles)"
+  ]
+}

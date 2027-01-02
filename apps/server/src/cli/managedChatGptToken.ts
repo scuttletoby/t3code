@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import * as Protocol from "../provider/CodexManagedTokenProtocol.ts";
+import { requirePipeProof } from "@t3tools/shared/desktopAppControl"; // Fork
 
 const decodeArguments = Schema.decodeUnknownEffect(
   Schema.Tuple([
@@ -10,6 +11,7 @@ const decodeArguments = Schema.decodeUnknownEffect(
     Protocol.Request.fields.instanceId,
     Protocol.Request.fields.environmentId,
     Protocol.Request.fields.profileKey,
+    Schema.NonEmptyString, // Fork: the listener's key (fork/tokenPipeKey.ts)
   ]),
 );
 const encodeRequest = Schema.encodeSync(Schema.fromJsonString(Protocol.Request));
@@ -26,6 +28,7 @@ export async function runManagedChatGptTokenCli(args: ReadonlyArray<string>): Pr
       (socket) => Effect.sync(() => socket.destroy()),
     );
     socket.on("error", () => {});
+    requirePipeProof(socket, args[4]!); // Fork: nothing is sent before the listener proves it.
     socket.once("connect", () =>
       socket.write(encodeRequest({ version: 1, instanceId, environmentId, profileKey }) + "\n"),
     );

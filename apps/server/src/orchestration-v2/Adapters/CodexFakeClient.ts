@@ -505,6 +505,9 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
       }
       case "thread/name/set":
         return Effect.succeed({});
+      // Fork: issue 3229, each turn in Supervised lists the thread's tool servers
+      case "mcpServerStatus/list":
+        return Effect.succeed({ data: [], nextCursor: null }); // Fork: issue 3229
       case "thread/unsubscribe":
         return Effect.succeed({ status: "notLoaded" });
       case "thread/unarchive":

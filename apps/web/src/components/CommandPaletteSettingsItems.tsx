@@ -1,3 +1,4 @@
+import { useResultSubject } from "./settings/fork/subjects/navigation"; // Fork
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { composerRequiresModifier } from "@t3tools/client-runtime/composer-shortcut-context";
 import { useAtomValue } from "@effect/atom-react";
@@ -26,6 +27,7 @@ export function useCommandPaletteSettingsItems(
   searching: boolean,
 ): ReadonlyArray<CommandPaletteActionItem> {
   const messages = useMessages();
+  const subjectOf = useResultSubject(); // Fork
   const navigate = useNavigate();
   const pathname = useLocation({ select: (location) => location.pathname });
   const availableSettingsSearchItems = useAvailableSettingsSearchItems();
@@ -47,6 +49,7 @@ export function useCommandPaletteSettingsItems(
     title: messages(item.title),
     // The group is already headed "Settings"; the row names only its section.
     description: messages(SETTINGS_SECTION_LABELS[item.to]),
+    ...(subjectOf(item) && { description: subjectOf(item)!.name }), // Fork
     ...(item.secondary ? { secondary: true } : {}),
     ...(item.keybindingCommand
       ? {

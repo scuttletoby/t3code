@@ -1,3 +1,22 @@
+import { FORK_SETTINGS_SEARCH_ITEMS } from "../forkSettingsSearchItems";
+import {
+  showBlock,
+  showRow,
+  subjectFor,
+  subjectIds,
+  subjects,
+  unknownAnchor,
+} from "./subjects/places";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  EnvironmentId,
+  ForkClientSettingsFields,
+} from "@t3tools/contracts";
+import { changedDeviceExtras, deviceExtraDefaults, deviceOnlyScope } from "./deviceRestore";
+import { failedTargetsOnly } from "./scopedSaveFailure";
+import { planScopedSettingsPatch } from "../scopedSettings";
+import { resolveSettingsScope } from "../settingsScope";
+
 import { ServerSettings } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
@@ -95,5 +114,80 @@ describe("subRowResetValue", () => {
   it("is null when the fields already match", () => {
     const value = fromFile({ handoff: { sizeTokens: 90_000 } }).handoff;
     expect(subRowResetValue("handoff", value, { ...value }, ["sizeTokens"])).toBeNull();
+  });
+});
+it("restores device preferences without carrying computer or project values", () => {
+  const keys = Object.keys(ForkClientSettingsFields) as Array<
+    keyof typeof ForkClientSettingsFields
+  >;
+  const changed = { ...DEFAULT_CLIENT_SETTINGS };
+  for (const key of keys) changed[key] = !DEFAULT_CLIENT_SETTINGS[key];
+  const mixed = {
+    language: "en",
+    defaultRuntimeMode: "full-access" as const,
+    enableAgentBrowserAccess: true,
+  };
+  const plan = planScopedSettingsPatch(
+    deviceOnlyScope.scope,
+    deviceOnlyScope.environments,
+    { ...mixed, ...deviceExtraDefaults },
+    deviceOnlyScope,
+  );
+  expect(plan.serverWrites).toEqual([]);
+  const patch = plan.clientPatch;
+  expect(changedDeviceExtras(changed)).toHaveLength(keys.length);
+  expect(changedDeviceExtras({ ...changed, ...patch })).toEqual([]);
+  expect(patch).toEqual({
+    language: "en",
+    ...Object.fromEntries(keys.map((key) => [key, DEFAULT_CLIENT_SETTINGS[key]])),
+  });
+});
+
+it("replans just the failed computers and never replays a device change", () => {
+  const machines = ["one", "two"].map((label) => ({
+    environmentId: EnvironmentId.make(label),
+    label,
+    connection: { phase: "connected" as const },
+    serverConfig: { settings: fromFile({}) },
+  }));
+  const scope = resolveSettingsScope({}, [], machines);
+  const retry = failedTargetsOnly(
+    (current) => planScopedSettingsPatch(scope, current, { language: "en", defaultAutoPull: true }),
+    new Set([machines[1]!.environmentId]),
+  );
+  expect(retry(machines).serverWrites.map((entry) => entry.label)).toEqual(["two"]);
+  expect(retry(machines).hasClientWrite).toBe(false);
+  expect(retry([]).serverWrites).toEqual([]);
+});
+
+describe("settings subjects", () => {
+  it("round trips each subject through an old address and keeps fork search targets on their owning page", () => {
+    for (const id of subjectIds) {
+      const [, , path, hash] = subjects[id];
+      expect(subjectFor(path, hash)).toBe(id);
+    }
+    for (const { id, to } of FORK_SETTINGS_SEARCH_ITEMS) {
+      expect(unknownAnchor(to, id), id).toBe(false);
+      if (to !== "/settings/fork") continue;
+      const owners = subjectIds.filter((subject) => showRow({ subject, source: "fork" }, id));
+      expect(owners, id).toEqual([subjectFor(to, id)]);
+    }
+    expect(subjectFor("/settings/fork", "")).toBe("help");
+    expect(subjectFor("/settings/general/", "#thread-notifications")).toBe("alerts");
+    expect(subjectFor("/settings/threads", "default-model")).toBe("accounts");
+    expect(subjectFor("/settings/fork", "update-command")).toBe("upkeep");
+  });
+
+  it("keeps a new or unnamed row with one block, even on a split page", () => {
+    for (const block of ["display", "notifications", "new-section"]) {
+      for (const id of ["new-setting", ""]) {
+        const owners = subjectIds.filter((subject) => {
+          const part = { subject, source: "general" as const, block };
+          return showBlock(part, block) && showRow(part, id);
+        });
+        expect(owners, block).toEqual([block === "notifications" ? "alerts" : "look"]);
+      }
+    }
+    expect(unknownAnchor("/settings/general", "new-setting")).toBe(true);
   });
 });

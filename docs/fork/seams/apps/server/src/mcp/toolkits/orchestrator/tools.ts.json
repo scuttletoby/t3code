@@ -1,7 +1,9 @@
 {
-  "why": "t3_background_wait's result may carry the \"ended\" field: tasks that had already ended, with their status and summary (fork/backgroundWait.ts, #1094, F7). Additions only.",
+  "why": "t3_background_wait's result may carry the \"ended\" field: tasks that had already ended, with their status and summary (fork/backgroundWait.ts, #1094, F7). Additions only. t3_thread_send may answer that the server holds the message (fork/heldMessages.ts, #2778).",
   "added": [
     "import * as BackgroundWait from \"../../../fork/backgroundWait.ts\"; // Fork: background wait (F7)",
-    ".setSuccess(BackgroundWait.Success) // Fork: background wait (F7)"
+    ".setSuccess(BackgroundWait.Success) // Fork: background wait (F7)",
+    "import * as HeldMessages from \"../../../fork/heldMessages.ts\"; // Fork: agent slots",
+    ".setSuccess(HeldMessages.SendAnswer) // Fork: agent slots"
   ]
 }

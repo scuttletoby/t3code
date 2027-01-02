@@ -1,4 +1,5 @@
 !include "StrFunc.nsh"
+!include "forkInstaller.nsh"
 !ifdef BUILD_UNINSTALLER
   ${UnStrRep}
   !define T3StrRep '${UnStrRep}'

@@ -4,6 +4,7 @@
  * dispatch read. No orchestration imports, so the settings file can use it. Docs: assistant.md.
  */
 import {
+  ASSISTANT_KEEPER_THREAD_IDS,
   assistantHomeIsElsewhere,
   DEFAULT_MODEL_BY_PROVIDER,
   isProviderAvailable,
@@ -15,7 +16,7 @@ import {
   type ServerProvider,
   type ServerSettings,
   type ServerSettingsPatch,
-  ThreadId,
+  type ThreadId,
   threadRoleProblem,
   type ThreadRoleSubject,
 } from "@t3tools/contracts";
@@ -28,13 +29,6 @@ const CODEX = ProviderDriverKind.make("codex");
 
 /** The thread's title; it cannot be renamed while the assistant is on. */
 export const ASSISTANT_THREAD_TITLE = "Assistant";
-
-/** How many fixed ids the keeper tries before it gives up (each deleted one uses up an id). */
-const ASSISTANT_THREAD_IDS = 50;
-
-/** The keeper's thread ids in order: `t3-assistant`, then `t3-assistant-2`, and so on. */
-const assistantThreadId = (index: number): ThreadId =>
-  ThreadId.make(index === 1 ? "t3-assistant" : `t3-assistant-${index}`);
 
 /**
  * Set by the keeper around its own pointer save: the only save that may move
@@ -274,8 +268,7 @@ export const ensureAssistant = Effect.fn("AssistantKeep.ensure")(function* (
   // Find an adoptable fixed-id thread first (no provider required) and collect only free ids so
   // tombstoned/unusable ids are skipped before writing any temporary pick.
   const freeIds: Array<ThreadId> = [];
-  for (let index = 1; index <= ASSISTANT_THREAD_IDS; index++) {
-    const threadId = assistantThreadId(index);
+  for (const threadId of ASSISTANT_KEEPER_THREAD_IDS) {
     const thread = yield* ports.thread(threadId);
     if (thread !== null) {
       if (usable(thread)) return yield* keep(threadId, thread, true);
@@ -288,6 +281,9 @@ export const ensureAssistant = Effect.fn("AssistantKeep.ensure")(function* (
   const modelSelection = yield* ports.modelSelection;
   if (modelSelection === null) return { _tag: "NoModel" } as AssistantKeeperOutcome;
 
+  // A pointer to a thread that is gone is cleared first: while none is named, clients read the new
+  // thread as the assistant from its fixed id, so its row never shows before the role is saved.
+  if (pointer !== null) yield* ports.save({ threadRoles: { assistant: null } }, true);
   for (const threadId of freeIds) {
     // The safe order: the pick, the thread, then the role. A stop after any step leaves at most
     // an "Assistant" thread on the narrow profile, which the next run adopts.

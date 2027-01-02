@@ -1,0 +1,7 @@
+{
+  "why": "A thread that waits for its turn to resume after a usage reset says for which account (#3169): one import and one element in the usage limit card (fork/limitTurn/ForkLimitTurnNote.tsx).",
+  "added": [
+    "import { ForkLimitTurnNote } from \"../../fork/limitTurn/ForkLimitTurnNote.tsx\"; // Fork (limit turn)",
+    "<ForkLimitTurnNote thread={thread} />"
+  ]
+}

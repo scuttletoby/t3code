@@ -2233,6 +2233,7 @@ function OpenCommandPaletteDialog(props: {
           ? addProjectEnvironmentGroups
           : currentView?.groups[0]?.value === NEW_THREAD_IN_GROUP
             ? [
+                ...addProjectEntryGroups(), // Fork: choose a source or an existing project.
                 {
                   value: NEW_THREAD_IN_GROUP,
                   label: gt`Projects`,

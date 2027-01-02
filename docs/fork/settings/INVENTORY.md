@@ -14,6 +14,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 
 | Setting                                     | Sync            | Safety   | Agent path                          |
 | ------------------------------------------- | --------------- | -------- | ----------------------------------- |
+| `server.accountFailover`                    | fleet           | harmless | none (#2400)                        |
 | `server.accountOrder`                       | fleet           | harmless | none (#2400)                        |
 | `server.accountThreadRules`                 | fleet           | harmless | none (#2400)                        |
 | `server.activityProbe`                      | fleet           | harmless | none (#2400)                        |
@@ -35,6 +36,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.branchNameInstructions`             | fleet           | harmless | none (#2400)                        |
 | `server.branchNamePrefix`                   | fleet           | harmless | none (#2400)                        |
 | `server.branchNamingMode`                   | fleet           | harmless | none (#2400)                        |
+| `server.checkoutCleanupCommand`             | machine-meaning | guard    | none (#2400)                        |
 | `server.childPullRequestWatch`              | fleet           | harmless | none (#2400)                        |
 | `server.cloudSpeechCredentials`             | secret          | person   | none (#2400)                        |
 | `server.codexMcpToolApprovals`              | fleet           | guard    | none (#2400)                        |
@@ -83,6 +85,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.lanes`                              | fleet           | harmless | none (#2400)                        |
 | `server.limitReportOnce`                    | fleet           | harmless | none (#2400)                        |
 | `server.limitResumeChildMaxAge`             | fleet           | harmless | none (#2400)                        |
+| `server.limitResumesPerAccount`             | fleet           | harmless | none (#2400)                        |
 | `server.mcpCarriedProfiles`                 | fleet           | guard    | none (#2400)                        |
 | `server.mcpGatewayEnabled`                  | fleet           | risky    | none (#2400)                        |
 | `server.mcpProfile`                         | fleet           | guard    | none (#2400)                        |
@@ -99,6 +102,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.placementNeeds`                     | fleet           | harmless | none (#2400)                        |
 | `server.playtest`                           | machine-meaning | risky    | none (#2400)                        |
 | `server.previousWorktreesDirectories`       | state           | harmless | T3 itself                           |
+| `server.proactiveDelegation`                | fleet           | person   | none (#2400)                        |
 | `server.projectAgentBrowserAccessOverrides` | fleet           | guard    | none (#2400)                        |
 | `server.projectAutoPullOverrides`           | fleet           | harmless | none (#2400)                        |
 | `server.projectScriptOverrides`             | fleet           | harmless | none (#2400)                        |

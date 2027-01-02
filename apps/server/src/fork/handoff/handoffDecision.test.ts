@@ -1,6 +1,5 @@
 // Fork: one case per line of the handoff design's "when" rules and its state table: what happens
 // when the decision runs again, stops half-way, or meets existing, old or empty state.
-import { DEFAULT_HANDOFF_SETTINGS } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -10,6 +9,7 @@ import {
   type HandoffFacts,
   handoffAtTurnEnd,
   handoffDecision,
+  handoffFullLine,
   handoffHardLine,
   handoffSizeGuard,
   startsSessionBackgroundWork,
@@ -446,7 +446,7 @@ describe("handoffDecision: a run that already failed at the usage limit", () => 
 
 describe("handoffDecision: never", () => {
   it.each<[string, Partial<HandoffFacts>, string]>([
-    ["mode off (the default)", { mode: DEFAULT_HANDOFF_SETTINGS.mode }, "mode-not-handoff"],
+    ["mode off", { mode: "off" }, "mode-not-handoff"],
     ["mode compact (a thread's opt-out)", { mode: "compact" }, "mode-not-handoff"],
     ["an archived or deleted thread", { threadAvailable: false }, "thread-unavailable"],
     ["a thread with no runs", { lastRun: undefined }, "no-runs"],
@@ -520,4 +520,11 @@ describe("handoffDecision: runs again", () => {
     });
     expect(ids).toEqual([Object.values(IDS), Object.values(IDS), Object.values(IDS)]);
   });
+});
+
+it("the full line: 20K under the compact point, none where a fresh session would not fit", () => {
+  expect(handoffFullLine(367_000)).toBe(347_000);
+  for (const unknown of [undefined, Number.NaN, 39_999]) {
+    expect(handoffFullLine(unknown)).toBeUndefined();
+  }
 });
