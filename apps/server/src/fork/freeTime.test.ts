@@ -15,6 +15,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
 } from "@t3tools/contracts";
+import { resolvePackageManagedProviderMaintenance } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { hostKeyThumbprint } from "@t3tools/shared/hostRequest";
 import { managedPolicyPath } from "@t3tools/shared/managedPolicyFile";
@@ -580,6 +581,38 @@ describe("the T3 of Free time", () => {
           assert.notInclude(said, "sudo");
         }
       }),
+  );
+
+  it.effect("offers no update that needs root", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const prefix = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      yield* fs.makeDirectory(`${prefix}/bin`);
+      const command = `${prefix}/bin/codex`;
+      const port = `#!/bin/sh\necho "${command} is provided by: codex"\n`;
+      yield* fs.writeFileString(`${prefix}/bin/port`, port, { mode: 0o755 });
+      const update = resolvePackageManagedProviderMaintenance(
+        {
+          provider: ProviderDriverKind.make("codex"),
+          npmPackageName: "@openai/codex",
+          nativeUpdate: null,
+        },
+        {
+          binaryPath: "codex",
+          resolvedCommandPath: command,
+          realCommandPath: command,
+          env: {},
+          platform: "darwin",
+        },
+      );
+      const inFreeTime = { [FREE_TIME_OF]: "a-key" };
+      assert.strictEqual((yield* update).manualCommand, "sudo port upgrade codex");
+      const offered = yield* update.pipe(
+        Effect.provideService(HostProcess.Environment, inFreeTime),
+      );
+      assert.isUndefined(offered.manualCommand);
+      assert.isNull(offered.update);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("says who has to do a step as root, and names no command for it", () =>
