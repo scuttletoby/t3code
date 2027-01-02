@@ -1,0 +1,11 @@
+{
+  "why": "#3442: a diagonal wheel's scroll still counts as the reader's when the page was busy between the two (fork/diagonalWheel). Upstream gives up 150 ms after the input itself, so on a busy page follow was not let go and \"Scroll to end\" never came. Drop these lines when upstream no longer measures that wait from the input's own time.",
+  "added": [
+    "import { createDiagonalWheelWindow } from \"../fork/diagonalWheel/diagonalWheelWindow\";",
+    "const diagonalWheel = createDiagonalWheelWindow(view); // Fork: outlasts a busy page",
+    "diagonalWheel.close();",
+    "diagonalWheel.open();",
+    "diagonalWheel.isOpen() ||",
+    "diagonalWheel.close();"
+  ]
+}
