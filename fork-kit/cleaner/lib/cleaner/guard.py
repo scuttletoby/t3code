@@ -14,9 +14,26 @@ from .facts import (GITHUB_URL, Processes, Unreadable, elsewhere, git, git_code,
 
 LOCK_NAMES = ('*.lock', 'lock', '.lock', '*.lck')
 # Names that look like they hold a key, a token or a password. Compared without regard to upper and lower case.
-CREDENTIAL_NAMES = ('.env', '.env.*', '*.env', 'id_rsa*', 'id_dsa*', 'id_ecdsa*', 'id_ed25519*', '*.pem', '*.key',
-                    '*.p12', '*.pfx', '*.jks', '*.keystore', '*token*', '*secret*', '*credential*', '*password*',
-                    '*passwd*', '.netrc', '.pypirc', '.git-credentials', '*.kdbx')
+CREDENTIAL_FILES = (
+    '.env',
+    '.env.*',
+    '*.env',
+    'id_rsa*',
+    'id_dsa*',
+    'id_ecdsa*',
+    'id_ed25519*',
+    '*.pem',
+    '*.key',
+    '*.p12',
+    '*.pfx',
+    '*.jks',
+    '*.keystore',
+    '.netrc',
+    '.pypirc',
+    '.git-credentials',
+    '*.kdbx',
+)
+CREDENTIAL_NAMES = CREDENTIAL_FILES + ('*token*', '*secret*', '*credential*', '*password*', '*passwd*')
 KEEP_FILE = 'KEEP'
 EMPTY = Processes()
 
@@ -42,8 +59,8 @@ class Look:
         self.keep_first = []        # agent-scratch: (relative path, size) of what is copied to the archive first
         self.keep_named = []        # agent-scratch: (relative path, size) of the outputs too large to copy: named only
         self.ident, self.seen = None, set()
-        self.linked = set()         # the inodes in `seen` of files with several hard links
-        self.checked = None         # agent-scratch: when the last liveness check began (rules.clock); see _clear
+        self.linked = {}  # hard links: expected remaining count and mtime after our own unlink, if any
+        self.checked = None  # start of the final checkout or session check (rules.clock); see _clear
         self.orphans = []           # tmp: (where, its gone git folder) of each orphaned worktree passed over in it
         self.gits = []              # 'path': each folder in it that holds a git folder or is a bare repository
 
@@ -81,6 +98,36 @@ def foreign(path):
 def matches(name, globs):
     name = name.lower()
     return any(fnmatch.fnmatchcase(name, glob) for glob in globs)
+
+
+DATA_SUFFIXES = ('', '.conf', '.ini', '.json', '.properties', '.toml', '.txt', '.yaml', '.yml')
+CACHE = 'cache'  # `output` inside a built-in cache folder (REGENERABLE), at any depth
+
+
+def output_below(name, output):
+    """How names inside the ignored folder `name` are judged, when `output` says how `name` itself was."""
+    return CACHE if output == CACHE or name in REGENERABLE else output
+
+
+def protected_output(name, mode, output):
+    # Packages ship names such as `cacert.pem`, and installers link them: a name in a cache says nothing. A link
+    # holds no data, so its name does not count in build output either.
+    if output == CACHE or (output and stat.S_ISLNK(mode)):
+        return False
+    # Package names and build artifacts describe what they handle. Keep the broader word check for
+    # possible local data (including extensionless files) even inside build output.
+    if output and (
+        stat.S_ISDIR(mode) or (stat.S_ISREG(mode) and os.path.splitext(name)[1].lower() not in DATA_SUFFIXES)
+    ):
+        return matches(name, CREDENTIAL_FILES)
+    return matches(name, CREDENTIAL_NAMES)
+
+
+def allowed_output_entry(name, mode, output):
+    """The same check for individual ignored entries and the contents of a whole ignored directory."""
+    if protected_output(name, mode, output):
+        return False
+    return stat.S_ISDIR(mode) or stat.S_ISLNK(mode) or (stat.S_ISREG(mode) and bool(mode & stat.S_IRUSR))
 
 
 def kept_name(cfg, name):
@@ -480,7 +527,7 @@ def _in_use(facts, path, inodes):
     return None
 
 
-def _check(cfg, facts, path, kind, look, orphans, folders):
+def _check(cfg, facts, path, kind, look, orphans, folders, ignored_dirs):
     root = os.path.dirname(path)
     if not (root in cfg.roots() or cfg.session_parent(root)) or os.path.normpath(path) != path:
         return Refusal('not in a configured root', 'only what is directly in a configured folder may go')
@@ -534,9 +581,12 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
 
     # A credential-looking directory needs proof for every entry under it, including ignored files.
     gits, counted, credentials = [], set(), {}
-    stack = [(path, kind == 'path', True, None, False)]
+    # None outside a collapsed ignored folder, True for build output, False for generated hooks, CACHE in a cache.
+    stack = [(path, kind == 'path', True, None, False, None)]
     while stack:
-        here, names, plain, checkout, sensitive = stack.pop()
+        here, names, plain, checkout, sensitive, output = stack.pop()
+        if ignored_dirs:
+            output = ignored_dirs.get(here, output)
         try:
             with os.scandir(here) as it:
                 entries = list(it)
@@ -564,6 +614,8 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
                 return Refusal('must keep', shown)
             if plain and entry.name == KEEP_FILE and not stat.S_ISDIR(est.st_mode):
                 return Refusal('KEEP file', f'{_keep_reason(entry.path)} ({shown})' if here != path else _keep_reason(entry.path))
+            if output is not None and not allowed_output_entry(entry.name, est.st_mode, output):
+                return Refusal('ignored files', shown)
             protected = sensitive or (names and matches(entry.name, CREDENTIAL_NAMES))
             if protected:
                 if not checkout or not (stat.S_ISDIR(est.st_mode) or stat.S_ISREG(est.st_mode)):
@@ -579,7 +631,7 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
                 look.size += est.st_blocks * 512
             if twice:
                 counted.add((est.st_dev, est.st_ino))
-                look.linked.add(est.st_ino)
+                look.linked[est.st_ino] = None
             if is_device(est):
                 return Refusal('not a file or folder', f'{shown} is a device')
             if plain and entry.name == '.git':
@@ -590,7 +642,8 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
             is_git = plain and entry.name == '.git'
             if stat.S_ISDIR(est.st_mode):
                 quiet = is_git or entry.name in REGENERABLE
-                stack.append((entry.path, names and not quiet, plain and not is_git, checkout, protected))
+                below = None if output is None else output_below(entry.name, output)
+                stack.append((entry.path, names and not quiet, plain and not is_git, checkout, protected, below))
 
     for where, paths in credentials.items():
         try:
@@ -633,13 +686,13 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
     return _in_use(facts, path, inodes)
 
 
-def examine(cfg, facts, path, kind='path', orphans=False, folders=False):
+def examine(cfg, facts, path, kind='path', orphans=False, folders=False, *, ignored_dirs=None):
     """Look at one path a rule wants to delete. `kind` is 'path' (a file or folder of no known kind: every git
     folder in it must be clean and pushed), 'worktree' or 'clone' (the worktrees rule has asked git itself).
     `orphans` (the tmp rule): a worktree in it whose git folder is provably gone holds no commit and is passed over
     (see `orphan_doubt`). `folders` (a tmp test prefix, #1604): anything but a folder is refused."""
     look = Look()
-    look.refusal = _check(cfg, facts, path, kind, look, orphans, folders)
+    look.refusal = _check(cfg, facts, path, kind, look, orphans, folders, ignored_dirs)
     return look
 
 

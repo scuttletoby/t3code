@@ -819,9 +819,18 @@ def run_command(argv, *, timeout, capture_output, input=None, **options):
 
 def _run(argv, what, cwd=None, env=None, stdin=None):
     try:
-        return run_command(argv, cwd=cwd, env=env, input=stdin, capture_output=True, text=True,
-                              errors='surrogateescape', timeout=COMMAND_SECONDS,
-                              stdin=subprocess.DEVNULL if stdin is None else None)
+        # Text mode would translate CR and CRLF even in Git's NUL-delimited paths.
+        data = os.fsencode(stdin) if stdin is not None else None
+        done = run_command(
+            argv,
+            cwd=cwd,
+            env=env,
+            input=data,
+            capture_output=True,
+            timeout=COMMAND_SECONDS,
+            stdin=subprocess.DEVNULL if stdin is None else None,
+        )
+        return subprocess.CompletedProcess(done.args, done.returncode, os.fsdecode(done.stdout), os.fsdecode(done.stderr))
     except FileNotFoundError:
         raise Unreadable(f'{what} is not installed or its folder is gone') from None
     except subprocess.TimeoutExpired:
@@ -869,12 +878,13 @@ def git_code(cwd, *args, bare=False):
 
 
 def worktree_list(cwd, bare=False):
-    """`git worktree list --porcelain` as a list of dicts; the first is the main worktree. A flag without a value
-    (bare, detached, locked) holds ''."""
+    """`git worktree list --porcelain -z` as a list of dicts; the first is the main worktree. A flag without a value
+    (bare, detached, locked) holds ''. NUL-delimited, since a path may hold any line break. Git before 2.36 has no
+    `-z` there and fails: Unreadable, which keeps."""
     entries = []
-    for block in git(cwd, 'worktree', 'list', '--porcelain', bare=bare).split('\n\n'):
+    for block in git(cwd, 'worktree', 'list', '--porcelain', '-z', bare=bare).split('\0\0'):
         entry = {}
-        for line in block.splitlines():
+        for line in block.split('\0'):
             key, _, value = line.partition(' ')
             entry[key] = value
         if 'worktree' in entry:
@@ -962,7 +972,7 @@ def _read_place(place):
         listed = True
         for name in names:
             try:
-                with open(os.path.join(admin, name, 'gitdir'), errors='surrogateescape') as f:
+                with open(os.path.join(admin, name, 'gitdir'), errors='surrogateescape', newline='') as f:
                     named = f.read().strip()
             except (FileNotFoundError, NotADirectoryError):
                 continue

@@ -685,8 +685,9 @@ class GitFolders(GuardCase):
     def detached_work(self, name='agent-x', parent=None):
         """(clone, tree): a worktree in the temp folder, of a clone in `parent` (elsewhere/), with a detached commit
         made in it and never pushed: only the clone's admin entry for the worktree (its HEAD and reflog) names it."""
-        clone = self.clone(f'main-of-{name}', into=parent or self.mkdir('elsewhere'))
-        tree = self.worktree(clone, name, into=self.tmp)
+        plain = name.replace('\r', '-')                             # no branch can have a line break in its name
+        clone = self.clone(f'main-of-{plain}', into=parent or self.mkdir('elsewhere'))
+        tree = self.worktree(clone, name, plain, into=self.tmp)
         self.git(tree, 'checkout', '-q', '--detach')
         self.commit(tree, 'only-here.txt')
         return clone, tree
@@ -694,7 +695,12 @@ class GitFolders(GuardCase):
     def test_a_worktree_whose_repository_was_moved_is_kept(self):
         """The review's repro: the repository was renamed, not removed; its admin entry for the worktree still holds
         the detached commit. Deleting the folder would let `git worktree prune` (gc) drop that commit for good."""
-        clone, tree = self.detached_work()
+        for name in ('agent-x', 'agent-\rx'):
+            with self.subTest(name=name):
+                self.moved_repository(name)
+
+    def moved_repository(self, name):
+        clone, tree = self.detached_work(name)
         lost = self.head(tree)
         os.rename(clone, clone + '-moved')
         self.age(tree, 30)
