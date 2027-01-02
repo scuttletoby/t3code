@@ -335,8 +335,8 @@ describe("fork settings seam", () => {
     // The import, `export *`, eight spreads and the removed-instance check.
     expect(lines.filter((line) => /forkSettings|ForkSettings/.test(line))).toHaveLength(11);
     // The inline `automaticUpdates` comment, the removed-instance scope line, the new-install
-    // defaults (runtime mode, restart, notification mode, notificationsOnlyWhenNeeded).
-    expect(lines.filter((line) => line.includes("Fork:"))).toHaveLength(6);
+    // defaults (runtime mode, restart, notification mode, notificationsOnlyWhenNeeded, no artwork).
+    expect(lines.filter((line) => line.includes("Fork:"))).toHaveLength(7);
     expect(lines.filter((line) => /^ {2}automaticUpdates:/.test(line))).toHaveLength(2);
     // forkSettings.ts never imports settings.ts, so upstream's file stays the only one with seams.
     expect(FORK_SOURCE).not.toMatch(/from "\.\/settings(\.ts)?"/);

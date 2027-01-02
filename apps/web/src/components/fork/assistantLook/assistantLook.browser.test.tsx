@@ -687,8 +687,8 @@ describe("assistant texting look", () => {
     const id = thread("assistant");
     await using screen = await renderTimeline(id, id, true);
     const root = lookRoot(screen.container) as HTMLElement;
-    // Neutral charcoal primary inside the assistant timeline, never upstream's blue.
-    expect(getComputedStyle(root).getPropertyValue("--primary").trim()).toBe("#18181b");
+    // Neutral light primary on the dark default look inside the assistant timeline, never upstream's blue.
+    expect(getComputedStyle(root).getPropertyValue("--primary").trim()).toBe("#f4f4f5");
     const face = screen.container.querySelector<SVGElement>(
       `${ASSISTANT_ROW} [data-fork-assistant-face]`,
     )!;

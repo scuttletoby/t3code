@@ -6,6 +6,8 @@ import {
   inspectThemeRoleFromUtilitiesAtElement,
 } from "./themeInspector";
 
+document.documentElement.classList.remove("dark"); // Fork: light page, not the default look
+
 function mount(html: string) {
   const host = document.createElement("div");
   host.innerHTML = html;

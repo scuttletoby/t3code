@@ -1,15 +1,16 @@
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 
 import indexHtml from "../../index.html?raw";
+import * as theme from "./useTheme";
 
 const bootScript = /<script>([\s\S]*?)<\/script>/.exec(indexHtml)![1]!;
 const root = document.documentElement;
 const realMatchMedia = window.matchMedia;
 
 /** One start on a light system: index.html's first paint, then the app's own theme. */
-async function start(stored: Record<string, string>) {
+function start(stored: Record<string, string>) {
   localStorage.clear();
   for (const [key, value] of Object.entries(stored)) localStorage.setItem(key, value);
   window.matchMedia = ((query: string) =>
@@ -19,10 +20,9 @@ async function start(stored: Record<string, string>) {
     })) as unknown as typeof window.matchMedia;
   new Function(bootScript)();
   const painted = root.classList.contains("dark") ? "dark" : "light";
-  vi.resetModules();
+  theme.refreshTheme(); // the read and paint of a start; the module itself loads once per file
   return {
     painted,
-    theme: await import("./useTheme"),
     [Symbol.dispose]: () => {
       window.matchMedia = realMatchMedia;
       localStorage.clear();
@@ -49,10 +49,9 @@ describe("the look of a light system's first paint and app", () => {
     ["a built-in theme", { "t3code:theme": "ocean" }, "light"],
     ["a light custom theme", custom("light"), "light"],
     ["a dark custom theme", custom("dark"), "dark"],
-  ] as const)("%s", async (_name, stored, look) => {
-    using app = await start(stored);
-    const { painted, theme } = app;
-    expect([painted, theme.getRenderedAppearance()]).toEqual([look, look]);
+  ] as const)("%s", (_name, stored, look) => {
+    using app = start(stored);
+    expect([app.painted, theme.getRenderedAppearance()]).toEqual([look, look]);
   });
 });
 
@@ -68,9 +67,8 @@ it("paints dark when storage cannot be read", () => {
   expect(root.classList.contains("dark")).toBe(true);
 });
 
-it("stays dark when the first pick is a theme for one mode, until system is picked", async () => {
-  using app = await start({});
-  const { theme } = app;
+it("stays dark when the first pick is a theme for one mode, until system is picked", () => {
+  using _app = start({});
   renderToString(
     createElement(() => {
       expect(theme.useTheme().setThemeHalf("light", "ocean")).toBe(true);
