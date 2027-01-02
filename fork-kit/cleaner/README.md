@@ -452,7 +452,7 @@ HEAD, or a remote branch its upstream names that is gone from GitHub; a finished
 | `no commit`                     | HEAD has no commit                                                                                                                                                                                                            |
 | `uncommitted or untracked`, ... | the checks of a full clone in [`worktrees`](#worktrees): ignored files that are no build output, stash entries, refs of its own, an unfinished git operation, commits or tags GitHub does not have, an origin on this machine |
 | `in use`, `KEEP file`, ...      | every refusal of the list above; a process with its cwd or an open file inside is `in use`                                                                                                                                    |
-| `could not read`                | git, GitHub or T3's database gave no full answer, or an alternates file of a clone in a root cannot be read                                                                                                                   |
+| `could not read`                | git, GitHub or T3's database gave no full answer, or a path another checkout needs cannot be read (not there is no error)                                                                                                     |
 
 Both cleanup tools recognize ignored files under `.vite-hooks/_` as generated hooks. The cleaner also recognizes
 `node_modules`, `__pycache__`, `.pytest_cache` and any folders the root names in `regenerable`.
@@ -470,6 +470,10 @@ named separately in `worktrees.repos[].clones`. The cleaner keeps the private an
 follows chains of `objects/info/alternates`. Paths needed along the way count too, including directories
 before `..` and intermediate links to a checkout. Linked Git metadata and unreadable or ambiguous
 dependencies keep the clone. A missing root is allowed.
+A needed path that is not there (an orphaned worktree, a lender that was removed) keeps only a clone that would
+contain it, and the plan names both: `not there: <path>, which <checkout> needs`. Everything else that checkout needs
+still counts. Only "does not exist" is treated this way: any other error keeps every clone (`could not read`). What a
+missing path itself borrowed from (a store on a drive that is not mounted) cannot be seen.
 Git's own worktree list is read NUL-delimited (`git worktree list --porcelain -z`, Git 2.36 or newer), so a line
 break in a path cannot hide a worktree. An older Git gives no answer, which keeps every checkout and branch that
 needs the list (`could not read`).
@@ -1189,8 +1193,9 @@ only for a branch whose HEAD GitHub's default branch holds right now; every othe
 on a filesystem that is not local: an overlay, FUSE or a share) is a yes or no, false by default. `regenerable` takes plain folder names
 only: no `/` and no wildcard, so `["*"]` is refused and can never take the `ignored files` refusal away. A name
 frees an ignored folder of that name and its contents, never a file of that name. The answer is the same whether
-Git lists a directory or its contents. Unreadable entries keep the checkout. The folder itself and its parents
-still get the full credential name check. Inside the built-in caches (`node_modules`, `__pycache__`,
+Git lists a directory or its contents. Unreadable entries keep the checkout. The listed folder itself and its parents
+still get the full credential name check. The parents of a built-in cache do not: `packages/secret-provider/node_modules`
+holds packages, whatever the folder above it is called. Inside the built-in caches (`node_modules`, `__pycache__`,
 `.pytest_cache`), at any depth and also within a listed folder, names do not count: packages ship files such as
 `cacert.pem`, and installers link packages such as `js-tokens`. Never keep a credential there. Inside a listed
 folder the name of a symbolic link does not count either, since a link holds no data. There, package folders and

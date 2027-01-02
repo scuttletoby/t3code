@@ -263,6 +263,31 @@ class Clones(Case):
                         os.unlink(secret)
             os.unlink(path)
 
+    def test_names_of_folders_above_a_cache_count_only_for_listed_output(self):
+        """`packages/secret-provider/node_modules` holds packages, whatever the package beside it is called."""
+        clone = self.loose()
+        cfg = self.clones_cfg(regenerable=['build'])
+        for name, goes in (
+            ('packages/secret-provider/.pytest_cache/pkg/item', True),
+            ('packages/secret-provider/.pytest_cache/build/item', True),
+            ('packages/secret-provider/build/item', False),
+            ('packages/secret-provider/build/.pytest_cache/item', False),
+            ('packages/build/secret-provider', False),
+        ):
+            path = self.file(os.path.join(clone, name))
+            for pattern in ('.pytest_cache/\nbuild/', os.path.dirname(name) + '/*'):
+                with self.subTest(name=name, pattern=pattern):
+                    self.file(os.path.join(clone, '.git', 'info', 'exclude'), pattern + '\n')
+                    status = self.git(clone, 'status', '--porcelain', '--ignored=matching').splitlines()
+                    self.assertEqual('!! ' + name in status, pattern.endswith('/*'), status)
+                    self.idle(clone)
+                    if goes:
+                        self.assertDeletes(self.plan(cfg), clone)
+                    else:
+                        self.assertKept(self.plan(cfg), clone, 'ignored files', 'build')
+            os.unlink(path)
+            shutil.rmtree(os.path.join(clone, 'packages'))
+
     def test_ignored_cache_contents_are_checked_before_removal(self):
         cases = (
             ('build/', 'pkg/output.pyc', 'pkg/.netrc', False),
@@ -671,10 +696,89 @@ class Clones(Case):
                 self.assertKept(self.plan(cfg), source, 'could not read', 'alternates')
             finally:
                 os.chmod(root, 0o700)
-        dot = self.file(os.path.join(root, 'kept', '.git'), 'gitdir: ../missing\n')
+        dot = self.file(os.path.join(root, 'kept', '.git'), 'gitdir:\n')
         self.assertKept(self.plan(cfg), source, 'could not read', 'alternates')
         os.unlink(dot)
         self.assertDeletes(self.plan(cfg), source)
+
+    def test_an_absent_path_keeps_only_the_clone_that_would_contain_it(self):
+        """Nobody can lose what is not there. Everything else the same checkout needs still counts, and so does
+        everything that comes after it in the inventory."""
+        source, other = self.loose('source'), self.loose('other')
+        cfg = self.clones_cfg()
+        item = self.assertDeletes(self.plan(cfg), source)
+        gone = self.path('gone', 'store')
+        user = os.path.join(self.work, 'a-user')    # before every other entry of the root
+        objects = os.path.join(source, '.git', 'objects')
+        inside = os.path.join(source, '.git', 'worktrees', 'a-user')
+        through = os.path.join(source, '..', '..', 'gone', 'store')
+
+        def orphan(target):
+            self.file(os.path.join(user, '.git'), f'gitdir: {target}\n')
+
+        def no_common(target):
+            self.file(os.path.join(user, '.git', 'commondir'), target + '\n')
+
+        def lenders(*targets):
+            self.git(self.work, 'init', '-q', user)
+            self.file(os.path.join(user, '.git', 'objects', 'info', 'alternates'), '\n'.join(targets) + '\n')
+
+        cases = (
+            # what the user is, how to make it, the path that is not there, whether the source is needed
+            ('orphan', lambda: orphan(gone), gone, False),
+            ('common folder', lambda: no_common(gone), gone, False),
+            ('no objects', lambda: self.mkdir(user, '.git'), os.path.join(user, '.git', 'objects'), False),
+            ('lender', lambda: lenders(gone), gone, False),
+            ('link', lambda: os.symlink(gone, user), gone, False),
+            ('orphan of the source', lambda: orphan(inside), inside, True),
+            ('orphan through the source', lambda: orphan(through), gone, True),
+            ('absent lender first', lambda: lenders(gone, objects), gone, True),
+            ('absent lender last', lambda: lenders(objects, gone), gone, True),
+        )
+        for name, make, absent, needed in cases:
+            with self.subTest(name):
+                make()
+                plan = self.plan(cfg)
+                if needed:
+                    self.assertKept(plan, source, 'objects borrowed', 'a-user')
+                    self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
+                    self.assertEqual(item.refusal.code, 'objects borrowed')
+                else:
+                    self.assertDeletes(plan, source)
+                self.assertDeletes(plan, other)
+                lines = self.run_cleaner(cfg, really=False)[1]
+                self.assertTrue([line for line in lines if f'not there: {absent}, which {user} needs' in line], lines)
+            os.unlink(user) if os.path.islink(user) else shutil.rmtree(user)
+
+        orphan(gone)
+        with self.subTest('another user after it'):
+            backup = os.path.join(self.work, 'backup')
+            self.git(self.work, 'clone', '-q', '--shared', source, backup)
+            self.assertKept(self.plan(cfg), source, 'objects borrowed', 'backup')
+        shutil.rmtree(backup)
+        with self.subTest('the last check'):
+            item = self.assertDeletes(self.plan(cfg), source)
+            self.assertEqual(self.delete_all(cfg, self.facts(cfg), [item])[0], 0)
+            self.assertFalse(os.path.exists(source))
+            self.assertTrue(os.path.isdir(user))
+
+    def test_any_other_error_on_a_needed_path_keeps_every_clone(self):
+        source = self.loose()
+        user = os.path.join(self.work, 'a-user')
+        shut = self.mkdir('shut')
+        self.file(os.path.join(shut, 'file'))
+        os.symlink('missing', os.path.join(shut, 'link'))
+        for name in ('file/store', 'link/store', 'link'):
+            with self.subTest(name):
+                self.file(os.path.join(user, '.git'), f'gitdir: {shut}/{name}\n')
+                self.assertKept(self.planned(), source, 'could not read', 'alternates')
+        if os.geteuid() != 0:
+            self.file(os.path.join(user, '.git'), f'gitdir: {shut}/store\n')
+            os.chmod(shut, 0)
+            try:
+                self.assertKept(self.planned(), source, 'could not read', 'alternates')
+            finally:
+                os.chmod(shut, 0o700)
 
     def test_deleted_merged_branch_needs_live_commit_proof_again_before_delete(self):
         clone = self.loose()
@@ -982,6 +1086,14 @@ MUTATIONS = {
                                               'test_a_clone_another_clone_borrows_objects_from_is_kept'),
     'clones: alternates unreadable': ('rules', "return Refusal('could not read', f'the alternates of the clones ({ex})')",
                                       'borrowed = {}', Clones, 'test_a_clone_another_clone_borrows_objects_from_is_kept'),
+    'clones: only an absent path is no error': ('rules', "    except FileNotFoundError:\n        absent = True", "    except OSError:\n        return None",
+                                                Clones, 'test_any_other_error_on_a_needed_path_keeps_every_clone'),
+    'clones: an absent path is still needed': ('rules', "            gone, here = True, child\n            continue", "            return None",
+                                               Clones, 'test_an_absent_path_keeps_only_the_clone_that_would_contain_it'),
+    'clones: the plan names an absent path': ('rules', 'out.notes += absent_notes(cfg)', 'pass',
+                                              Clones, 'test_an_absent_path_keeps_only_the_clone_that_would_contain_it'),
+    'clones: names above listed output': ('rules', 'None) in REGENERABLE', 'None) is not None',
+                                          Clones, 'test_names_of_folders_above_a_cache_count_only_for_listed_output'),
     'clones: a GitHub origin': ('rules', "if found is None:\n            return Refusal('no remote'",
                                 "if found is None:\n            found = re.match('(.*)', url)\n        if False:\n            return Refusal('no remote'",
                                 Clones, 'test_no_remote_or_no_github_remote_keeps_it'),

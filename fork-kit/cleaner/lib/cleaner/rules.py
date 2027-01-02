@@ -11,7 +11,7 @@ import branch_work  # fork-kit/common, on the path beside machine_file
 from checkout_files import GENERATED_HOOKS, made_again
 
 from . import checkpoints, compress, dedupe, guard, idle, pack
-from .config import matches, must_keep_match
+from .config import REGENERABLE, matches, must_keep_match
 from .facts import (DELETED, GITHUB_URL, OID, Unreadable, Untouched, default_branch, elsewhere, git, git_code, local_branches,
                     local_tags, lonely, merged_seconds, origin_url, orphaned_worktree, reflog, remote_refs, remote_urls,
                     remove_branch, remove_volume, remove_worktree, symbolic_refs, unconfirmed, worktree_list)
@@ -1188,8 +1188,10 @@ def regenerable(repo, path, name, ignored_dirs):
     parts = name.rstrip('/').split('/')
     folders = parts if name.endswith('/') else parts[:-1]
     output = False
+    # A name above a built-in cache says nothing about what is in the cache (`packages/secret-provider/node_modules`).
+    above_cache = next((part for part in folders if part in repo.regenerable), None) in REGENERABLE
     for part in folders:
-        if guard.protected_output(part, stat.S_IFDIR, output):
+        if (output or not above_cache) and guard.protected_output(part, stat.S_IFDIR, output):
             return False
         output = guard.output_below(part, output or part in repo.regenerable)
     full = os.path.join(path, *parts)
@@ -1958,9 +1960,16 @@ def workspace_refusal(facts, path):
 
 def _dependency_path(path, needed, *, links=False):
     """Record the end of each leg of an absolute path, before .. or a link can hide it.
-    Follow links in configured paths, but keep declining linked Git metadata."""
+    Follow links in configured paths, but keep declining linked Git metadata.
+    None when nothing is there: nobody can lose what is not there, so it holds back no other checkout. The path is still
+    recorded, and keeps a checkout that would contain it. Any error but "does not exist" is raised."""
     # Also require the original spelling to work, including search permission on directories before ..
-    os.stat(path)
+    try:
+        os.stat(path)
+        absent = False
+    except FileNotFoundError:
+        absent = True
+    gone = False
     here = '/'
     pending = path.split('/')[::-1]
     followed = 0
@@ -1973,7 +1982,13 @@ def _dependency_path(path, needed, *, links=False):
             here = os.path.dirname(here)
             continue
         child = os.path.join(here, part)
-        mode = os.lstat(child).st_mode
+        try:
+            mode = os.lstat(child).st_mode
+        except FileNotFoundError:
+            if not absent:
+                raise
+            gone, here = True, child
+            continue
         if stat.S_ISLNK(mode):
             if not links or followed >= 40:
                 raise Unreadable(f'{path}: git directory reached through a link')
@@ -1988,7 +2003,9 @@ def _dependency_path(path, needed, *, links=False):
                 raise Unreadable(f'{child}: not a folder')
             here = child
     needed.add(here)
-    return here
+    if absent and not gone:
+        raise Unreadable(f'{path}: changed while it was read')
+    return None if absent else here
 
 
 def _configured_folder(path, needed):
@@ -2000,6 +2017,8 @@ def _configured_folder(path, needed):
             raise Unreadable(f'{path}: cannot resolve parent')
         here = parent
     real = _dependency_path(here, needed, links=True)
+    if real is None:
+        raise Unreadable(f'{here}: a link to a missing folder')
     if not stat.S_ISDIR(os.stat(real).st_mode):
         raise Unreadable(f'{here}: not a folder')
     return real if here == path else None
@@ -2017,11 +2036,14 @@ def _git_pointer(path, needed, prefix=b''):
 
 
 def _common_objects(admin, needed):
+    """The object store of a git folder, None when the git folder or its common folder is not there."""
+    if admin is None:
+        return None
     needed.add(admin)
     common = os.path.join(admin, 'commondir')
     if guard._lstat_or_none(common) is not None:
         admin = _git_pointer(common, needed)
-    return os.path.join(admin, 'objects')
+    return None if admin is None else os.path.join(admin, 'objects')
 
 
 def _object_stores(path, needed):
@@ -2031,7 +2053,7 @@ def _object_stores(path, needed):
     if marker is not None:
         admin = dot if stat.S_ISDIR(marker.st_mode) else _git_pointer(dot, needed, b'gitdir: ')
         yield _common_objects(admin, needed)
-    # A bare repository may itself use commondir. Missing objects behind a Git marker is an error.
+    # A bare repository may itself use commondir, also beside a .git that leads nowhere.
     bare = guard._lstat_or_none(os.path.join(path, 'objects'))
     if (bare is not None and stat.S_ISDIR(bare.st_mode)) or (
         guard._lstat_or_none(os.path.join(path, 'HEAD')) is not None
@@ -2089,17 +2111,31 @@ def borrowed_from(cfg):
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode):
             path = _dependency_path(path, needed, links=True)
+            if path is None:
+                continue
             st = os.stat(path)
         if not stat.S_ISDIR(st.st_mode):
             continue
         seen = set()
         pending = list(_object_stores(path, needed))
         while pending:
-            objects = _dependency_path(pending.pop(), needed)
-            if objects not in seen:
+            store = pending.pop()
+            objects = None if store is None else _dependency_path(store, needed)
+            if objects is not None and objects not in seen:
                 seen.add(objects)
                 pending.extend(_alternates(objects))
     return out
+
+
+def absent_notes(cfg):
+    """One line for each path a configured checkout needs that is not there, so that a person can repair or remove it.
+    Empty when the paths cannot be read: each clone that is kept for that says so itself."""
+    try:
+        return [f'not there: {path}, which {user} needs; only a checkout that would contain it is kept for this'
+                for user, needed in sorted(borrowed_from(cfg).items())
+                for path in sorted(needed) if guard._lstat_or_none(path) is None]
+    except (OSError, Unreadable):
+        return []
 
 
 def borrow_refusal(cfg, path):
@@ -2274,6 +2310,7 @@ def plan(cfg, facts, measure=False, skip=frozenset(), progress=None):
     out.skip = frozenset(skip)
     for planner in RULES.values():
         planner(cfg, facts, out, measure)
+    out.notes += absent_notes(cfg)
     return out
 
 
